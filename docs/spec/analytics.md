@@ -1,93 +1,101 @@
 # Bedrock Analytics protocol model (A-02 / #232)
 
-`analytics.tla` models the end-to-end ingest, flush, catalog, compaction, query, and delayed GC
-protocol for Track P ([analytics/v1.md](../implementation-prototype/analytics/v1.md)).
+`analytics.tla` models one dataset's pipeline for Track P ([#232](https://github.com/felixrydberg/bedrock/issues/232)):
+quorum ingest, flush to S3, catalog registration, WAL truncation, compaction, queries and delayed S3 deletion.
+
+## Rules the code must keep
+
+Each rule names the deliberate bug that TLC catches without it.
+
+1. **Two fsyncs commit, and only through an entry of the leader's own epoch** (`ack_single_slot`, `commit_old_epoch`).
+   Two slots holding a recovered entry do not commit it (Raft's Figure 8). As in [volume.md](volume.md), a new leader
+   writes a no-op, or its recovered tail waits for the next batch.
+2. **A new leader does not take its recovered log as committed** (`recover_committed`). It knows the commit point its
+   slots learned, and flushes nothing above it.
+3. **A new leader starts at the highest of the watermark it read and what its slots truncated through**
+   (`stale_watermark`). The catalog is a remote actor, so its watermark can move between the read and the claim. A
+   leader that starts too low gives new batches sequences the catalog already counts as registered, and those batches are
+   lost. 4. **A repaired slot votes again only once a later claim has committed an entry of its own** (`repaired_votes`), as
+   in [volume.md](volume.md). Until then it takes claims and appends without counting towards a quorum.
+5. **Only committed entries are flushed** (`flush_uncommitted`). Two leaders can give one sequence to different batches,
+   and the catalog keeps the first one registered.
+6. **One `RegisterFile` transaction takes every file of a flush** (`register_per_file`). A flush writes one file per
+   hour partition. The first file registered alone would move the watermark past the rows of the others.
+7. **`RegisterFile` takes only a flush that starts at the watermark** (`register_no_watermark_cas`, `register_gap`).
+   It answers `AlreadyRegistered` for a flush that ends at or below the watermark and rejects one that overlaps it. A
+   flush above the watermark waits for the one before it.
+8. **A repeated `RegisterFile` changes nothing** (`register_reactivates`), also after a compaction replaced its files.
+9. **The catalog keeps one watermark per source WAL** (`register_one_watermark`). An unpinned dataset is flushed from
+   more than one region, and each region's WAL numbers its own batches.
+10. **A slot truncates only through the watermark** (`truncate_before_register`).
+11. **A compaction replaces its inputs only, and only while all of them are `ACTIVE`** (`compact_clobbers_late`).
+12. **A replaced file is deleted after `GraceTicks`, longer than any query runs** (`gc_no_grace`).
 
 ## State machine
 
-Per-slot `Reserve`/`Claim` reservation interleavings are verified in `volume.tla`. `analytics.tla`
-keeps `AcquireLeader` as one atomic 2-slot quorum acquisition while leaving older leaders active at
-their stale epochs, so stale `AckCommit` fencing and stale `UploadFlush` races remain checked.
-Every committed batch is uniquely identified by its WAL sequence `seq \in 1..MaxSeq`, and file IDs
-are canonical records (`RawFid(start, end, epoch)` and `CompactFid(mergedRows)`).
-
-- **WAL slots (`Peers` + `WipeSlotId`, 3 slots):** Each slot stores `promised` (`[e, l]`), `log`
-  (sequence of `[seq, epoch]` above `flushed[s]`), `committed`, and `flushed`. `WipeSlot` takes
-  `WipeSlotId` offline at most once (`wiped = "down"`); `RepairSlot` restores it from `Peers`
-  (`wiped = "repaired"`), keeping `Peers` symmetric.
-- **Leaders (`Leaders`, `NoLeader`):** `AcquireLeader` advances the epoch, claims 2 live slots,
-  recovers the most advanced log above `catalogWatermark`, and reconciles `leaderWatermark`.
-  `IngestAndAppend` appends the next sequence; `AckCommit` fsyncs to 2-of-3 live slots.
-- **S3 object store (`bedrock-analytics-{home_region}`):** `UploadFlush` writes raw Parquet objects
-  (`RawFid`), including stale leaders flushing from an older `leaderWatermark[l]`.
-  `PrepareCompaction` reserves a plan over non-empty subsets of `ACTIVE` raw files and writes the
-  merged `"compacted"` object (`CompactFid`).
-- **Catalog Actor (SQLite):** `RegisterFile` atomically enforces `start = catalogWatermark` and
-  treats `end <= catalogWatermark` as idempotent `AlreadyRegistered`. Partial overlaps are
-  rejected. `CommitCompaction` atomically swaps `inputs` to `REPLACED` (recording
-  `replacedAt = now`) and activates `outputId` only while every input remains `ACTIVE`.
-- **WAL truncation:** `TruncateSlot` drops entries through `through` only when `through <= committed[s]`
-  and `through <= catalogWatermark`.
-- **Queries, clock, and delayed GC:** `StartQuery` snapshots `ACTIVE` files with
-  `deadline = now + QueryBound` (`QueryBound < GraceTicks`). `FinishQuery` closes the query.
-  `NoReadDeletedFile` checks every file in the active snapshot in every state, which is stronger
-  than modeling per-file read steps. `TickClock` advances `now` only when a query or uncollected
-  `REPLACED` file exists and never passes an active query's deadline. `GcS3Object` deletes a
-  `REPLACED` object only when `now >= replacedAt + GraceTicks`.
+- **WAL slots.** `Peers` and `WipeSlotId`. Each holds its promise, its log above `flushed`, and the commit point it
+  learned. `WipeSlotId` can lose its disk once and is repaired from both peers.
+- **Leaders.** `AcquireLeader` claims two voting slots in one step and recovers the more advanced log. `JoinSlot` is the
+  third slot's later promise. Older leaders keep running. `Replicate` is one slot's fsync, so a leader can stop with an
+  entry on one slot. The leader acknowledges in the step that completes a quorum, and counts an earlier fsync also after
+  that slot was wiped or promised a newer leader.
+- **Direct sources.** A WAL in `DirectSources` commits a batch in one step. The second region's WAL is always one. The
+  catalog configs use it for the home region too, since the WAL configs check that part.
+- **Flushes.** `UploadFlush` uploads one to `MaxHours` files for a range of sequences. At most `MaxPending` flushes wait
+  for registration. A leader may upload its next flush before the last one is registered.
+- **Catalog.** `RegisterFile`, `PrepareCompaction` and `CommitCompaction`. A compaction's inputs may be compacted files,
+  as in the daily merge of hourly files.
+- **Queries and deletion.** `StartQuery` takes the `ACTIVE` files as its snapshot. The clock stops at an active query's
+  deadline. `GcS3Object` deletes a replaced file after the grace period.
 
 ## Invariants
 
-| Invariant | Formula summary |
+| Invariant | Meaning |
 | --- | --- |
-| `TypeOK` | Structural type bounds across slots, leaders, S3 objects, Catalog manifest, plans, clock, and queries. |
-| `NoLostAck` | Every acked sequence above `catalogWatermark` remains on at least one live slot and in every later active leader's recovered WAL. |
-| `NoDuplicateFlush` | Distinct `ACTIVE` manifest files have disjoint `rows`. |
-| `NoEarlyTruncate` | `flushed[s] <= catalogWatermark` for every slot `s`. |
-| `NoLostCompactedRows` | Every acked sequence at or below `catalogWatermark` appears in some `ACTIVE` manifest file. |
-| `NoReadDeletedFile` | No active query snapshot references an S3 object with `deleted = TRUE`. |
+| `TypeOK` | Every variable stays within its type. |
+| `NoLostAck` | Every acknowledged entry above the watermark is on a live slot and in every later leader's log. |
+| `NoDuplicateFlush` | No two `ACTIVE` files hold the same sequence of one source. |
+| `NoEarlyTruncate` | No slot truncated past the watermark. |
+| `NoLostCompactedRows` | Every acknowledged entry at or below its source's watermark is in an `ACTIVE` file. |
+| `NoReadDeletedFile` | No active query's snapshot holds a deleted file. |
 
-## Reachability checks
+`NoLostAck` and `NoLostCompactedRows` compare entries with their epoch, so a different batch at the same sequence does
+not count.
 
-Both checks run in `scripts/tlc.sh` with `Bug = "none"` and must be violated:
-
-- `NeverCompacted`: reaches an `ACTIVE` `"compacted"` file containing at least 2 merged rows.
-- `NeverGcDeleted`: reaches an S3 object with `deleted = TRUE`.
-
-## Deliberate bug controls
-
-| `Bug` value | Fault injected | Must break |
-| --- | --- | --- |
-| `ack_single_slot` | `AckCommit` accepts 1 slot instead of a 2-of-3 quorum | `NoLostAck` |
-| `register_no_watermark_cas` | `RegisterFile` skips `start = catalogWatermark` and idempotency | `NoDuplicateFlush` |
-| `truncate_before_register` | `TruncateSlot` drops committed entries past `catalogWatermark` | `NoEarlyTruncate` |
-| `compact_clobbers_late` | `CommitCompaction` replaces all `ACTIVE` files instead of `plan.inputs` | `NoLostCompactedRows` |
-| `gc_no_grace` | `GcS3Object` skips `now >= replacedAt + GraceTicks` | `NoReadDeletedFile` |
+TLC must also find these states with `Bug = "none"`: a merge of two rows (`NeverCompacted`), a compacted file that was
+itself compacted (`NeverRecompacted`), a deleted file (`NeverGcDeleted`) and a repaired slot that votes again
+(`NeverVotesAgain`).
 
 ## Configs
 
-Feature toggles (`Wipes`, `Truncates`, `Compaction`, `Queries`, `MaxCompactions`) slice
-`analytics.tla` into orthogonal fast local checks and a full combined check:
+| Config | Checks | Leaders | Epochs | Sequences | Distinct states | Time |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `analytics-wal` | Failover, wipe and repair, flush, truncation | 2 | 2 | 2 | 1,987,310 | 147 s, GitHub |
+| `analytics-wal-epochs` | Repeated failover with entries on one slot; no flush | 2 | 4 | 2 | 760,938 | 40 s |
+| `analytics-wal-recover` | Flush after repeated failover | 1 | 3 | 2 | 336,229 | 15 s |
+| `analytics-wal-deep` | `analytics-wal` with two pending flushes and hour partitions | 2 | 2 | 2 | 10,609,923 | 937 s, GitHub |
+| `analytics-regions` | Two regions' WALs on one catalog | direct | 1 | 2 | 1,248 | 1 s |
+| `analytics-catalog` | Flush, retries, racing compactions, queries, deletion | direct | 1 | 2 | 54,877 | 2 s |
+| `analytics-catalog-deep` | Three batches and a longer clock, one pending flush, no hour partitions | direct | 1 | 3 | 7,118,246 | 279 s, GitHub |
+| `analytics` | Everything together for one region, without the wipe | 2 | 2 | 2 | not finished | over 1 h, GitHub |
 
-- `analytics-wal.cfg`: two leaders, single-slot wipe/repair, flush, register, and truncate
-  (`Wipes = TRUE`, `Truncates = TRUE`, `Compaction = FALSE`, `Queries = FALSE`, `MaxEpoch = 2`,
-  `MaxSeq = 2`).
-- `analytics-catalog.cfg`: single leader, two sequences, racing compactions, late arrivals,
-  queries, and delayed GC (`Wipes = FALSE`, `Truncates = FALSE`, `Compaction = TRUE`,
-  `Queries = TRUE`, `MaxCompactions = 2`, `MaxSeq = 2`, `MaxTime = 3`).
-- `analytics-catalog-deep.cfg`: single leader, three sequences, multi-stage racing compactions,
-  late arrivals, queries, and delayed GC (`Wipes = FALSE`, `Truncates = FALSE`, `Compaction = TRUE`,
-  `Queries = TRUE`, `MaxCompactions = 2`, `MaxSeq = 3`, `MaxTime = 4`). Listed under `slow` in
-  `scripts/tlc.sh`; run explicitly with `scripts/tlc.sh analytics-catalog-deep`.
-- `analytics.cfg`: combined two-leader failover, flush, register, truncate, compaction, queries,
-  and GC (`Wipes = FALSE`, `Truncates = TRUE`, `Compaction = TRUE`, `Queries = TRUE`,
-  `MaxCompactions = 1`, `MaxEpoch = 2`, `MaxSeq = 2`, `MaxTime = 3`). Listed under `slow` in
-  `scripts/tlc.sh`; run explicitly with `scripts/tlc.sh analytics`.
+Runs are from 2026-12-29 with 4 workers. `scripts/tlc.sh` without arguments skips the pass of
+`analytics`, because it has not finished; `scripts/tlc.sh analytics` runs it.
+
+## What the model leaves out
+
+- Epoch reservation and claims at single slots, and appends of the current leader to a repaired slot. `volume.tla`
+  checks both.
+- Progress. A lost flush is uploaded again only if the code retries it.
+- S3 objects that no catalog row names, left by a rejected flush or an aborted compaction. Nothing in this protocol
+  deletes them, and the catalog never lists the bucket.
+- Monthly catalog shards. A flush that spans two months would need a watermark in each shard.
 
 ## Implementation mapping
 
-| Spec concept | Crate / module |
+| Spec | Code |
 | --- | --- |
-| Ingest WAL slots, `AcquireLeader`, `IngestAndAppend`, `AckCommit`, `TruncateSlot`, `WipeSlot`/`RepairSlot` | `bedrock-analytics` (`crates/analytics`, slice A-04) |
-| `UploadFlush`, `RegisterFile` RPC client, stale-leader fencing | `bedrock-analytics` flusher (`analytics/flusher`, slice A-05) |
-| `catalogWatermark`, `manifest`, `RegisterFile`, `CommitCompaction`, delayed GC Alarm | Built-in `analytics_catalog` actor (`compute/builtin`, slice A-03) |
-| `PrepareCompaction` upload, `StartQuery`, `FinishQuery` | `bedrock-compute` stateless query & compaction handlers (`compute/analytics`, slices A-06 & A-07) |
+| Slots, `AcquireLeader`, `JoinSlot`, `Replicate`, `TruncateSlot`, `WipeSlot`, `RepairSlot` | `bedrock-analytics` (A-04) |
+| `UploadFlush` and the `RegisterFile` caller | `bedrock-analytics` flusher (A-05) |
+| `RegisterFile`, `CommitCompaction`, `GcS3Object` | `analytics_catalog` actor (A-03) |
+| `PrepareCompaction`, `StartQuery`, `FinishQuery` | `bedrock-compute` handlers (A-06, A-07) |

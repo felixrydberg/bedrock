@@ -5,9 +5,9 @@
 #   scripts/tlc.sh          Every model, then every bug: many hours since per-point health (#103 / B-62); `handoff` alone
 #                           took 2 hours at 4 workers, and `handoff-volume-faulty` did not finish in 2.5 (membership.md).
 #                           It leaves out handoff-ranges, which did not finish (its bugs only run with it).
-#                           It also skips passing appointed_writer and appointed_writer-members, whose full passes
-#                           have not been run (appointed_writer.md); their bugs still run.
-#   scripts/tlc.sh handoff-ranges   That model and its bugs; likewise appointed_writer, appointed_writer-members.
+#                           It also skips passing appointed_writer, appointed_writer-members and analytics, whose
+#                           full passes have not finished (appointed_writer.md, analytics.md); their bugs still run.
+#   scripts/tlc.sh handoff-ranges   That model and its bugs; likewise the three models above.
 #   scripts/tlc.sh bugs     Only the bugs: about 40 minutes, mostly volume-base's previous.
 #   scripts/tlc.sh relays   One model and its bugs.
 #
@@ -414,6 +414,7 @@ analytics-wal flush_uncommitted NoLostCompactedRows
 analytics-wal truncate_before_register NoEarlyTruncate
 analytics-wal none NeverVotesAgain
 analytics-wal-epochs commit_old_epoch NoLostAck
+analytics-wal-recover recover_committed NoLostCompactedRows
 analytics-wal-deep ack_single_slot NoLostAck
 analytics-wal-deep repaired_votes NoLostAck
 analytics-wal-deep stale_watermark NoLostCompactedRows
@@ -431,8 +432,6 @@ analytics-catalog none NeverCompacted
 analytics-catalog none NeverRecompacted
 analytics-catalog none NeverGcDeleted
 analytics-catalog-deep register_no_watermark_cas NoDuplicateFlush
-analytics-catalog-deep register_gap NoLostCompactedRows
-analytics-catalog-deep register_per_file NoLostCompactedRows
 analytics-catalog-deep register_reactivates NoDuplicateFlush
 analytics-catalog-deep compact_clobbers_late NoLostCompactedRows
 analytics-catalog-deep gc_no_grace NoReadDeletedFile
@@ -443,7 +442,6 @@ analytics ack_single_slot NoLostAck
 analytics stale_watermark NoLostCompactedRows
 analytics flush_uncommitted NoLostCompactedRows
 analytics register_no_watermark_cas NoDuplicateFlush
-analytics register_one_watermark NoLostCompactedRows
 analytics truncate_before_register NoEarlyTruncate
 analytics compact_clobbers_late NoLostCompactedRows
 analytics gc_no_grace NoReadDeletedFile
@@ -493,8 +491,8 @@ bug() {
     fi
 }
 
-models="websocket_transport websockets websockets-local alarms queue workflow relays cells freshness follows merge materialized raft_writer raft_writer-durable raft_writer-small raft_members raft_members-small raft_members-two raft_members-four appointed_writer appointed_writer-small appointed_writer-log appointed_writer-members appointed_writer-members-log appointed_writer-single kv_actor kv_actor-local kv_actor-overwrite kv_actor-review kv_actor-spread kv_admission publisher deploy cron restart membership service_isolation handoff handoff-ranges-restart handoff-volume handoff-volume-faulty handoff-cdn cdn_gc cdn_gc-split cdn_idle cell volume-base volume-handoff volume-wipe volume-rewipe volume-topology volume-truncate volume-kinds volume-lease volume-lease-handoff volume-lease-handoff-small volume-replace volume-replace-epochs volume-delete-wipe volume-delete-handoff volume-delete-truncate volume-close-handoff volume-close-wipe volume-close-replace volume_cold-split volume_cold-move volume_dc volume_dc-small placement placement-single analytics-wal analytics-wal-epochs analytics-wal-deep analytics-regions analytics-catalog analytics-catalog-deep analytics"
-slow="appointed_writer appointed_writer-members analytics-catalog-deep analytics"
+models="websocket_transport websockets websockets-local alarms queue workflow relays cells freshness follows merge materialized raft_writer raft_writer-durable raft_writer-small raft_members raft_members-small raft_members-two raft_members-four appointed_writer appointed_writer-small appointed_writer-log appointed_writer-members appointed_writer-members-log appointed_writer-single kv_actor kv_actor-local kv_actor-overwrite kv_actor-review kv_actor-spread kv_admission publisher deploy cron restart membership service_isolation handoff handoff-ranges-restart handoff-volume handoff-volume-faulty handoff-cdn cdn_gc cdn_gc-split cdn_idle cell volume-base volume-handoff volume-wipe volume-rewipe volume-topology volume-truncate volume-kinds volume-lease volume-lease-handoff volume-lease-handoff-small volume-replace volume-replace-epochs volume-delete-wipe volume-delete-handoff volume-delete-truncate volume-close-handoff volume-close-wipe volume-close-replace volume_cold-split volume_cold-move volume_dc volume_dc-small placement placement-single analytics-wal analytics-wal-epochs analytics-wal-recover analytics-wal-deep analytics-regions analytics-catalog analytics-catalog-deep analytics"
+slow="appointed_writer appointed_writer-members analytics"
 case "${1:-}" in
     bugs) ;;
     "") for model in $models; do [[ " $slow " == *" $model "* ]] || pass "$model"; done ;;

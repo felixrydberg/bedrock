@@ -4,14 +4,15 @@ EXTENDS Naturals, Sequences, FiniteSets, TLC
 \* analytics.md describes the state machine, the rules the code must keep, and what the model leaves out.
 \*
 \* The home region's WAL is modeled slot by slot. A WAL in DirectSources commits a batch in one step instead: the second
-\* region's always (unpinned datasets), the home region's in the configs that check the catalog. A batch is the entry [src, seq, epoch]: two leaders can give
-\* one sequence to different batches, so checks compare entries and not sequences.
+\* region's always (unpinned datasets), the home region's in the configs that check the catalog. A batch is the entry
+\* [src, seq, epoch]: two leaders can give one sequence to different batches, so checks compare entries, not sequences.
 \*
 \* Bug names a deliberate bug for scripts/tlc.sh; "none" is the protocol.
 \*   "ack_single_slot"           : one slot's fsync commits (NoLostAck)
 \*   "commit_old_epoch"          : an entry of an earlier epoch commits once two slots hold it (NoLostAck)
 \*   "repaired_votes"            : a repaired slot counts towards quorums at once (NoLostAck)
-\*   "stale_watermark"           : a new leader starts at the watermark it read, ignoring its slots (NoLostCompactedRows)
+\*   "stale_watermark"           : a new leader ignores what its slots truncated (NoLostCompactedRows)
+\*   "recover_committed"         : a new leader takes its whole recovered log as committed (NoLostCompactedRows)
 \*   "flush_uncommitted"         : a flush takes entries above the commit point (NoLostCompactedRows)
 \*   "register_no_watermark_cas" : RegisterFile does not compare the flush with the watermark (NoDuplicateFlush)
 \*   "register_gap"              : RegisterFile takes a flush that starts above the watermark (NoLostCompactedRows)
@@ -19,7 +20,7 @@ EXTENDS Naturals, Sequences, FiniteSets, TLC
 \*   "register_one_watermark"    : both regions' WALs share one watermark (NoLostCompactedRows)
 \*   "register_reactivates"      : a repeated RegisterFile makes its files ACTIVE again (NoDuplicateFlush)
 \*   "truncate_before_register"  : a slot drops committed entries above the watermark (NoEarlyTruncate)
-\*   "compact_clobbers_late"     : CommitCompaction replaces every ACTIVE file, not only its inputs (NoLostCompactedRows)
+\*   "compact_clobbers_late"     : CommitCompaction replaces every ACTIVE file (NoLostCompactedRows)
 \*   "gc_no_grace"               : GcS3Object does not wait GraceTicks (NoReadDeletedFile)
 CONSTANTS Leaders, NoLeader, Peers, WipeSlotId, MaxEpoch, MaxSeq, DirectSources, MaxPending, MaxHours, MaxTime,
           GraceTicks, QueryBound, Wipes, Truncates, Compaction, Queries, MaxCompactions, Bug
@@ -28,10 +29,12 @@ ASSUME Cardinality(Peers) = 2 /\ WipeSlotId \notin Peers /\ NoLeader \notin Lead
 ASSUME MaxEpoch >= 1 /\ MaxSeq >= 1 /\ MaxPending >= 0 /\ MaxHours >= 1 /\ MaxTime >= 1
 ASSUME DirectSources \subseteq {"home", "remote"} /\ ("home" \in DirectSources => Leaders = {})
 ASSUME GraceTicks >= 1 /\ QueryBound >= 0 /\ QueryBound < GraceTicks
-ASSUME Wipes \in BOOLEAN /\ Truncates \in BOOLEAN /\ Compaction \in BOOLEAN /\ Queries \in BOOLEAN /\ MaxCompactions \in 0..2
-ASSUME Bug \in {"none", "ack_single_slot", "commit_old_epoch", "repaired_votes", "stale_watermark", "flush_uncommitted",
-                "register_no_watermark_cas", "register_gap", "register_per_file", "register_one_watermark",
-                "register_reactivates", "truncate_before_register", "compact_clobbers_late", "gc_no_grace"}
+ASSUME Wipes \in BOOLEAN /\ Truncates \in BOOLEAN /\ Compaction \in BOOLEAN /\ Queries \in BOOLEAN
+ASSUME MaxCompactions \in 0..2
+ASSUME Bug \in {"none", "ack_single_slot", "commit_old_epoch", "repaired_votes", "stale_watermark", "recover_committed",
+                "flush_uncommitted", "register_no_watermark_cas", "register_gap", "register_per_file",
+                "register_one_watermark", "register_reactivates", "truncate_before_register", "compact_clobbers_late",
+                "gc_no_grace"}
 
 VARIABLES
     \* Three ingest WAL slots (Peers + WipeSlotId)
@@ -132,7 +135,7 @@ AcquireLeader(l) ==
                    best == CHOOSE L \in logs : \A M \in logs : ~MoreAdvanced(M, L)
                    start == IF Bug = "stale_watermark" THEN read ELSE MaxSet({read} \cup {flushed[s] : s \in Q})
                    recovered == RowsAfter(best, start)
-                   known == MaxSet({committed[s] : s \in Q})
+                   known == IF Bug = "recover_committed" THEN LastSeq(recovered) ELSE MaxSet({committed[s] : s \in Q})
                IN /\ promised' = [s \in Slots |-> IF s \in Q THEN [e |-> e, l |-> l] ELSE promised[s]]
                   /\ leaderEpoch' = [leaderEpoch EXCEPT ![l] = e]
                   /\ leaderWatermark' = [leaderWatermark EXCEPT ![l] = start]
@@ -156,7 +159,7 @@ IngestAndAppend(l) ==
     /\ UNCHANGED <<slotVars, leaderEpoch, leaderWatermark, leaderAcks, leaderCommitted, ackVars, pendingFlushes,
                    catalogVars, queryVars>>
 
-\* The highest entry of the leader's own epoch that two slots fsynced. It commits the entries before it (Raft's Figure 8).
+\* The highest entry of the leader's own epoch that two slots fsynced. It commits the entries before it.
 CommitPoint(l, acks) ==
     MaxSet({leaderCommitted[l]} \cup
            {x.seq : x \in {y \in Range(leaderLog[l]) :
@@ -366,7 +369,7 @@ TypeOK ==
     /\ now \in 0..MaxTime
     /\ activeQueries \subseteq QueryType
 
-\* 1. Every acked entry of the slot-by-slot WAL above the watermark is on a live slot and in the log of every later leader.
+\* 1. Every acked entry of the slot-by-slot WAL above the watermark is on a live slot and in every later leader's log.
 NoLostAck ==
     \A x \in acked : x.src = Home /\ x.src \notin DirectSources /\ x.seq > Watermark(Home) =>
         /\ \E s \in Slots : Alive(s) /\ x \in Range(log[s])
