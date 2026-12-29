@@ -648,6 +648,8 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
     // Nothing commits until the rerun, so what each cell reads at the last landed revisions stays.
     let last = |dataset| counting.revisions(dataset).last().copied();
     let records = last(QUICKSILVER).ok_or_else(|| broke("Killed", "no record landed".into()))?;
+    // The claim is the first record commit and the finalize the second. After it `app-3` is live, but not active.
+    let finalized = counting.revisions(QUICKSILVER).len() >= 2;
     for side in &d.sides {
         eventually(run, async || {
             let unread = |status| waiting("Killed", format!("{}: {status}", side.cell));
@@ -657,7 +659,7 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
             let live = deploy::get(&side.client, "app-3", records)
                 .await
                 .map_err(unread)?;
-            if active.as_deref() != Some("app-1") || live.is_some() {
+            if active.as_deref() != Some("app-1") || live.is_some() != finalized {
                 return Err(Attempt::Broke(broke(
                     "Killed",
                     format!("{}: {active:?} active, app-3 {live:?}", side.cell),
@@ -679,7 +681,7 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
     deployed += 1;
     d.served(&app_checks("app-3")).await?;
     run.record(format!(
-        "control plane killed after commit {kill_at} of {total}; the rerun converged"
+        "control plane killed after commit {kill_at} of {total}, finalized: {finalized}; the rerun converged"
     ));
 
     // 4. Relays killed between a deploy's CDN bulks.
