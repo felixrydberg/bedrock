@@ -22,7 +22,7 @@ FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl openssl && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/ /usr/local/bin/
 COPY --from=workerd /usr/local/lib/node_modules/workerd/node_modules/@cloudflare/workerd-linux-64/bin/workerd /usr/local/bin/workerd
-COPY --from=openbao /usr/bin/bao /usr/local/bin/bao
+COPY --from=openbao /bin/bao /usr/local/bin/bao
 COPY deploy/local/start.sh /usr/local/bin/bedrock-local
 COPY deploy/local/smoke.sh /usr/local/bin/bedrock-smoke
 # A Windows checkout may have CRLF line endings.

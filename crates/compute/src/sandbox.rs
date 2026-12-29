@@ -719,7 +719,10 @@ impl Services for ClientServices {
 
 type Load = (Arc<dyn Loaded>, Arc<Settings>);
 /// A load by the bundle hash, encoded settings, owner, and optional secret-bundle fingerprint.
-type Slot = ((Vec<u8>, Vec<u8>, String, Option<[u8; 32]>), Arc<OnceCell<Load>>);
+type Slot = (
+    (Vec<u8>, Vec<u8>, String, Option<[u8; 32]>),
+    Arc<OnceCell<Load>>,
+);
 /// Each Worker's load. A newer deployment replaces it; calls and awake objects keep their own reference until they end.
 /// Its previews (#301), keyed `true`, have [`PREVIEW_LOADS`] of their own, so whoever opens them never makes the active
 /// deployment start cold.
