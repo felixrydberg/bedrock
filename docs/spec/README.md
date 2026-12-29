@@ -26,6 +26,8 @@ none, also from a late or unanswered add. Bounds: three events, two restarts.
 Which volume-range moves `assign` starts from published load and flush lag (move cap, failure-domain spread, no
 range moved back while reports are steady): S-19 / #127, `placement.tla`.
 Its cold tier (range databases split and merged by clone, first-slot moves): [S-05 / #113](volume.md#cold-tier-range-databases-s-05-113), `volume_cold.tla`.
+The analytics pipeline (quorum ingest, flush, catalog registration, truncation, compaction, queries and delayed S3
+deletion): [A-02 / #232](analytics.md), `analytics.tla`.
 Moving an actor to another DC (a committed MOVE entry fences the old DC, every new-DC slot is imported from S3 at the
 log's first MOVE, and only imported slots take claims): S-17 / #125, `volume_dc.tla`. `volume_dc.cfg` (two old-DC
 hosts) is the full config for larger machines and nightly runs; `volume_dc-small.cfg` (one old-DC host that moves,
