@@ -25,6 +25,7 @@ use bedrock_compute::runtime::{Error, ExecutionSpec, Executor, Handler, Instance
 use bedrock_lib::actors::Kind;
 use bedrock_lib::admin::Admin;
 use bedrock_lib::placement::{Owner, State};
+use bedrock_lib::ray;
 use bedrock_lib::storage::StorageEngine;
 use bedrock_lib::storage::sim::{Fingerprint, SimEngine};
 use bedrock_lib::transport::{Peers, tls};
@@ -190,12 +191,13 @@ impl Instance for Rows {
 /// The stand-in for S-10's sandbox: counts its starts.
 struct Stub(Arc<AtomicUsize>);
 
-struct StubInstance;
+/// Answers with the ray ID of the request that woke it.
+struct StubInstance(String);
 
 #[async_trait]
 impl Instance for StubInstance {
     async fn invoke(&mut self, _request: Vec<u8>) -> Result<Vec<u8>, Error> {
-        Ok(b"stub".to_vec())
+        Ok(self.0.clone().into_bytes())
     }
 }
 
@@ -207,7 +209,7 @@ impl Executor for Stub {
             "a built-in kind reached the sandbox"
         );
         self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(Box::new(StubInstance))
+        Ok(Box::new(StubInstance(ray::current())))
     }
 }
 
@@ -589,7 +591,7 @@ async fn cancelled_delete(fingerprint: &Fingerprint, next: &mut usize, sandbox: 
 }
 
 /// A customer-code actor starts in the sandbox stub through the same seam; an unregistered built-in kind fails without
-/// reaching it.
+/// reaching it. The start keeps the ray ID of the request that wakes the actor (#253).
 async fn seam(fingerprint: &Fingerprint, next: &mut usize, sandbox: &Arc<AtomicUsize>) {
     let (object, queue) = (actor(*next, Kind::Do), actor(*next + 1, Kind::Queue));
     *next += 2;
@@ -602,7 +604,7 @@ async fn seam(fingerprint: &Fingerprint, next: &mut usize, sandbox: &Arc<AtomicU
     let reply = node
         .spawn(async move {
             let host = host("seam", s, crypto);
-            let reply = call(&host, &object, b"hi").await;
+            let reply = ray::scope("ray-1".into(), call(&host, &object, b"hi")).await;
             match host.acquire(&queue).await {
                 Err(Error::Unsupported(_)) => {}
                 other => panic!("a kind without a handler: {:?}", other.err()),
@@ -611,7 +613,7 @@ async fn seam(fingerprint: &Fingerprint, next: &mut usize, sandbox: &Arc<AtomicU
         })
         .await
         .unwrap();
-    assert_eq!(reply, b"stub");
+    assert_eq!(reply, b"ray-1");
     assert_eq!(sandbox.load(Ordering::SeqCst), 1);
     fingerprint.mix(("seam", reply));
     Handle::current().kill(node.id());

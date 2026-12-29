@@ -85,6 +85,7 @@ use bedrock_lib::datasets::capabilities::{COMPUTE, GATEWAY};
 use bedrock_lib::deploy::{self, ALARM_WALL, Deployment, Limit, Settings};
 use bedrock_lib::kv;
 use bedrock_lib::queue;
+use bedrock_lib::ray;
 use bedrock_lib::volume as pb;
 use bedrock_lib::workflow::index;
 use futures_util::stream::{self, BoxStream, StreamExt, TryStreamExt};
@@ -1489,7 +1490,7 @@ impl Drop for Running {
     fn drop(&mut self) {
         if matches!(self.target, Target::Object { .. }) {
             let (loaded, target) = (self.loaded.clone(), self.target.clone());
-            tokio::spawn(async move { loaded.release(&target).await });
+            ray::spawn(async move { loaded.release(&target).await });
         }
     }
 }
@@ -2737,11 +2738,8 @@ impl Workers {
         self.left = left;
         self
     }
-}
 
-#[tonic::async_trait]
-impl pb::workers_server::Workers for Workers {
-    async fn invoke(
+    async fn run(
         &self,
         request: Request<pb::WorkerRequest>,
     ) -> Result<Response<pb::WorkerReply>, Status> {
@@ -2752,6 +2750,7 @@ impl pb::workers_server::Workers for Workers {
             return Err(Status::resource_exhausted("the host is stopping"));
         }
         let request = request.into_inner();
+        tracing::debug!(worker = %request.worker, "running a Worker request");
         let spec = ExecutionSpec::Worker {
             worker: request.worker,
             deployment: request.deployment_id,
@@ -2805,6 +2804,19 @@ impl pb::workers_server::Workers for Workers {
             reply
         };
         Ok(Response::new(reply))
+    }
+}
+
+#[tonic::async_trait]
+impl pb::workers_server::Workers for Workers {
+    async fn invoke(
+        &self,
+        request: Request<pb::WorkerRequest>,
+    ) -> Result<Response<pb::WorkerReply>, Status> {
+        let mut headers = request.get_ref().request.iter().flat_map(|r| &r.headers);
+        let ray = headers.find(|h| h.name == ray::HEADER);
+        let ray = ray.map(|h| h.value.clone()).unwrap_or_default();
+        ray::scope(ray, self.run(request)).await
     }
 
     async fn start(

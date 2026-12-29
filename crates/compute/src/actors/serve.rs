@@ -331,9 +331,8 @@ fn gone_reply(payload: &[u8]) -> Vec<u8> {
     .encode_to_vec()
 }
 
-#[tonic::async_trait]
-impl pb::actors_server::Actors for Actors {
-    async fn invoke(
+impl Actors {
+    async fn run(
         &self,
         request: Request<pb::InvokeRequest>,
     ) -> Result<Response<pb::InvokeReply>, Status> {
@@ -347,6 +346,7 @@ impl pb::actors_server::Actors for Actors {
             .actor
             .take()
             .ok_or_else(|| Status::invalid_argument("missing actor"))?;
+        tracing::debug!(namespace = %actor.namespace, id = %actor.id, "running an actor event");
         if let Some(revision) = request.close {
             let reply = match self.close(&actor, &request.owner, revision).await {
                 Ok(settled) => pb::InvokeReply {
@@ -486,6 +486,17 @@ impl pb::actors_server::Actors for Actors {
             Err(error) => failed(&self.holder, error),
         };
         Ok(Response::new(reply))
+    }
+}
+
+#[tonic::async_trait]
+impl pb::actors_server::Actors for Actors {
+    async fn invoke(
+        &self,
+        request: Request<pb::InvokeRequest>,
+    ) -> Result<Response<pb::InvokeReply>, Status> {
+        let ray = request.get_ref().ray.clone();
+        bedrock_lib::ray::scope(ray, self.run(request)).await
     }
 }
 

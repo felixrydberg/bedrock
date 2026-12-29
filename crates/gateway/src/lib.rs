@@ -33,6 +33,12 @@
 //! address, or its /64 for IPv6, answering 429 with `Retry-After`. Behind a proxy that hides the client's address,
 //! every caller shares the proxy's bucket, so leave `gateway-public` unset there.
 //!
+//! **Ray IDs** (#253, [`bedrock_lib::ray`]). Every response to a public request, an error or a 429 too, carries
+//! `x-bedrock-ray`: a new ID and this Gateway's DC, `{32 hex}-{dc}`. Only malformed HTTP, which reaches no handler, is
+//! answered without one. A Worker sees the header on its request. Neither the client nor the Worker can choose it. The
+//! request's log lines, here and on Compute, carry it as `request{ray=…}`. Compute logs a line for each request at debug,
+//! which `RUST_LOG=info,bedrock_compute=debug` shows; without the `info`, it has no ID.
+//!
 //! Actor requests (`Actors.Invoke`, #116 / S-08) are routed by [`actors::Router`] at the cell Gateway they enter and
 //! forwarded through the upper tiers like reads.
 
@@ -566,9 +572,29 @@ impl bedrock_lib::volume::actors_server::Actors for Gateway {
 }
 
 /// The public listener's routes `app` (deployments and the APIs at a cell Gateway, 404 above), every request first
-/// limited by its source.
-fn public_router(app: axum::Router, limits: Arc<bedrock_lib::ratelimit::Limiter>) -> axum::Router {
+/// limited by its source. Outside of all that, each gets its ray ID, which names `dc`.
+fn public_router(
+    app: axum::Router,
+    limits: Arc<bedrock_lib::ratelimit::Limiter>,
+    dc: String,
+) -> axum::Router {
     app.layer(axum::middleware::from_fn_with_state(limits, limit_source))
+        .layer(axum::middleware::from_fn_with_state(dc, ray))
+}
+
+/// Replaces the header of the client on the request, and that of the Worker on the response.
+async fn ray(
+    axum::extract::State(dc): axum::extract::State<String>,
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use bedrock_lib::ray::{HEADER, scope};
+    let ray = format!("{}-{dc}", bedrock_lib::uuid());
+    let value = axum::http::HeaderValue::from_str(&ray).expect("a DC is letters and digits");
+    request.headers_mut().insert(HEADER, value.clone());
+    let mut response = scope(ray, next.run(request)).await;
+    response.headers_mut().insert(HEADER, value);
+    response
 }
 
 async fn limit_source(
@@ -855,7 +881,7 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
         .map_err(|e| ConfigError(format!("public_listen {}: {e}", config.public_listen)))?;
     let public = tokio::spawn(bedrock_lib::http::serve(
         public,
-        public_router(public_app, public_limits),
+        public_router(public_app, public_limits, config.node.location.dc.clone()),
         None,
         Some(bedrock_lib::http::Limit {
             permits: Arc::new(Semaphore::new(config.public_limit)),
