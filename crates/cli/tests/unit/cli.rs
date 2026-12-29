@@ -397,7 +397,8 @@ fn a_script_that_could_not_start_is_refused() {
 fn a_deploy_is_checked_before_it_creates_anything() {
     let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
     let check = |upload: worker::Upload, settings: Settings| {
-        worker::check(&upload, &settings, "2026-12-26").map_err(|error| error.to_lowercase())
+        worker::check(&upload, &settings, "acme", "2026-12-26")
+            .map_err(|error| error.to_lowercase())
     };
     let settings = |date: &str, crons: &[&str]| Settings {
         compatibility_date: date.into(),
