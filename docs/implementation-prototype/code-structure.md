@@ -8,6 +8,7 @@ bedrock/crates/
 │   ├── buckets
 │   ├── cdn               # cdn path rows, ref keys, the publish client and get_path/get_artifact, for bedrock-cdn's callers
 │   ├── placement         # directory types and the read side; the write side lives in relay
+│   ├── ray               # a public request's ID: its header, log span and task scope
 │   ├── reads             # the Reads service ranged owners serve (bedrock-quicksilver, bedrock-cdn)
 │   ├── replication
 │   ├── relays

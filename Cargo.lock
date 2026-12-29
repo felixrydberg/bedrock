@@ -522,6 +522,8 @@ dependencies = [
  "tokio-stream",
  "tokio-tungstenite",
  "tonic-prost",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

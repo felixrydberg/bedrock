@@ -185,6 +185,7 @@ async fn public_sources_meet_the_rate_limit_contract() {
     let router = hyper_util::service::TowerToHyperService::new(public_router(
         not_found(),
         public_limits(&bedrock_lib::ratelimit::contract::policies(PUBLIC_SERVICE)),
+        "arn1".into(),
     ));
     bedrock_lib::ratelimit::contract::check(|scope| {
         let peer: SocketAddr = if scope == "a" {
@@ -216,6 +217,59 @@ async fn public_sources_meet_the_rate_limit_contract() {
     .await;
 }
 
+/// #253: whatever answers, the response has one ray ID, new and of this Gateway, which the handler saw too. No metric
+/// has it.
+#[cfg_attr(not(madsim), tokio::test(start_paused = true))]
+#[cfg_attr(madsim, tokio::test)]
+async fn every_public_response_carries_the_ray_its_handler_saw() {
+    use axum::http::{HeaderMap, StatusCode};
+    use bedrock_lib::ratelimit::{ANY, Limiter, Metrics, Policy};
+    use bedrock_lib::ray::HEADER;
+    use hyper::service::Service;
+    let admin = bedrock_lib::admin::Admin::new();
+    let policy = Policy {
+        service: PUBLIC_SERVICE.into(),
+        key: ANY.into(),
+        rate: 1,
+        burst: 2,
+    };
+    let limits = Limiter::new(&Metrics::new(&admin), PUBLIC_SERVICE, &[policy]);
+    // Answers the ID it saw, under one of its own.
+    let echo = |headers: HeaderMap| async move {
+        let seen = headers[HEADER].to_str().unwrap().to_owned();
+        ([(HEADER, "worker")], seen)
+    };
+    let app = not_found().route("/echo", axum::routing::get(echo));
+    let router = public_router(app, Arc::new(limits), "arn1".into());
+    let router = hyper_util::service::TowerToHyperService::new(router);
+    let mut rays = std::collections::BTreeSet::new();
+    for (path, expected) in [
+        ("/echo", StatusCode::OK),
+        ("/none", StatusCode::NOT_FOUND),
+        ("/echo", StatusCode::TOO_MANY_REQUESTS),
+    ] {
+        let peer: SocketAddr = "192.0.2.1:5000".parse().unwrap();
+        let request = axum::http::Request::get(path)
+            .header(HEADER, "client")
+            .extension(bedrock_lib::http::Peer(peer))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = router.call(request).await.unwrap();
+        assert_eq!(response.status(), expected);
+        let sent: Vec<_> = response.headers().get_all(HEADER).iter().collect();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let ray = sent[0].to_str().unwrap().to_owned();
+        let id = ray.strip_suffix("-arn1").unwrap();
+        assert!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(!admin.render().contains(id));
+        if expected == StatusCode::OK {
+            let body = axum::body::to_bytes(response.into_body(), 64).await;
+            assert_eq!(body.unwrap(), ray);
+        }
+        assert!(rays.insert(ray), "an ID of its own");
+    }
+}
+
 /// The shared HTTP listener hands the public router each connection's peer.
 #[cfg(not(madsim))]
 #[tokio::test]
@@ -230,7 +284,7 @@ async fn the_public_listener_limits_the_connecting_address() {
     }]);
     tokio::spawn(bedrock_lib::http::serve(
         listener,
-        public_router(not_found(), limits),
+        public_router(not_found(), limits, "arn1".into()),
         None,
         None,
     ));
