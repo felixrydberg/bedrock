@@ -41,7 +41,8 @@ bedrock/crates/
 │
 ├── volume/               # bedrock-volume: actor slot quorum storage and cold S3 tier
 ├── compute/              # bedrock-compute: actor host, built-in KV/D1 actors and Sandbox seam
-└── gateway/              # bedrock-gateway: cell/DC actor routing, Auth and WebSocket entry
+├── gateway/              # bedrock-gateway: cell/DC actor routing, Auth and WebSocket entry
+└── cli/                  # bedrock-cli: inspects and manages a running cluster; no service, and not in simulation builds
 
 Each binary (`bedrock-api`, `bedrock-relay`, `bedrock-quicksilver`, `bedrock-kv`, `bedrock-cdn`, `bedrock-volume`, `bedrock-compute`, `bedrock-gateway`) runs as its own process, depends on
 `bedrock-lib` and never on another binary crate. Each binary crate is a library with a `run(config)` entry point

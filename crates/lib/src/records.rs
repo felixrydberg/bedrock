@@ -113,10 +113,14 @@ pub async fn list<R: Record>(
     }
 }
 
+/// Whether [`create`] takes `name`.
+pub fn is_name(name: &str) -> bool {
+    (1..=MAX_NAME).contains(&name.len()) && !name.chars().any(char::is_control)
+}
+
 /// Refuses a record that [`create`] and [`update`] would not write.
 fn check_new<R: Record>(record: &R) -> Result<(), cdn::Error> {
-    let name = record.name();
-    if !record.valid() || name.len() > MAX_NAME || name.chars().any(char::is_control) {
+    if !record.valid() || !is_name(record.name()) {
         return Err(cdn::Error::Invalid(format!(
             "a {} needs an owner, settings within their limits and a name of 1 to {MAX_NAME} bytes without control characters",
             R::KIND

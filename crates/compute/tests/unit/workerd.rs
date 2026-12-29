@@ -1964,7 +1964,7 @@ async fn a_bundle_workerd_cannot_start_is_told_from_a_host_that_cannot_run_it() 
         eprintln!("skipped: no workerd binary (set BEDROCK_WORKERD)");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("bws-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("bwx-{}", std::process::id()));
     let sandbox = |binary| {
         Workerd::new(WorkerdConfig {
             binary,

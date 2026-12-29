@@ -62,8 +62,8 @@ Servers then authorize by the certificate, never by request fields:
 | Server | Accepts |
 |---|---|
 | `bedrock-api` relay port (`listen`) | `relay` |
-| `bedrock-relay`, leaf sessions | `quicksilver`, `kv`, `cdn`, `volume`, `compute`, `gateway` of the relay's own cell (plus foreign `compute` querying `volume` routes); the announced member must be the caller itself, at one of its SANs |
-| `bedrock-relay`, sessions from lower relays, leaf sessions without a member, and sibling watches | `relay` (sibling watches: the same cell only) |
+| `bedrock-relay`, leaf sessions | `quicksilver`, `kv`, `cdn`, `volume`, `compute`, `gateway` of the relay's own cell (plus foreign `compute` querying `volume` routes); the announced member, if any, must be the caller itself, at one of its SANs. `bedrock-cli` uses a `compute` certificate and announces none |
+| `bedrock-relay`, sessions from lower relays, relays' leaf sessions without a member, and sibling watches | `relay` (sibling watches: the same cell only) |
 | `bedrock-api` write port (`write_listen`) | TLS with an optional client certificate; every caller still sends the bearer token |
 
 Clients accept only `relay` and `api` servers. Revocation relies on short certificate lifetimes: when a machine can no

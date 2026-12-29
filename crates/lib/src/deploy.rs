@@ -15,7 +15,8 @@
 //! (B-33), optionally waits for readiness (B-45), then makes it live and, when asked, activates it. Delete marks it deleted,
 //! refused while it is active, then releases its CDN keys. Deleted is final: the ID is never deployed again, so no
 //! release can run under a later deploy. Only a live record is served or activated, so the active pointer only names
-//! a deployment whose rows and ref keys exist. `docs/spec/deploy.tla` checks this protocol.
+//! a deployment whose rows and ref keys exist. `docs/spec/deploy.tla` checks this protocol. A live deployment that is not
+//! active is served only as a preview, at its ID's own address, while the active one has [`Deployment::preview_urls`] (#301).
 //! Every Quicksilver change is a transaction: it reads its keys at one revision of the namespace and commits them only
 //! while the namespace is still at that revision (`If-Match`), also when it changes nothing or refuses, so no outcome
 //! rests on an owner that was behind. Every step is keyed by `deployment_id` and converges when rerun after a failure
@@ -108,6 +109,10 @@ pub struct Deployment {
     /// this tenant's namespaces and databases, and for a Worker whose Durable Objects run (#206). The publisher sets it from the caller it authenticated, never from the caller's settings.
     #[prost(string, tag = "10")]
     pub owner: String,
+    /// While this deployment is active, anyone may open each live deployment of its Worker and owner by ID at a Gateway
+    /// (#301). It goes with the active pointer, so a rollback brings back the earlier deployment's setting.
+    #[prost(bool, tag = "11")]
+    pub preview_urls: bool,
 }
 
 /// A Worker's runtime settings (#118 / S-10): what its `env` holds. Bindings are checked by the host, outside the
@@ -364,6 +369,15 @@ pub fn is_date(date: &str) -> bool {
         })
 }
 
+/// Whether `label` has the form of a [`crate::uuid`]: 32 lowercase hex digits. Below a Gateway's deployments domain such a
+/// label names a deployment, not a Worker (#301).
+pub fn is_id(label: &str) -> bool {
+    label.len() == 32
+        && label
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// `deployment/{deployment_id}`.
 pub fn deployment_key(deployment_id: &str) -> Result<Vec<u8>, Error> {
     id("deployment", deployment_id)?;
@@ -477,9 +491,21 @@ pub async fn get(
     deployment_id: &str,
     min_revision: u64,
 ) -> Result<Option<Deployment>, Status> {
+    Ok(get_at(client, deployment_id, min_revision)
+        .await?
+        .map(|(record, _)| record))
+}
+
+/// [`get`] with the revision the record was read at.
+pub async fn get_at(
+    client: &Client,
+    deployment_id: &str,
+    min_revision: u64,
+) -> Result<Option<(Deployment, u64)>, Status> {
     let key = deployment_key(deployment_id).map_err(|e| Status::invalid_argument(e.to_string()))?;
-    let record = decode(read(client, &key, min_revision).await?.value)?;
-    Ok(record.filter(|r| r.is(State::Live)))
+    let found = read(client, &key, min_revision).await?;
+    let record = decode(found.value)?.filter(|r| r.is(State::Live));
+    Ok(record.map(|record| (record, found.revision)))
 }
 
 /// The `deployment_id` active for `worker_id` at `min_revision` or later, or `None` when there is none.
@@ -640,8 +666,9 @@ pub struct Deployer {
 
 impl Deployer {
     /// Writes the record pending, or checks that an earlier run's names the same request, publishes `deploy.files`,
-    /// waits for them when asked, then makes the record live and, with `activate`, activates it. A rerun after the
-    /// record went live only activates. Refused once the deployment is deleted, also when that happens during the deploy.
+    /// waits for them when asked, then makes the record live and, with `activate`, activates it. A rerun after the record
+    /// went live only activates. Refused once the deployment is deleted, also when that happens during the deploy, and for
+    /// a Worker ID in the form of a deployment's ([`is_id`]).
     /// Returns the Quicksilver revision from which the live record (and the active pointer, when asked) is readable.
     pub async fn deploy(&self, deploy: Deploy<'_>) -> Result<u64, Error> {
         let Deploy {
@@ -651,6 +678,11 @@ impl Deployer {
             wait,
             activate,
         } = deploy;
+        if is_id(&record.worker_id) {
+            return Err(Error::Invalid(
+                "a Worker ID of 32 hex digits has the form of a deployment ID".into(),
+            ));
+        }
         let settings = record
             .settings()
             .map_err(|e| Error::Invalid(format!("settings: {}", e.message())))?;
@@ -1116,20 +1148,24 @@ impl Deployer {
             .await
     }
 
-    /// Makes `hostname` serve `worker_id`, refused while it serves another Worker. Returns the revision from which the
-    /// record is readable.
+    /// Makes `hostname` serve `worker_id`, refused while it serves another Worker, or while `worker_id` has no active
+    /// deployment: nobody owns that name yet, and whoever deploys it first would get the hostname. Returns the revision
+    /// from which the record is readable.
     pub async fn route(&self, hostname: &str, worker_id: &str) -> Result<u64, Error> {
         let key = host_key(hostname)?;
-        active_key(worker_id)?;
-        self.transact(std::slice::from_ref(&key), |found| {
-            match found[0].as_deref() {
+        self.transact(
+            &[key.clone(), active_key(worker_id)?],
+            |found| match found[0].as_deref() {
                 Some(other) if other != worker_id.as_bytes() => Err(Error::Invalid(format!(
                     "host {hostname} serves another Worker"
                 ))),
                 Some(_) => Ok(Vec::new()),
+                None if found[1].is_none() => Err(Error::Invalid(format!(
+                    "Worker {worker_id} has no active deployment"
+                ))),
                 None => Ok(vec![(key.clone(), Some(worker_id.into()))]),
-            }
-        })
+            },
+        )
         .await
     }
 

@@ -193,6 +193,7 @@ impl Instance for Cron {
                     worker: state.worker.clone(),
                     deployment: deployment.clone(),
                     min_revision: state.revision,
+                    preview: false,
                     owner: None,
                 })
                 .await;

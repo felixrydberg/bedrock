@@ -269,15 +269,37 @@ pub async fn create(
     Ok(id)
 }
 
-/// Replaces queue `id`'s record ([`records::update`]).
+/// Replaces queue `id`'s record ([`records::update`]), with `was` only while it is still that one.
 pub async fn update(
     client: &Client,
     bulks: &dyn Bulks,
     id: &str,
     record: &Queue,
+    was: Option<&Queue>,
 ) -> Result<(), cdn::Error> {
-    let check = dead_letters_exist(record, Some(id));
+    let dead_letters = dead_letters_exist(record, Some(id));
+    let check = |queues: &[(String, Queue)]| {
+        unchanged(queues, id, record, was)?;
+        dead_letters(queues)
+    };
     records::update(client, bulks, id, record, check).await
+}
+
+fn unchanged(
+    queues: &[(String, Queue)],
+    id: &str,
+    record: &Queue,
+    was: Option<&Queue>,
+) -> Result<(), cdn::Error> {
+    let now = queues.iter().find(|(other, _)| other == id);
+    let now = now.map(|(_, queue)| queue);
+    // `record` itself is there when the acknowledgment of its commit was lost.
+    if was.is_some() && now != was && now != Some(record) {
+        return Err(cdn::Error::Invalid(
+            "the queue changed since it was read".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -93,6 +93,8 @@ pub enum ExecutionSpec {
         worker: String,
         deployment: String,
         min_revision: u64,
+        /// Whether `deployment` is another than the active one (#301): it is kept warm apart from that one.
+        preview: bool,
         /// Whose Worker it must be: another tenant's is refused before its bundle is read or launched.
         owner: Option<String>,
     },
@@ -133,6 +135,7 @@ pub trait Executor: Send + Sync {
             worker,
             deployment,
             min_revision,
+            preview: true,
             owner: None,
         };
         self.start(spec).await.map(drop)

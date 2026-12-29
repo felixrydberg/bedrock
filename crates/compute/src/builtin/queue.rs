@@ -600,6 +600,7 @@ async fn consume(
             worker: worker.into(),
             deployment: String::new(),
             min_revision: 0,
+            preview: false,
             owner: Some(owner.into()),
         })
         .await;
