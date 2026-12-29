@@ -360,7 +360,12 @@ impl Services for Checked {
     async fn active(&self, worker: &str, at: u64) -> Result<(String, u64), Error> {
         self.0.active(worker, at).await
     }
-    async fn deployment(&self, worker: &str, id: &str, at: u64) -> Result<(Deployment, u64), Error> {
+    async fn deployment(
+        &self,
+        worker: &str,
+        id: &str,
+        at: u64,
+    ) -> Result<(Deployment, u64), Error> {
         self.1.store(id == "spins", Ordering::SeqCst);
         let (record, rev) = self.0.deployment(worker, id, at).await?;
         Ok((
@@ -403,11 +408,8 @@ async fn a_checked_deployment_is_started_without_a_call_or_the_active_one_starti
     );
     let services = Checked(Slow::default(), sandbox.over_limit.clone());
     let sandbox = Arc::new(sandbox);
-    let executor = SandboxExecutor::new(
-        sandbox.clone(),
-        Arc::new(services),
-        test_secret_resolver(),
-    );
+    let executor =
+        SandboxExecutor::new(sandbox.clone(), Arc::new(services), test_secret_resolver());
     let launches = || sandbox.launches.load(Ordering::SeqCst);
     request(&executor).await;
     assert_eq!((launches(), calls.load(Ordering::SeqCst)), (1, 1));
@@ -442,11 +444,7 @@ async fn a_checked_deployment_is_started_without_a_call_or_the_active_one_starti
 async fn a_start_admits_gateway_and_compute_callers_of_its_cell() {
     use pb::workers_server::Workers as _;
     let sandbox = Arc::new(TestSandbox::default());
-    let executor = SandboxExecutor::new(
-        sandbox,
-        Arc::new(Slow::default()),
-        test_secret_resolver(),
-    );
+    let executor = SandboxExecutor::new(sandbox, Arc::new(Slow::default()), test_secret_resolver());
     let workers = Workers::new(Arc::new(executor), "eu-1a".into());
     fn from<T>(service: &str, cell: &str, message: T) -> Request<T> {
         let mut request = Request::new(message);
