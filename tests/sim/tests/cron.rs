@@ -65,6 +65,7 @@ const VOLUMES: [&str; 3] = ["10.0.9.31", "10.0.9.32", "10.0.9.33"];
 const GATEWAY: &str = "10.0.9.41";
 const COMPUTES: [&str; 2] = ["10.0.9.51", "10.0.9.52"];
 const WORKER: &str = "w";
+const OWNER: &str = "tenant";
 const BUNDLE: &[u8] = b"cron";
 const MINUTE: u64 = 60_000;
 
@@ -279,7 +280,7 @@ impl Bulks for DeletedFirst {
             && !self.1.swap(true, Ordering::SeqCst)
         {
             until("delete_worker inside an activation", || async {
-                deployer().delete_worker(WORKER).await.ok()
+                deployer().delete_worker(WORKER, OWNER).await.ok()
             })
             .await;
         }
@@ -333,6 +334,7 @@ fn deployment(crons: &[&str]) -> Deployment {
         assets: Hash::of(b"").0.to_vec(),
         settings: settings.encode_to_vec(),
         state: State::Live as i32,
+        owner: OWNER.into(),
         ..Default::default()
     }
 }
@@ -349,7 +351,7 @@ async fn record(id: &str, crons: &[&str]) {
 
 async fn activate(deployer: &Deployer, id: &str) {
     until(id, || async {
-        let activated = deployer.activate(WORKER, id).await;
+        let activated = harness::activate(deployer, OWNER, WORKER, id).await;
         if let Err(error) = &activated {
             // Nothing deletes the Worker here: an owner that is behind must not look like it.
             assert!(!error.to_string().contains("changed during"), "{error}");
@@ -690,7 +692,7 @@ async fn scenario() -> Vec<String> {
                 .collect();
             assert_eq!(at_even, ["* * * * *", "*/2 * * * *"], "{both:?}");
             until("delete_worker", || async {
-                deployer.delete_worker(WORKER).await.ok()
+                deployer.delete_worker(WORKER, OWNER).await.ok()
             })
             .await;
             let stopped = log.lock().unwrap().runs.len();
@@ -726,7 +728,7 @@ async fn scenario() -> Vec<String> {
             // Deleted while the actor has yet to read an activation.
             activate_silently("raced", "both").await;
             until("delete_worker during a recheck", || async {
-                deployer.delete_worker(WORKER).await.ok()
+                deployer.delete_worker(WORKER, OWNER).await.ok()
             })
             .await;
             silent(&log, "a Worker deleted before its recheck ran").await;
@@ -745,12 +747,14 @@ async fn scenario() -> Vec<String> {
             let marker = format!("{}{next}", deploy::DELETING).into_bytes();
             put_as("marked", deploy::NAMESPACE, &key, marker).await;
             until("the refusal", || async {
-                let refused = deployer.activate(WORKER, "minutely").await.err()?;
+                let refused = harness::activate(&deployer, OWNER, WORKER, "minutely")
+                    .await
+                    .err()?;
                 refused.to_string().contains("being deleted").then_some(())
             })
             .await;
             until("delete_worker again", || async {
-                deployer.delete_worker(WORKER).await.ok()
+                deployer.delete_worker(WORKER, OWNER).await.ok()
             })
             .await;
             let stopped = log.lock().unwrap().runs.len();
@@ -760,7 +764,9 @@ async fn scenario() -> Vec<String> {
 
             // Another Worker's deployment is refused before an actor is made for it.
             until("the refusal of another Worker's deployment", || async {
-                let refused = deployer.activate("other", "minutely").await.err()?;
+                let refused = harness::activate(&deployer, OWNER, "other", "minutely")
+                    .await
+                    .err()?;
                 refused.to_string().contains("another Worker").then_some(())
             })
             .await;
@@ -777,7 +783,7 @@ async fn scenario() -> Vec<String> {
 
             // A deletion that lands between an activation's armed actor and its commit: it arms another.
             until("delete_worker before the race", || async {
-                deployer.delete_worker(WORKER).await.ok()
+                deployer.delete_worker(WORKER, OWNER).await.ok()
             })
             .await;
             let stopped = log.lock().unwrap().runs.len();
@@ -799,10 +805,21 @@ async fn scenario() -> Vec<String> {
             // The armed actor is reused, so a topology nobody can read does not fail a deploy.
             put_as("broken", "infrastructure", &topology_key("eu"), b"?".into()).await;
             sleep(Duration::from_secs(1)).await;
+            let (_, claim) = until("the claim", || async {
+                deployer.claim(OWNER, WORKER).await.ok()
+            })
+            .await;
+            // As its deploy leaves it before activating.
+            let last = Deployment {
+                replaces: claim.activation,
+                ..deployment(&["* * * * *"])
+            };
+            let key = deploy::deployment_key("last").unwrap();
+            put(deploy::NAMESPACE, &key, last.encode_to_vec()).await;
             until("a deploy without a topology", || async {
                 deployer
                     .deploy(Deploy {
-                        deployment_id: "minutely",
+                        deployment_id: "last",
                         record: deployment(&["* * * * *"]),
                         files: &[bundle()],
                         wait: None,

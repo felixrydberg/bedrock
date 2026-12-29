@@ -5,6 +5,8 @@
 
 use std::time::Duration;
 
+use bedrock_lib::cdn;
+use bedrock_lib::deploy::Deployer;
 use bedrock_lib::node::{
     ApiConfig, Budget, ConfigError, DEFAULT_BULK_MAX_BYTES, Location, MembershipSettings,
     NodeConfig, RelayConfig, Role, ServiceConfig, Tier,
@@ -160,6 +162,18 @@ where
             async move { run.await.unwrap() }
         })
         .build()
+}
+
+/// Activates `id` of `owner`'s `worker` over whatever is active now, as a rollback does. Claims the Worker first when nobody
+/// has.
+pub async fn activate(
+    deployer: &Deployer,
+    owner: &str,
+    worker: &str,
+    id: &str,
+) -> Result<u64, cdn::Error> {
+    let (worker, claim) = deployer.claim(owner, worker).await?;
+    deployer.activate(&worker, id, &claim.activation).await
 }
 
 /// Polls `f` every `step` until it returns `Some(value)`, panicking with `what` if `within`

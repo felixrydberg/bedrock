@@ -544,7 +544,9 @@ async fn scenario(slow: bool, workers_only: bool, work: Duration) -> Vec<String>
             let key = deploy::deployment_key(&id).unwrap();
             put(deploy::NAMESPACE, &key, deployment.encode_to_vec()).await;
             until("the activation", || async {
-                deployer().activate(&worker, &id).await.ok()
+                harness::activate(&deployer(), "tenant", &worker, &id)
+                    .await
+                    .ok()
             })
             .await;
         }

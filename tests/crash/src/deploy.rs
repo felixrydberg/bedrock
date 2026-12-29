@@ -151,6 +151,8 @@ fn app_checks(id: &str) -> [Check; 3] {
     ]
 }
 
+const OWNER: &str = "tenant";
+
 fn record(worker: &str) -> Deployment {
     let (missing, worker_first, fallback) = match worker {
         "site" => (Missing::Fallback, vec![], "index.html"),
@@ -159,6 +161,7 @@ fn record(worker: &str) -> Deployment {
     };
     Deployment {
         worker_id: worker.into(),
+        owner: OWNER.into(),
         worker_first,
         missing: missing as i32,
         fallback: fallback.into(),
@@ -256,7 +259,7 @@ impl Deploys<'_> {
         (counting, paused)
     }
 
-    /// Deploys and activates `id` of `worker` once, waiting until it is ready in both cells.
+    /// Claims `worker`, then deploys and activates `id` of it once, waiting until it is ready in both cells.
     async fn deploy(
         &self,
         deployer: &Deployer,
@@ -264,6 +267,9 @@ impl Deploys<'_> {
         id: &str,
         files: &[File],
     ) -> Result<(), Violation> {
+        // Not with `deployer`, which may count its commits.
+        (self.deployer(self.api.clone()).claim(OWNER, worker).await)
+            .map_err(|e| broke("Claimed", format!("{worker}: {e}")))?;
         let revision = deployer
             .deploy(request(worker, id, files))
             .await
@@ -538,8 +544,10 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
         return Err(broke("Bulks", format!("app-2 took {bulks} CDN bulks")));
     }
     d.served(&app_checks("app-2")).await?;
+    let (_, claim) =
+        (full.claim(OWNER, "app").await).map_err(|e| broke("RolledBack", e.to_string()))?;
     let rolled_back = full
-        .activate("app", "app-1")
+        .activate("app", "app-1", &claim.activation)
         .await
         .map_err(|e| broke("RolledBack", e.to_string()))?;
     d.served(&app_checks("app-1")).await?;

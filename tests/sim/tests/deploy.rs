@@ -9,6 +9,9 @@
 //! - Before a deployment is activated, a Compute host starts it without a request (#303). One that cannot start is
 //!   refused, by a deploy and by a rollback, and the active deployment stays; without a host the refusal is another one,
 //!   and a deployment without a Worker needs none.
+//! - Two tenants that want one Worker name get an address each and cannot change the other's (#305). A name that is given up
+//!   passes to the next tenant without what its last one left, and a repeated deploy replaces nothing activated since its
+//!   first run.
 //! - A stateless Worker request (#118 / S-10) through the `Workers` service runs the active deployment's bundle, read
 //!   from the CDN, in the sandbox.
 //! - Compiled Worker output (#99 / B-48) one host published to the CDN is loaded by another host without compiling;
@@ -26,7 +29,7 @@ use bedrock_cdn::artifact_storage::Memory;
 use bedrock_lib::admin::Admin;
 use bedrock_lib::cdn::{self, Bulks, Changes, Error, File, Hash, Publisher, WriteApi};
 use bedrock_lib::client::{Client, Location};
-use bedrock_lib::datasets::capabilities::CDN;
+use bedrock_lib::datasets::capabilities::{CDN, QUICKSILVER as QUICKSILVER_DATASET};
 use bedrock_lib::deploy::{self, ASSETS, Deploy, Deployer, Deployment, Missing, Wait};
 use bedrock_lib::sim::{Hooks, install};
 use bedrock_lib::storage::StorageEngine;
@@ -47,6 +50,7 @@ const TOKEN: &str = "simulation-writer-token";
 const CELL: &str = "eu-1a";
 const GRACE: Duration = Duration::from_secs(20);
 const WORKER: &str = "w1";
+const OWNER: &str = "tenant";
 /// Small enough that a publish takes several bulks, so kills land between them.
 const BULK_MAX_BYTES: usize = 400;
 
@@ -189,6 +193,7 @@ fn files(version: &str) -> Vec<File> {
 fn record() -> Deployment {
     Deployment {
         worker_id: WORKER.into(),
+        owner: OWNER.into(),
         worker_first: vec!["/api/*".into()],
         missing: Missing::Fallback as i32,
         fallback: "index.html".into(),
@@ -510,6 +515,13 @@ async fn ok<T, F: Future<Output = Result<T, tonic::Status>>>(f: impl Fn() -> F) 
     .await
 }
 
+/// [`WORKER`]'s latest activation, for an activation that replaces it.
+async fn latest(deployer: &Deployer) -> String {
+    let (worker, claim) = deployer.claim(OWNER, WORKER).await.unwrap();
+    assert_eq!(worker, WORKER);
+    claim.activation
+}
+
 /// Retries `f` while Quicksilver or the CDN are still starting.
 async fn eventually<T, F: Future<Output = Result<T, Error>>>(what: &str, f: impl Fn() -> F) -> T {
     harness::until_some(
@@ -572,6 +584,7 @@ async fn check(compute: NodeHandle) -> Vec<String> {
     // The first deploy, waited for and active, retried while the services start.
     let a = files("a");
     let (full, _) = deployer(usize::MAX, false);
+    eventually("the claim", || full.claim(OWNER, WORKER)).await;
     let revision = eventually("first deploy", || full.deploy(request("a", &a, true))).await;
     assert_eq!(
         ok(|| deploy::active(&client, WORKER, revision))
@@ -654,7 +667,7 @@ async fn check(compute: NodeHandle) -> Vec<String> {
 
     // Rollback to a, whose holders verified its artifacts, with S3 empty.
     let s3 = std::mem::take(&mut *Memory::shared().0.lock().unwrap());
-    let revision = full.activate(WORKER, "a").await.unwrap();
+    let revision = harness::activate(&full, OWNER, WORKER, "a").await.unwrap();
     assert_eq!(
         ok(|| deploy::active(&client, WORKER, revision))
             .await
@@ -683,7 +696,9 @@ async fn check(compute: NodeHandle) -> Vec<String> {
         0,
         Box::pin(async {
             let (other, _) = deployer(usize::MAX, false);
-            other.activate(WORKER, "k1").await.unwrap();
+            harness::activate(&other, OWNER, WORKER, "k1")
+                .await
+                .unwrap();
         }),
     );
     let (racing, _) = deployer_with(usize::MAX, false, false, Some(race));
@@ -694,7 +709,7 @@ async fn check(compute: NodeHandle) -> Vec<String> {
     ));
     assert!(retained(&client, "k1", &site).await.is_some());
     // An activation that loses the race to its deployment's delete is refused.
-    let revision = full.activate(WORKER, "a").await.unwrap();
+    let revision = harness::activate(&full, OWNER, WORKER, "a").await.unwrap();
     let race: Race = (
         0,
         Box::pin(async {
@@ -702,9 +717,10 @@ async fn check(compute: NodeHandle) -> Vec<String> {
             other.delete(WORKER, "k2", &files("k2")).await.unwrap();
         }),
     );
+    let expected = latest(&full).await;
     let (racing, _) = deployer_with(usize::MAX, false, false, Some(race));
     assert!(matches!(
-        racing.activate(WORKER, "k2").await,
+        racing.activate(WORKER, "k2", &expected).await,
         Err(Error::Invalid(_))
     ));
     assert_eq!(
@@ -749,7 +765,7 @@ async fn check(compute: NodeHandle) -> Vec<String> {
         Some("f")
     );
     assert!(retained(&client, "f", &site).await.is_some());
-    flaky.activate(WORKER, "a").await.unwrap();
+    harness::activate(&flaky, OWNER, WORKER, "a").await.unwrap();
     flaky.delete(WORKER, "f", &site).await.unwrap();
     harness::until_some(
         "f's deletion reaches Quicksilver",
@@ -801,6 +817,7 @@ async fn check(compute: NodeHandle) -> Vec<String> {
     full.delete(WORKER, id, &site).await.unwrap();
     trace.push(format!("{id} deleted at {released}"));
     trace.push(started_first(&client, &full, compute).await);
+    trace.push(names(&client, &full).await);
     trace
 }
 
@@ -824,7 +841,7 @@ async fn started_first(client: &Client, full: &Deployer, compute: NodeHandle) ->
         }
     }
     assert!(matches!(
-        full.activate(WORKER, "broken").await,
+        harness::activate(full, OWNER, WORKER, "broken").await,
         Err(Error::Invalid(_))
     ));
     // It is live, and so deleted like any other: the active one would be refused.
@@ -839,16 +856,17 @@ async fn started_first(client: &Client, full: &Deployer, compute: NodeHandle) ->
             other.delete(WORKER, "m", &files("m")).await.unwrap();
         }),
     );
+    let expected = latest(full).await;
     let (racing, _) = deployer_with(usize::MAX, false, false, Some(race));
     assert!(matches!(
-        racing.activate(WORKER, "m").await,
+        racing.activate(WORKER, "m", &expected).await,
         Err(Error::Invalid(_))
     ));
 
     // Without a Compute host nobody can tell, now or once the relays have dropped it.
     Handle::current().kill(compute.id());
     for _ in 0..2 {
-        match full.activate(WORKER, "k1").await {
+        match full.activate(WORKER, "k1", &expected).await {
             Err(Error::Unavailable(_)) => {}
             other => panic!("an activation without a Compute host: {other:?}"),
         }
@@ -858,6 +876,7 @@ async fn started_first(client: &Client, full: &Deployer, compute: NodeHandle) ->
     let site = files("site").split_off(1);
     let mut assets = request("site", &site, false);
     assets.record.worker_id = "w2".into();
+    full.claim(OWNER, "w2").await.unwrap();
     let revision = full.deploy(assets).await.unwrap();
     active("w2", revision, "site").await;
     // Nothing above replaced the active deployment.
@@ -865,10 +884,116 @@ async fn started_first(client: &Client, full: &Deployer, compute: NodeHandle) ->
 
     Handle::current().restart(compute.id());
     eventually("a rollback once a host is back", || {
-        full.activate(WORKER, "k1")
+        full.activate(WORKER, "k1", &expected)
     })
     .await;
     "started before activation".into()
+}
+
+/// #305: names in use, and deploys that another activation overtakes.
+async fn names(client: &Client, full: &Deployer) -> String {
+    let refused = |result: Result<u64, Error>, reason: &str| match result {
+        Err(Error::Invalid(error)) if error.contains(reason) => {}
+        other => panic!("not refused as {reason:?}: {other:?}"),
+    };
+    let serves = async |worker: &str, revision: u64, id: &str| {
+        let active = ok(|| deploy::active(client, worker, revision)).await;
+        assert_eq!(active.as_deref(), Some(id), "{worker}");
+    };
+    // Without a Worker, a deployment needs no Compute host.
+    let site = files("named").split_off(1);
+    let of = |id, owner: &str, worker: &str, activate| {
+        let mut deploy = request(id, &site, false);
+        deploy.record.owner = owner.into();
+        deploy.record.worker_id = worker.into();
+        deploy.activate = activate;
+        deploy
+    };
+
+    // Two tenants at once.
+    let (other, _) = deployer(usize::MAX, false);
+    let (one, two) = tokio::join!(full.claim("one", "shop"), other.claim("two", "shop"));
+    let (one, two) = (one.unwrap().0, two.unwrap().0);
+    let (first, second) = if one == "shop" {
+        (("one", one, "s-one"), ("two", two, "s-two"))
+    } else {
+        (("two", two, "s-two"), ("one", one, "s-one"))
+    };
+    assert_eq!(first.1, "shop");
+    assert_eq!(second.1, deploy::unique(second.0, "shop"));
+    let (a, b) = tokio::join!(
+        full.deploy(of(first.2, first.0, &first.1, true)),
+        other.deploy(of(second.2, second.0, &second.1, true))
+    );
+    let revision = a.unwrap().max(b.unwrap());
+    serves(&first.1, revision, first.2).await;
+    serves(&second.1, revision, second.2).await;
+
+    // Neither changes the other's.
+    for ((owner, _, id), (_, worker, active)) in [(&first, &second), (&second, &first)] {
+        let theirs = "another tenant";
+        refused(full.deploy(of("s-new", owner, worker, true)).await, theirs);
+        refused(full.activate(worker, id, "").await, "another Worker");
+        refused(full.route("x.example.com", worker, owner).await, theirs);
+        refused(full.unroute("x.example.com", worker, owner).await, theirs);
+        refused(full.delete_worker(worker, owner).await, theirs);
+        refused(full.free(worker, owner).await, theirs);
+        serves(worker, revision, active).await;
+    }
+
+    // The name passes on only once its Worker is deleted, and not to a tenant that has an address already.
+    refused(full.free("shop", first.0).await, "is not deleted");
+    full.delete_worker("shop", first.0).await.unwrap();
+    full.free("shop", first.0).await.unwrap();
+    assert_eq!(full.claim(second.0, "shop").await.unwrap().0, second.1);
+    let (worker, claim) = full.claim("three", "shop").await.unwrap();
+    assert_eq!(worker, "shop");
+    // What its last tenant left there stays inactive.
+    let left = full.activate("shop", first.2, &claim.activation).await;
+    refused(left, "another tenant");
+
+    // A deploy that stopped before its activation: rerun after another activation, also one that was rolled back, and
+    // after the Worker was deleted and claimed again.
+    let later = async |id, activate| full.deploy(of(id, "three", "shop", activate)).await;
+    later("v1", true).await.unwrap();
+    later("v2", false).await.unwrap();
+    later("v3", false).await.unwrap();
+    later("v4", true).await.unwrap();
+    refused(later("v2", true).await, "changed since");
+    let revision = harness::activate(full, "three", "shop", "v1")
+        .await
+        .unwrap();
+    refused(later("v2", true).await, "changed since");
+    // One that finished, and was replaced.
+    refused(later("v4", true).await, "changed since");
+    serves("shop", revision, "v1").await;
+    full.delete_worker("shop", "three").await.unwrap();
+    refused(later("v1", true).await, "changed since");
+    full.free("shop", "three").await.unwrap();
+    full.claim("three", "shop").await.unwrap();
+    refused(later("v3", true).await, "changed since");
+    // Without one in between, the rerun activates.
+    later("v5", false).await.unwrap();
+    let revision = later("v5", true).await.unwrap();
+    serves("shop", revision, "v5").await;
+    assert_eq!(later("v5", true).await.map(|_| ()), Ok(()));
+
+    // A Worker from before names were claimed is still its tenant's.
+    let key = deploy::claim_key("shop").unwrap();
+    (full.publisher.bulks)
+        .commit(
+            QUICKSILVER_DATASET,
+            deploy::NAMESPACE,
+            vec![(key, None)],
+            None,
+        )
+        .await
+        .unwrap();
+    let four = full.claim("four", "shop").await.unwrap().0;
+    assert_eq!(four, deploy::unique("four", "shop"));
+    assert_eq!(full.claim("three", "shop").await.unwrap().0, "shop");
+    serves("shop", revision, "v5").await;
+    "names are held by one tenant, and reruns replace nothing later".into()
 }
 
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)] // A fresh test thread, with room for the scenario's futures, resets the simulator's seeded std map hashing.

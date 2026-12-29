@@ -58,6 +58,7 @@ pub struct Queue {
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Consumer {
+    /// The name the queue's owner chose for the Worker, which each delivery resolves ([`crate::deploy::resolve`]).
     #[prost(string, tag = "1")]
     pub worker: String,
     #[prost(uint32, tag = "2")]

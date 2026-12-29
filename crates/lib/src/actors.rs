@@ -39,7 +39,7 @@ const MAX_REGION: usize = 32;
 /// 128 bits in base32.
 const ENCODED: usize = 26;
 /// RFC 4648 lowercase.
-const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+pub(crate) const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
