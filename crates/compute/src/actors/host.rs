@@ -180,7 +180,7 @@ impl ActorHost {
                     let (host, actor, key, cell) =
                         (self.clone(), actor.clone(), key.clone(), cell.clone());
                     // A cancelled Gateway Wake must not leave a live held claim without an instance/timer.
-                    tokio::spawn(async move {
+                    bedrock_lib::ray::spawn(async move {
                         if let Some(stopped) = awake.take() {
                             host.0.expired(&stopped).await;
                         }

@@ -1370,7 +1370,7 @@ impl Drop for Running {
     fn drop(&mut self) {
         if matches!(self.target, Target::Object { .. }) {
             let (loaded, target) = (self.loaded.clone(), self.target.clone());
-            tokio::spawn(async move { loaded.release(&target).await });
+            ray::spawn(async move { loaded.release(&target).await });
         }
     }
 }
