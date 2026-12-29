@@ -630,6 +630,7 @@ pub async fn deploy(cluster: &Cluster, mut upload: Upload, tenant: String) -> Re
         },
         crons: std::mem::take(&mut upload.cron),
         limits: wrangler.as_ref().and_then(|extra| extra.limits),
+        ..Default::default()
     };
     let now = i64::try_from(bedrock_lib::wall_ms())?;
     let today = chrono::DateTime::from_timestamp_millis(now).ok_or("the clock is wrong")?;
