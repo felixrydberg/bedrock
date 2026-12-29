@@ -78,7 +78,7 @@ fn a_unique_name_is_one_label_of_its_tenant() {
     // The owner and the name are kept apart.
     assert_ne!(unique("on", "eshop"), unique("one", "shop"));
     assert!(unique("one", "shop").starts_with("shop-"));
-    let long = "a".repeat(63);
+    let long = "x".repeat(63);
     for name in ["shop", "a", "my-app_2", &long, &long[..62], &long[..32]] {
         let unique = unique("one", name);
         assert!(is_label(name) && is_label(&unique), "{unique}");
