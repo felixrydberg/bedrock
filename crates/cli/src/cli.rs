@@ -337,7 +337,7 @@ async fn status(cluster: &Cluster) -> Result<Answer> {
     for service in bedrock_lib::datasets::capabilities::SERVICES {
         let summary = match cluster.client.routes(service, None).await {
             Ok(table) => {
-                ok &= decode::healthy(&table);
+                ok &= decode::healthy(service, &table);
                 decode::summary(&table)
             }
             Err(status) => {

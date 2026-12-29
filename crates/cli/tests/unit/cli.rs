@@ -250,15 +250,33 @@ fn a_table_of_a_relay_that_is_behind_is_not_healthy() {
         ..Default::default()
     };
     let healthy = |current| {
-        decode::healthy(&Table {
+        let table = Table {
             revision: 1,
             current,
             members: [("a".into(), member.clone())].into(),
             directories: Default::default(),
-        })
+        };
+        decode::healthy("kv", &table)
     };
     assert!(healthy(true));
     assert!(!healthy(false));
+}
+
+#[test]
+fn only_analytics_is_healthy_without_members() {
+    let healthy = |service, current| {
+        let table = Table {
+            revision: 0,
+            current,
+            members: Default::default(),
+            directories: Default::default(),
+        };
+        decode::healthy(service, &table)
+    };
+    for service in capabilities::SERVICES {
+        assert_eq!(healthy(service, true), service == "analytics", "{service}");
+    }
+    assert!(!healthy("analytics", false));
 }
 
 #[test]

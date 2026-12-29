@@ -6,6 +6,7 @@ use raft::eraftpb::{ConfState, Entry, EntryType, HardState, Snapshot};
 use sha2::{Digest, Sha256};
 use tonic::Status;
 
+use bedrock_lib::datasets::capabilities::ANALYTICS;
 use bedrock_lib::membership::{DATASET, SERVICES, namespace, token, validate_drain};
 use bedrock_lib::reconciliation::drain::{Drain, Scope};
 use bedrock_lib::replication::raft::{self as raft_core, Machine};
@@ -206,7 +207,7 @@ impl ControlSaved for Saved {
             return Err("control disk format/cell/voter configuration mismatch".into());
         }
         if let Some(state) = &mut disk.state {
-            upgrade_missing_services(state, &disk.cell);
+            add_analytics(state, &disk.cell);
         }
         let saved = Self {
             hard: HardState::parse_from_bytes(&disk.hard).map_err(|e| e.to_string())?,
@@ -229,7 +230,7 @@ impl ControlSaved for Saved {
         if state.applied > 0 {
             let mut snapshot = State::decode(unchecked(&self.snapshot.data)?.as_slice())
                 .map_err(|e| e.to_string())?;
-            upgrade_missing_services(&mut snapshot, &self.disk.cell);
+            add_analytics(&mut snapshot, &self.disk.cell);
             if snapshot != *state {
                 return Err("control snapshot differs from applied state".into());
             }
@@ -244,15 +245,13 @@ fn conf(count: usize) -> ConfState {
     state
 }
 
-/// Adds empty namespaces for services added after this state was written, leaving unknown namespaces
-/// untouched so validation still rejects them.
-fn upgrade_missing_services(state: &mut State, cell: &str) {
-    for service in SERVICES {
-        state
-            .namespaces
-            .entry(namespace(service, cell))
-            .or_default();
-    }
+/// Adds the empty `analytics` namespace to a state written before that service existed (#232). Any other missing
+/// namespace is lost state, which [`validate_state`] refuses.
+fn add_analytics(state: &mut State, cell: &str) {
+    state
+        .namespaces
+        .entry(namespace(ANALYTICS, cell))
+        .or_default();
 }
 
 fn validate_state(state: &State, cell: &str) -> Result<(), String> {
@@ -542,7 +541,7 @@ impl Machine for Disk {
     fn restore(&mut self, snapshot: &Snapshot) -> Result<(), String> {
         let mut state =
             State::decode(unchecked(&snapshot.data)?.as_slice()).map_err(|e| e.to_string())?;
-        upgrade_missing_services(&mut state, &self.cell);
+        add_analytics(&mut state, &self.cell);
         validate_state(&state, &self.cell)?;
         if state.applied != snapshot.get_metadata().index
             || state.term != snapshot.get_metadata().term

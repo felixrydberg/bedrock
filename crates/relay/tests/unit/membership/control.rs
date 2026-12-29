@@ -962,6 +962,22 @@ fn six_service_control_disk_upgrades_with_empty_analytics_and_rejects_unknown_na
         Namespace::default()
     );
 
+    // Only `analytics` may be missing: a state that lost another service's namespace is refused, not emptied.
+    for base in [&old_state, &six_state] {
+        let mut lost_state = base.clone();
+        lost_state.namespaces.remove("cdn.sto-1").unwrap();
+        let mut lost_snapshot = saved.snapshot.clone();
+        lost_snapshot.set_data(disk::checked(lost_state.encode_to_vec()).into());
+        let refused = Some("invalid control state cardinality");
+        assert_eq!(target.restore(&lost_snapshot).err().as_deref(), refused);
+        saved.disk.state = Some(lost_state);
+        saved.snapshot = lost_snapshot;
+        let lost_engine = MemoryEngine::new("lost-namespace");
+        saved.persist(&lost_engine).unwrap();
+        let opened = Saved::open(&lost_engine, &config(0));
+        assert_eq!(opened.err().as_deref(), refused);
+    }
+
     // A disk with an unknown namespace (even replacing a missing newer service) still fails closed.
     let mut foreign_state = six_state.clone();
     foreign_state
