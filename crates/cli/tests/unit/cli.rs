@@ -213,6 +213,10 @@ fn workers_gather_what_names_them() {
     });
     assert_eq!(workers["site"], site);
     assert_eq!(workers["other"]["hostnames"], json!(["other.example.com"]));
+    // What an interrupted delete left does not pass to the name's next tenant.
+    assert_eq!(worker::abandoned(&workers["site"]), None);
+    let left = json!(["other.example.com"]);
+    assert_eq!(worker::abandoned(&workers["other"]), Some(&left));
 }
 
 #[test]

@@ -427,8 +427,18 @@ async fn scenario() -> Vec<String> {
             })
             .await;
 
-            until("another tenant's claim", || async {
-                deployer().claim("another", LATE).await.ok()
+            // Live, and never given this tenant's messages.
+            let theirs = Deployment {
+                worker_id: LATE.into(),
+                owner: "another".into(),
+                ..deployment.clone()
+            };
+            let key = deploy::deployment_key("theirs").unwrap();
+            put(deploy::NAMESPACE, &key, theirs.encode_to_vec()).await;
+            until("another tenant's activation", || async {
+                harness::activate(&deployer(), "another", LATE, "theirs")
+                    .await
+                    .ok()
             })
             .await;
 
@@ -441,6 +451,10 @@ async fn scenario() -> Vec<String> {
             let jobs = queue::actor(&jobs);
 
             tokio::time::sleep(Duration::from_secs(60)).await;
+            {
+                let log = log.lock().unwrap();
+                assert!(log.acked.is_empty() && log.dead.is_empty());
+            }
             let (unique, _) = until("a claim of the name in use", || async {
                 deployer().claim(OWNER, LATE).await.ok()
             })

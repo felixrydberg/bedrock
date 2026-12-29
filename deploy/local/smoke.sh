@@ -271,6 +271,7 @@ released() {
   files=$(cli cdn list smoke-site) && ! grep -qF -- "$first" <<<"$files"
 }
 retry released
+refused worker deploy smoke-left --assets "$work/assets"
 cli worker delete smoke-left >/dev/null
 retry cli worker deploy smoke-left --assets "$work/assets" >/dev/null
 cli worker delete smoke-left >/dev/null

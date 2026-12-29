@@ -910,17 +910,21 @@ async fn names(client: &Client, full: &Deployer) -> String {
         deploy
     };
 
-    // Two tenants at once.
+    // Two tenants at once: both read the name as free, and the first commit gets it.
+    let race: Race = (
+        0,
+        Box::pin(async {
+            let (other, _) = deployer(usize::MAX, false);
+            let (worker, _) = other.claim("two", "shop").await.unwrap();
+            assert_eq!(worker, "shop");
+        }),
+    );
+    let (racing, _) = deployer_with(usize::MAX, false, false, Some(race));
+    let (worker, _) = racing.claim("one", "shop").await.unwrap();
+    assert_eq!(worker, deploy::unique("one", "shop"));
+    let first = ("two", "shop".to_owned(), "s-two");
+    let second = ("one", worker, "s-one");
     let (other, _) = deployer(usize::MAX, false);
-    let (one, two) = tokio::join!(full.claim("one", "shop"), other.claim("two", "shop"));
-    let (one, two) = (one.unwrap().0, two.unwrap().0);
-    let (first, second) = if one == "shop" {
-        (("one", one, "s-one"), ("two", two, "s-two"))
-    } else {
-        (("two", two, "s-two"), ("one", one, "s-one"))
-    };
-    assert_eq!(first.1, "shop");
-    assert_eq!(second.1, deploy::unique(second.0, "shop"));
     let (a, b) = tokio::join!(
         full.deploy(of(first.2, first.0, &first.1, true)),
         other.deploy(of(second.2, second.0, &second.1, true))

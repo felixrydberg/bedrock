@@ -1238,7 +1238,8 @@ issue, its body is written from those sections in the usual template. All are cr
       the one it found first and activates only while that is the latest, so of two overlapping deploys the first to activate
       wins, and a repeated one never undoes a later deploy or rollback. A queue stores the name its tenant chose, and each
       delivery resolves it. A Worker from before this is its active deployment's owner's; without an active deployment its
-      name is free. An older publisher does not check claims: upgrade every one of them together.
+      name is free. An older publisher does not check claims: upgrade every one of them
+      together, after the Compute hosts, which resolve the queues' names.
     - **No derived state.** Holders keep path rows and ref keys as ordinary L2 range data, rebuilt by range bootstrap (B-21).
       Ref keys arriving trigger prewarming (B-34); the last ref key of an artifact leaving makes it a GC candidate (B-44).
     - **Storage tiers.** L2 owners keep path rows and ref keys on disk and never evict them; they hold artifact bytes until idle

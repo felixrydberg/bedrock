@@ -269,6 +269,15 @@ pub(super) fn belongs(
     }
 }
 
+/// The hostnames of a Worker without an active deployment: only an interrupted delete leaves them, and one from before names
+/// were claimed left the name free too (#305).
+pub(super) fn abandoned(worker: &Value) -> Option<&Value> {
+    let left = worker["hostnames"]
+        .as_array()
+        .is_some_and(|h| !h.is_empty());
+    (worker["active"].is_null() && left).then(|| &worker["hostnames"])
+}
+
 pub(super) async fn records(cluster: &Cluster) -> Result<Vec<Row>> {
     Ok(oldest_first(
         cluster.rows(QUICKSILVER, NAMESPACE, "").await?.1,
@@ -653,6 +662,9 @@ pub async fn deploy(cluster: &Cluster, mut upload: Upload, tenant: String) -> Re
     let (worker, _) = deployer.claim(&tenant, &upload.worker).await?;
     let rows = records(cluster).await?;
     let existing = summaries(&rows).remove(&worker);
+    if let Some(hostnames) = existing.as_ref().and_then(abandoned) {
+        return Err(format!("a deleted Worker {worker} left the hostnames {hostnames}, which would serve this one: run `worker delete {}` first", upload.worker).into());
+    }
     let serving = existing.as_ref().and_then(|found| found["active"].as_str());
 
     let created = match &wrangler {
