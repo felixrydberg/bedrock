@@ -242,7 +242,13 @@ deploy redeploy DeletedFinal
 deploy delete-active ActiveLive
 deploy activate-any ActiveLive
 deploy activate-unstarted ActiveStarts
+deploy claim-blind DistinctNames
+deploy claim-first-free OneAddress
+deploy activate-unowned ActiveOwned
+deploy free-active ActiveOwned
+deploy reread NoReplace
 deploy none NeverActive
+deploy none NeverUnique
 cron activate-deleting LiveMarker
 cron clear-early NoOrphan
 cron apply-any NewestWins
