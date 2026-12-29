@@ -3343,7 +3343,11 @@ async fn wake_crypto_failure_bounds_writer_release_and_returns_crypto_error() {
     let env = Env::new("tenant-a", "eu").await;
     let (states, placement) = start_volume_slots().await;
     for state in &states {
-        state.lock().unwrap().stall_release.store(true, Ordering::SeqCst);
+        state
+            .lock()
+            .unwrap()
+            .stall_release
+            .store(true, Ordering::SeqCst);
     }
     env.manager.revoke("tenant-a", "eu").await.unwrap();
 
