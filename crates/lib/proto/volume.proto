@@ -243,6 +243,8 @@ message InvokeRequest {
   // revision or later is `owner`'s; `actor.id` only picks the host. Set by management alone. The payload answered is a
   // `CloseReply`.
   optional uint64 close = 9;
+  // The ray ID of the public request that sent this event (#253), for logs alone. The Gateway it entered sets it.
+  string ray = 10;
 }
 // `holder` served the event, or with `redirect` holds the actor live elsewhere and `payload` is empty. A nonzero `code`
 // (a gRPC code, with `message`) is the host's failure: the event ran or may have, so it is an answer, never re-sent. Only

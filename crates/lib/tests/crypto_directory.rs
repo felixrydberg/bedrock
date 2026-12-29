@@ -170,7 +170,8 @@ impl Bulks for TestBulks {
 
         let rev =
             Bulks::commit(&self.writer, dataset, namespace, changes.clone(), expected).await?;
-        let mut state = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap();
+        let state = &mut *guard;
         let (revision, entries) = if namespace == bedrock_lib::deploy::NAMESPACE {
             (&mut state.deploy_revision, &mut state.deploy_entries)
         } else {
@@ -187,7 +188,7 @@ impl Bulks for TestBulks {
                 }
             }
         }
-        drop(state);
+        drop(guard);
         if self.inject_lost_ack_once.swap(false, Ordering::SeqCst) {
             self.lost_ack_count.fetch_add(1, Ordering::SeqCst);
             return Err(cdn::Error::Unavailable("simulated lost ack".into()));

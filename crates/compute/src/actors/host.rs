@@ -200,7 +200,7 @@ impl ActorHost {
                     let (host, actor, key, cell) =
                         (self.clone(), actor.clone(), key.clone(), cell.clone());
                     // A cancelled Gateway Wake must not leave a live held claim without an instance/timer.
-                    tokio::spawn(async move {
+                    bedrock_lib::ray::spawn(async move {
                         if let Some(stopped) = awake.take() {
                             host.0.expired(&stopped).await;
                         }
@@ -890,7 +890,7 @@ impl Awake {
             {
                 // Its own task: a commit that is dropped fences the storage, under a running step.
                 let call = self.clone().beside(request.clone(), tenant.clone(), busy);
-                return tokio::spawn(call).await.unwrap_or_else(|error| {
+                return bedrock_lib::ray::spawn(call).await.unwrap_or_else(|error| {
                     Err(Error::Handler(format!("the call failed: {error}")))
                 });
             }
@@ -918,7 +918,7 @@ impl Awake {
                 None => gate.await,
             };
             // Its own task, so that only the wait above ends with the caller.
-            tokio::spawn(Box::pin(self.clone().run(event, arrived, instance, busy)))
+            bedrock_lib::ray::spawn(Box::pin(self.clone().run(event, arrived, instance, busy)))
                 .await
                 .unwrap_or_else(|error| Err(Error::Handler(format!("the event failed: {error}"))))
         })

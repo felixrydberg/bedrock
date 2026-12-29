@@ -316,7 +316,7 @@ impl Sockets {
         let told = self.owners.subscribe();
         let (respond, answer) = tokio::sync::oneshot::channel();
         // The task owns cleanup even if the client leaves during the request or the handshake.
-        tokio::spawn(async move {
+        bedrock_lib::ray::spawn(async move {
             let mut opened = None;
             let response = match running.await {
                 Ok((response, true)) => match switching(handshake, response, head.headers()) {
