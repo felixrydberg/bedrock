@@ -29,7 +29,7 @@
 \* without checking that it is still free; "claim-first-free" takes a free name before looking for the one held;
 \* "activate-unowned" activates at an address another tenant may have claimed since; "free-active" frees the name of a
 \* Worker with an active deployment; "reread" has a rerun record the activation ID it finds.
-EXTENDS FiniteSets
+EXTENDS Naturals, FiniteSets
 CONSTANTS Deployers, Deleters, Files, Bug
 \* `marked` is history: some delete has marked the record deleted. `starts` is whether the script can start, and
 \* `started` whether a host has started it.
