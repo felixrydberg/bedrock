@@ -1987,6 +1987,7 @@ async fn a_bundle_workerd_cannot_start_is_told_from_a_host_that_cannot_run_it() 
                 ..Default::default()
             },
             compiled: None,
+            secrets: Default::default(),
         };
         sandbox.launch(Arc::new(bundle)).await.err()
     };
