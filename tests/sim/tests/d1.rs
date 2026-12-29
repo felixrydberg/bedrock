@@ -17,6 +17,7 @@
 //!   wrong key is refused.
 //! - A database is warm when its delete answers success. The next `SELECT`, public or from a binding, is refused, and two
 //!   slots hold its tombstone. It stays refused while its record reads as active again, as in a replica that lags.
+//! - Compute's log line of the event a public request sends has that request's ray ID (#253).
 //! - Another's holder is killed once a seeded number of slots hold its `DELETE`. That request does not answer success, a
 //!   retry does, and nothing runs on the database afterwards, also once the killed host is back.
 //!
@@ -67,6 +68,7 @@ use bedrock_lib::d1;
 use bedrock_lib::datasets::capabilities::VOLUME;
 use bedrock_lib::node::{ApiConfig, NodeConfig, RelayConfig, ServiceConfig};
 use bedrock_lib::queue;
+use bedrock_lib::ray;
 use bedrock_lib::records;
 use bedrock_lib::replication::pb as rpb;
 use bedrock_lib::sim::{Hooks, install};
@@ -89,6 +91,7 @@ use prost::Message;
 use serde_json::{Value as Json, json};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+use tracing_subscriber::fmt::MakeWriter;
 
 const API: &str = "10.0.9.1";
 const TOKEN: &str = "simulation-writer-token";
@@ -102,6 +105,8 @@ const COMPUTES: [&str; 2] = ["10.0.9.51", "10.0.9.52"];
 const OWNER: &str = "tenant";
 const OTHER: &str = "intruder";
 const API_HOST: &str = "api.test";
+/// What Compute logged in [`deletion`], from debug up.
+static LOG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 const BATCHES: u64 = 12;
 const ROWS: u64 = 10;
 
@@ -389,7 +394,16 @@ fn claims(disks: &Disks, actor: &pb::Actor) -> Vec<pb::ClaimRecord> {
 /// One request to the public D1 API for `path` under `/client/v4/accounts/`: `Some((status, envelope))`, or `None`
 /// without an answer. It always claims other owners too: were those headers passed on, the database would refuse it.
 async fn call(method: &str, path: &str, key: &str, body: Json) -> Option<(u16, Json)> {
-    let request = hyper::Request::builder()
+    let request = public(method, path, key, body);
+    let address = format!("{GATEWAY}:7080");
+    let (status, body) = bedrock_lib::http::send(&address, None, request, Duration::from_secs(60))
+        .await
+        .ok()?;
+    Some((status.as_u16(), serde_json::from_slice(&body).unwrap()))
+}
+
+fn public(method: &str, path: &str, key: &str, body: Json) -> hyper::Request<Full<Bytes>> {
+    hyper::Request::builder()
         .method(method)
         .uri(format!("/client/v4/accounts/{path}"))
         .header("host", API_HOST)
@@ -397,12 +411,28 @@ async fn call(method: &str, path: &str, key: &str, body: Json) -> Option<(u16, J
         .header("bedrock-owner", OTHER)
         .header("bedrock-owner", OWNER)
         .body(Full::new(Bytes::from(body.to_string())))
-        .unwrap();
-    let address = format!("{GATEWAY}:7080");
-    let (status, body) = bedrock_lib::http::send(&address, None, request, Duration::from_secs(60))
-        .await
-        .ok()?;
-    Some((status.as_u16(), serde_json::from_slice(&body).unwrap()))
+        .unwrap()
+}
+
+/// Sends `request`, which answers 200 with a ray ID that is on Compute's log line of its event at database `id`.
+async fn assert_logged(request: hyper::Request<Full<Bytes>>, id: &str) {
+    // `tracing` decides once per process whether a log line is wanted. For these, another test's thread, which logs
+    // nothing, may have come first; earlier requests ran them here too, so this decides again for this thread.
+    tracing::callsite::rebuild_interest_cache();
+    let stream = tokio::net::TcpStream::connect(format!("{GATEWAY}:7080"));
+    let io = hyper_util::rt::TokioIo::new(stream.await.unwrap());
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(io).await.unwrap();
+    tokio::spawn(connection);
+    let response = sender.send_request(request).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let ray = response.headers()[ray::HEADER].to_str().unwrap();
+    let log = String::from_utf8(LOG.lock().unwrap().clone()).unwrap();
+    let logged = |line: &str| {
+        [ray, "bedrock_compute", id]
+            .iter()
+            .all(|s| line.contains(s))
+    };
+    assert!(log.lines().any(logged), "{ray} and {id} in {log}");
 }
 
 /// Writes a key of `tenant` to `auth/keys`.
@@ -739,6 +769,14 @@ async fn atomicity() -> Vec<String> {
 }
 
 async fn deletion() -> Vec<String> {
+    LOG.lock().unwrap().clear();
+    // In the runtime, which seeds the filter's hash maps. `error` keeps the span of the ray ID, which is `bedrock_lib`'s.
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("error,bedrock_compute=debug")
+        .with_writer(|| LOG.make_writer())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
     let Cluster {
         disks,
         hosts,
@@ -817,6 +855,7 @@ async fn delete_databases(
     assert_eq!(listed(root.clone(), owner.clone()).await, 2);
     assert_eq!(listed(theirs.clone(), other.clone()).await, 0);
     trace.push("created, queried and listed".to_owned());
+    assert_logged(public("POST", &query_users, &owner, select.clone()), users).await;
 
     // A purge in another owner's name deletes nothing.
     let purge = pb::InvokeRequest {
@@ -866,10 +905,8 @@ async fn delete_databases(
     })
     .await;
     assert_gone(&client, users, &owner).await;
-    let (status, _) = call("DELETE", &delete_users, &owner, Json::Null)
-        .await
-        .unwrap();
-    assert_eq!(status, 200, "deleting a deleted actor again");
+    // Deleting a deleted actor again.
+    assert_logged(public("DELETE", &delete_users, &owner, Json::Null), users).await;
     trace.push("a warm database is gone".to_owned());
 
     // The holder dies with its DELETE on some slots and no answer sent.

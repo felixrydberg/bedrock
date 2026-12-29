@@ -5,6 +5,7 @@
 //! - No request, socket message or Worker request fails that never ran, and none runs twice. A handler that was running
 //!   when the process ended may fail: the caller cannot know whether it committed.
 //! - The same when the host's relays answer its leave late, so that it drains for seconds.
+//! - A message on a WebSocket reaches its object with the ray ID its client got with the 101 (#253).
 //!
 //! Replay one seed with `BEDROCK_COMPUTE_STOP_SEED=42` and the documented simulation flags.
 #![cfg(madsim)]
@@ -27,6 +28,7 @@ use bedrock_lib::client::{Client, Location};
 use bedrock_lib::datasets::capabilities::VOLUME;
 use bedrock_lib::deploy::{self, Deployer, Deployment, Settings, State};
 use bedrock_lib::node::{ApiConfig, NodeConfig, RelayConfig, ServiceConfig};
+use bedrock_lib::ray;
 use bedrock_lib::sim::{Hooks, install};
 use bedrock_lib::storage::namespace::NamespaceFactory;
 use bedrock_lib::storage::sim::{Disks, Fingerprint, MemoryFactory};
@@ -204,7 +206,8 @@ impl Instance for Running {
             Event::Socket(event) => {
                 if let Some(frame) = event.frame {
                     self.run(&frame.data).await?;
-                    sockets.send(&event.connection.unwrap().id, frame.data, true)?;
+                    let answer = [frame.data, ray::current().into_bytes()].concat();
+                    sockets.send(&event.connection.unwrap().id, answer, true)?;
                 }
             }
             Event::Alarm(_) => unreachable!("no alarms"),
@@ -340,7 +343,8 @@ async fn until<T, F: Future<Output = Option<T>>>(what: &str, attempt: impl FnMut
     .await
 }
 
-type Socket = WebSocketStream<tokio::net::TcpStream>;
+/// A client's WebSocket and the ray ID of its 101.
+type Socket = (WebSocketStream<tokio::net::TcpStream>, String);
 
 /// One Worker request through the public listener.
 async fn fetch(worker: usize, id: &str) -> Result<(), String> {
@@ -373,18 +377,20 @@ async fn connect(n: usize) -> Option<Socket> {
         .body(())
         .unwrap();
     let opened = tokio_tungstenite::client_async(request, stream).await;
-    opened.ok().map(|(socket, _)| socket)
+    let (socket, response) = opened.ok()?;
+    let ray = response.headers()[ray::HEADER].to_str().unwrap();
+    Some((socket, ray.to_owned()))
 }
 
-/// One message and its echo.
-async fn echo(socket: &mut Socket, id: &str) -> Result<(), String> {
-    let message = tungstenite::Message::Text(id.into());
+/// One message and its echo, which ends in the ray ID its event had.
+async fn echo((socket, ray): &mut Socket, id: &str) -> Result<(), String> {
+    let echoed = tungstenite::Message::Text(format!("{id}{ray}").into());
     socket
-        .send(message.clone())
+        .send(tungstenite::Message::Text(id.into()))
         .await
         .map_err(|e| e.to_string())?;
     match tokio::time::timeout(Duration::from_secs(30), socket.next()).await {
-        Ok(Some(Ok(answer))) if answer == message => Ok(()),
+        Ok(Some(Ok(answer))) if answer == echoed => Ok(()),
         other => Err(format!("{other:?}")),
     }
 }

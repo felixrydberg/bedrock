@@ -57,7 +57,7 @@ pub(crate) async fn delete(api: &Arc<Api>, owner: String, id: &str) -> Result<()
         .ok_or_else(not_found)?;
     let (api, id) = (api.clone(), id.to_owned());
     // Its own task: a client that disconnects does not stop it halfway.
-    tokio::spawn(async move { finish(&api, &owner, &id, revision).await })
+    bedrock_lib::ray::spawn(async move { finish(&api, &owner, &id, revision).await })
         .await
         .map_err(|e| Status::internal(format!("the delete stopped: {e}")))?
 }

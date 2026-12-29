@@ -215,7 +215,9 @@ impl Bulks for TestBulks {
             .await?;
             let mut state = self.state.lock().unwrap();
             state.revision = rev;
-            state.entries.insert(b"concurrent/sentinel".to_vec(), b"1".to_vec());
+            state
+                .entries
+                .insert(b"concurrent/sentinel".to_vec(), b"1".to_vec());
             drop(state);
             self.conflict_count.fetch_add(1, Ordering::SeqCst);
             return Err(cdn::Error::Conflict(rev));
@@ -237,7 +239,10 @@ impl Bulks for TestBulks {
             self.conflict_count.fetch_add(1, Ordering::SeqCst);
             return Err(cdn::Error::Conflict(rev));
         }
-        let batch_bytes: usize = changes.iter().map(|(k, v)| encoded_len(k, v.as_deref())).sum();
+        let batch_bytes: usize = changes
+            .iter()
+            .map(|(k, v)| encoded_len(k, v.as_deref()))
+            .sum();
         let rev =
             Bulks::commit(&self.writer, dataset, namespace, changes.clone(), expected).await?;
         if is_secret_delete {
@@ -1633,7 +1638,10 @@ async fn rotate_kek_bundle_conflict_budget_succeeds_at_15_and_fails_at_16() {
     let key_b = deploy::secrets_key("w-b", 1).unwrap();
     let bundle_kek = |key: &[u8]| {
         let raw = cluster.state.lock().unwrap().entries[key].clone();
-        WorkerSecretsBundle::decode(raw.as_slice()).unwrap().kek_refs["eu"].clone()
+        WorkerSecretsBundle::decode(raw.as_slice())
+            .unwrap()
+            .kek_refs["eu"]
+            .clone()
     };
 
     *cluster.bulks.deploy_conflict_remaining.lock().unwrap() = Some((key_b.clone(), 15));
@@ -1669,8 +1677,14 @@ async fn rotate_kek_bundle_conflict_budget_succeeds_at_15_and_fails_at_16() {
         providers,
         "eu",
     );
-    assert_eq!(resolver.resolve("t1", "w-a", 1, 0).await.unwrap()["S"], "alpha");
-    assert_eq!(resolver.resolve("t1", "w-b", 1, 0).await.unwrap()["S"], "beta");
+    assert_eq!(
+        resolver.resolve("t1", "w-a", 1, 0).await.unwrap()["S"],
+        "alpha"
+    );
+    assert_eq!(
+        resolver.resolve("t1", "w-b", 1, 0).await.unwrap()["S"],
+        "beta"
+    );
 }
 
 #[tokio::test]
@@ -1725,7 +1739,10 @@ async fn delete_worker_batches_secret_tombstones_and_resumes_on_retry() {
     };
 
     *cluster.bulks.allow_secret_deletes.lock().unwrap() = 1;
-    cluster.bulks.fail_secret_deletes.store(true, Ordering::SeqCst);
+    cluster
+        .bulks
+        .fail_secret_deletes
+        .store(true, Ordering::SeqCst);
     let err = deployer.delete_worker("w-del").await.unwrap_err();
     assert!(
         matches!(err, cdn::Error::Unavailable(_)),
@@ -1740,7 +1757,10 @@ async fn delete_worker_batches_secret_tombstones_and_resumes_on_retry() {
     assert!(present(3));
     assert!(present(4));
 
-    cluster.bulks.fail_secret_deletes.store(false, Ordering::SeqCst);
+    cluster
+        .bulks
+        .fail_secret_deletes
+        .store(false, Ordering::SeqCst);
     deployer.delete_worker("w-del").await.unwrap();
     for version in 1..=4 {
         assert!(!present(version), "secret version {version} must be gone");

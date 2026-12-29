@@ -199,7 +199,7 @@ impl Api {
             records::remove::<R>(writes, &id).await.map_err(failed)
         };
         // Its own task: a client that disconnects does not stop it between the two steps.
-        tokio::spawn(finish)
+        bedrock_lib::ray::spawn(finish)
             .await
             .map_err(|e| Status::internal(format!("the delete stopped: {e}")))??;
         Ok(success(Value::Null, None))

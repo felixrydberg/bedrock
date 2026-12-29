@@ -15,14 +15,15 @@
 //!   request that read it while it was live. Without Quicksilver the answer is 503, which nothing caches.
 //! - The `ASSETS` binding (#188 / S-21) answers a path as the Gateway does, in bytes and content type, from the
 //!   pinned deployment's assets only; a miss is that deployment's fallback page, or else 404.
+//! - Every response has a ray ID (#253), the same per seed. The Worker sees its request's, and Compute logs it.
 //! - With no compute host a Worker request answers 503 while assets are still served.
 //! - A warm asset is served with every CDN node down: the Gateway makes no CDN lookup for it.
 //!
 //! Replay one seed with `BEDROCK_DEPLOYMENTS_SEED=42` and the documented simulation flags.
 #![cfg(madsim)]
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bedrock_cdn::artifact_storage::Memory;
@@ -34,6 +35,7 @@ use bedrock_lib::cdn::{self, File, Hash, PathRow, Publisher, WriteApi};
 use bedrock_lib::client::{Client, Location};
 use bedrock_lib::datasets::capabilities::COMPUTE;
 use bedrock_lib::deploy::{Binding, Deploy, Deployer, Deployment, Missing, Settings, Wait};
+use bedrock_lib::ray;
 use bedrock_lib::replication::pb as rpb;
 use bedrock_lib::sim::{Hooks, install};
 use bedrock_lib::storage::StorageEngine;
@@ -47,6 +49,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use madsim::runtime::Handle;
 use prost::Message;
+use tracing_subscriber::fmt::MakeWriter;
 
 const API: &str = "10.0.9.1";
 const S3: &str = "http://10.0.9.99:9000";
@@ -79,9 +82,14 @@ const UPGRADE: &str = "/api/upgrade";
 const SLOW: Duration = Duration::from_secs(5);
 
 /// The compute host's sandbox.
-static SANDBOX: std::sync::Mutex<Option<Arc<TestSandbox>>> = std::sync::Mutex::new(None);
+static SANDBOX: Mutex<Option<Arc<TestSandbox>>> = Mutex::new(None);
 /// Worker invocations it ran.
 static INVOKED: AtomicUsize = AtomicUsize::new(0);
+
+/// Answered with the ray ID the Worker saw, under one of its own.
+const RAY: &str = "/api/ray";
+/// What Compute logged, from debug up.
+static LOG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
 fn home() -> Location {
     Location {
@@ -159,6 +167,21 @@ async fn compute() {
                         && request.url.ends_with(UPGRADE)
                     {
                         tokio::time::sleep(SLOW).await;
+                    }
+                    if let Call::Fetch(request) = &call
+                        && request.url.ends_with(RAY)
+                    {
+                        let mut headers = request.headers.iter();
+                        let seen = headers.find(|h| h.name == ray::HEADER).unwrap();
+                        return Ok(pb::HttpResponse {
+                            status: 200,
+                            headers: vec![pb::Header {
+                                name: ray::HEADER.into(),
+                                value: "worker".into(),
+                            }],
+                            body: seen.value.clone().into_bytes(),
+                            ..Default::default()
+                        });
                     }
                     if let Call::Fetch(request) = call
                         && let Some((_, path)) = request.url.split_once("/api/assets")
@@ -273,6 +296,24 @@ async fn answer(
     path: &str,
     etag: Option<&str>,
 ) -> Option<(u16, String, Bytes)> {
+    let response = send(gateway, method, host, path, etag).await?;
+    let content_type = response.headers().get("content-type");
+    let content_type = content_type
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let content_type = content_type.to_owned();
+    let status = response.status().as_u16();
+    Some((status, content_type, response.into_body()))
+}
+
+/// [`get`], with the whole answer.
+async fn send(
+    gateway: &str,
+    method: &str,
+    host: &str,
+    path: &str,
+    etag: Option<&str>,
+) -> Option<hyper::Response<Bytes>> {
     let mut builder = hyper::Request::builder()
         .method(method)
         .uri(path)
@@ -301,13 +342,11 @@ async fn answer(
             let cacheable = response.headers().contains_key(name);
             assert!(status != 503 || !cacheable, "a 503 with {name}");
         }
-        let content_type = response.headers().get("content-type");
-        let content_type = content_type
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default();
-        let content_type = content_type.to_owned();
-        let body = response.into_body().collect().await.ok()?.to_bytes();
-        Some((status, content_type, body))
+        let rays = response.headers().get_all(ray::HEADER);
+        assert_eq!(rays.iter().count(), 1, "{method} {host}{path}: {status}");
+        let (parts, body) = response.into_parts();
+        let body = body.collect().await.ok()?.to_bytes();
+        Some(hyper::Response::from_parts(parts, body))
     };
     tokio::time::timeout(Duration::from_secs(30), exchange)
         .await
@@ -421,6 +460,14 @@ async fn invoke(
 }
 
 async fn scenario() -> Vec<String> {
+    LOG.lock().unwrap().clear();
+    // In the runtime, which seeds the filter's hash maps. `error` keeps the span of the ray ID, which is `bedrock_lib`'s.
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("error,bedrock_compute=debug")
+        .with_writer(|| LOG.make_writer())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
     let disks = Arc::new(Disks::new(
         Arc::new(|_| None),
         None,
@@ -561,6 +608,25 @@ async fn check(
     until(first, "POST", CUSTOM, "/api/users", 200, "worker a").await;
     assert!(INVOKED.load(Ordering::SeqCst) >= 2);
     trace.push("misses and worker routes reach Invoke".to_owned());
+
+    // An asset, a Worker and an error: only the Worker's request reaches Compute, whose log line has its ray ID.
+    for (host, path, status) in [
+        (CUSTOM, "/app.js", 200),
+        (CUSTOM, RAY, 200),
+        ("nobody.example.com", "/", 404),
+    ] {
+        let response = send(first, "GET", host, path, None).await.unwrap();
+        assert_eq!(response.status(), status);
+        let ray = response.headers()[ray::HEADER].to_str().unwrap();
+        assert!(ray.ends_with("-arn1"), "{ray}");
+        if path == RAY {
+            assert_eq!(response.body(), ray);
+        }
+        let log = String::from_utf8(LOG.lock().unwrap().clone()).unwrap();
+        let logged = |line: &str| line.contains("bedrock_compute") && line.contains(ray);
+        assert_eq!(log.lines().any(logged), path == RAY, "{ray} in {log}");
+        trace.push(format!("{path} has ray {ray}"));
+    }
 
     // The binding answers as the Gateway does.
     for path in [
