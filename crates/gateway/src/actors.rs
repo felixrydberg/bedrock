@@ -369,10 +369,13 @@ impl Router {
             dc: place.dc.clone(),
             cell: place.holder.cell.clone(),
         };
-        let request = pb::InvokeRequest {
+        let mut request = pb::InvokeRequest {
             host: place.holder.host.clone(),
             ..request.clone()
         };
+        if request.ray.is_empty() {
+            request.ray = bedrock_lib::ray::current();
+        }
         if target == self.home {
             return self.deliver(request, deadline).await;
         }

@@ -17,6 +17,7 @@ pub mod node;
 pub mod placement;
 pub mod queue;
 pub mod ratelimit;
+pub mod ray;
 pub mod reads;
 pub mod reconciliation;
 pub mod records;
