@@ -74,20 +74,23 @@ fn a_volume_cell_drain_is_refused_while_its_nodes_hold_slots() {
             (start, owners)
         })
         .collect();
-    let hook = Ranged::new("volume", move || Ok(directory.clone()));
-    let cell = Scope::Cell("c1".into());
-    // The generic hook would call a cell drain done; volume slots would still be there.
-    assert!(matches!(
-        hook.drain(&cell, None),
-        Err(Error::Unsupported { .. })
-    ));
-    assert!(validate_ranged_selection("volume", &drain(cell)).is_err());
-    // A node drain counts the ranges the node still holds.
-    assert_eq!(
-        hook.drain(&Scope::Node("a".into()), None),
-        Ok(Outcome::Moves(1))
-    );
-    assert!(validate_ranged_selection("volume", &drain(Scope::Node("a".into()))).is_ok());
+    for service in ["volume", "analytics"] {
+        let directory = directory.clone();
+        let hook = Ranged::new(service, move || Ok(directory.clone()));
+        let cell = Scope::Cell("c1".into());
+        // The generic hook would call a cell drain done; unpushed ranged state would still be there.
+        assert!(matches!(
+            hook.drain(&cell, None),
+            Err(Error::Unsupported { .. })
+        ));
+        assert!(validate_ranged_selection(service, &drain(cell)).is_err());
+        // A node drain counts the ranges the node still holds.
+        assert_eq!(
+            hook.drain(&Scope::Node("a".into()), None),
+            Ok(Outcome::Moves(1))
+        );
+        assert!(validate_ranged_selection(service, &drain(Scope::Node("a".into()))).is_ok());
+    }
 }
 
 #[test]

@@ -1,173 +1,17 @@
-//! Hash spans, durable range marks (`m/*`) and range sizing.
+//! Durable range marks (`m/*`) and range sizing.
 
-use std::collections::BTreeMap;
 use std::sync::{PoisonError, RwLockReadGuard, RwLockWriteGuard};
 
 use bedrock_lib::placement::span_end;
+use bedrock_lib::ranges::{Spans, bisect_range_size, kept_of, spans_of};
 use bedrock_lib::replication::pb::{RangeSize, Span};
-use bedrock_lib::storage::{ErrorContext, StorageError, StorageResult, WriteBatch};
+use bedrock_lib::storage::{StorageResult, WriteBatch};
 use bedrock_lib::volume as pb;
 use prost::Message as _;
 use tokio::time::Instant;
 
 use super::{Actor, Error, Store, span};
 use crate::serve::LEASE;
-
-/// Hash spans `[start, end)`, each with a generation (0 where it has none): start → (end, generation), with 2⁶⁴ as the
-/// end of the hash space. Touching spans of one generation coalesce.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Spans(BTreeMap<u64, (u128, u64)>);
-
-impl Spans {
-    pub fn contains(&self, hash: u64) -> bool {
-        self.0
-            .range(..=hash)
-            .next_back()
-            .is_some_and(|(_, (end, _))| u128::from(hash) < *end)
-    }
-
-    /// The generation of the one span that covers `[start, end)` (`end` 0 meaning 2⁶⁴).
-    pub fn generation(&self, start: u64, end: u64) -> Option<u64> {
-        self.0
-            .range(..=start)
-            .next_back()
-            .filter(|(_, (e, _))| span_end(end) <= *e)
-            .map(|(_, (_, generation))| *generation)
-    }
-
-    /// Whether `[start, end)` lies inside one span.
-    pub fn covers(&self, start: u64, end: u64) -> bool {
-        self.generation(start, end).is_some()
-    }
-
-    pub fn overlaps(&self, start: u64, end: u64) -> bool {
-        self.0
-            .iter()
-            .any(|(s, (e, _))| u128::from(*s) < span_end(end) && *e > u128::from(start))
-    }
-
-    pub fn add(&mut self, start: u64, end: u64) {
-        self.add_generation(start, end, 0);
-    }
-
-    /// Adds `[start, end)` for `generation`, replacing what it overlaps.
-    pub fn add_generation(&mut self, start: u64, end: u64, generation: u64) {
-        self.remove(start, end);
-        let (mut from, mut to) = (u128::from(start), span_end(end));
-        let touching: Vec<u64> = self
-            .0
-            .iter()
-            .filter(|(s, (e, g))| *g == generation && (u128::from(**s) == to || *e == from))
-            .map(|(s, _)| *s)
-            .collect();
-        for s in touching {
-            let (e, _) = self.0.remove(&s).unwrap();
-            from = from.min(u128::from(s));
-            to = to.max(e);
-        }
-        self.0.insert(from as u64, (to, generation));
-    }
-
-    pub fn remove(&mut self, start: u64, end: u64) {
-        let (from, to) = (u128::from(start), span_end(end));
-        let cut: Vec<(u64, (u128, u64))> = self
-            .0
-            .iter()
-            .filter(|(s, (e, _))| u128::from(**s) < to && *e > from)
-            .map(|(s, e)| (*s, *e))
-            .collect();
-        for (s, (e, g)) in cut {
-            self.0.remove(&s);
-            if u128::from(s) < from {
-                self.0.insert(s, (from, g));
-            }
-            if e > to {
-                self.0.insert(to as u64, (e, g));
-            }
-        }
-    }
-
-    /// The spans as `(start, end)`, `end` 0 meaning 2⁶⁴.
-    pub fn list(&self) -> Vec<(u64, u64)> {
-        self.entries().into_iter().map(|(s, e, _)| (s, e)).collect()
-    }
-
-    /// The spans as `(start, end, generation)`.
-    pub fn entries(&self) -> Vec<(u64, u64, u64)> {
-        self.0
-            .iter()
-            .map(|(s, (e, g))| (*s, if *e == 1 << 64 { 0 } else { *e as u64 }, *g))
-            .collect()
-    }
-
-    /// The parts of these spans inside `[start, end)`.
-    pub fn within(&self, start: u64, end: u64) -> Spans {
-        let mut inside = self.clone();
-        if start > 0 {
-            inside.remove(0, start);
-        }
-        if end != 0 {
-            inside.remove(end, 0);
-        }
-        inside
-    }
-
-    pub(super) fn encode(&self) -> Vec<u8> {
-        self.entries()
-            .into_iter()
-            .flat_map(|(s, e, g)| [s.to_be_bytes(), e.to_be_bytes(), g.to_be_bytes()].concat())
-            .collect()
-    }
-
-    pub(super) fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        let (triples, rest) = bytes.as_chunks::<24>();
-        if !rest.is_empty() {
-            return Err(Error::Storage(StorageError::Corruption(ErrorContext {
-                engine: "volume",
-                instance: "volume".into(),
-                file: None,
-                partition: None,
-                detail: "a range mark is not whole spans".into(),
-            })));
-        }
-        let mut spans = Spans::default();
-        for triple in triples {
-            let word = |i: usize| u64::from_be_bytes(triple[i * 8..i * 8 + 8].try_into().unwrap());
-            if word(1) != 0 && word(1) <= word(0) {
-                return Err(Error::Storage(StorageError::Corruption(ErrorContext {
-                    engine: "volume",
-                    instance: "volume".into(),
-                    file: None,
-                    partition: None,
-                    detail: "a range mark holds an empty span".into(),
-                })));
-            }
-            spans.add_generation(word(0), word(1), word(2));
-        }
-        Ok(spans)
-    }
-}
-
-fn spans_of(kept: &[(u64, u64, u64)]) -> Spans {
-    let mut spans = Spans::default();
-    for (start, end, generation) in kept {
-        spans.add_generation(*start, *end, *generation);
-    }
-    spans
-}
-
-/// The parts of `held` inside `inside` with the same generation.
-fn kept_of(held: &Spans, inside: &Spans) -> Spans {
-    let mut stays = Spans::default();
-    for (start, end, generation) in held.entries() {
-        for (s, e, g) in inside.within(start, end).entries() {
-            if g == generation {
-                stays.add_generation(s, e, g);
-            }
-        }
-    }
-    stays
-}
 
 /// The range marks, as stored under `m/`.
 #[derive(Clone, Default)]
@@ -441,38 +285,14 @@ impl Store {
         Ok(())
     }
 
-    /// Spans as protocol messages.
-    pub fn messages(spans: &Spans) -> Vec<pb::HashSpan> {
-        spans
-            .list()
-            .into_iter()
-            .map(|(start, end)| pb::HashSpan { start, end })
-            .collect()
-    }
-
     /// About how many bytes the slots of `[start, end)` hold (`end` 0 meaning 2⁶⁴), and a hash with about half of them
     /// below it, or 0 when the range is empty or one hash wide. Placement balances ranges on these (#111 / S-03).
     pub fn size(&self, start: u64, end: u64) -> StorageResult<RangeSize> {
-        let bytes = self.engine.approximate_size(&span(start, end))?;
-        let to = span_end(end);
-        let (mut low, mut high) = (u128::from(start), to);
-        // Twenty halvings put the middle within a millionth of the span.
-        for _ in 0..20 {
-            if bytes == 0 || high - low < 2 {
-                break;
-            }
-            let mid = (low + high) / 2;
-            if self.engine.approximate_size(&span(start, mid as u64))? * 2 < bytes {
-                low = mid;
-            } else {
-                high = mid;
-            }
-        }
-        let inside = bytes > 0 && high > u128::from(start) && high < to;
+        let (bytes, middle) = bisect_range_size(self.engine.as_ref(), span, start, end)?;
         Ok(RangeSize {
             span: Some(Span { start, end }),
             bytes,
-            middle: if inside { high as u64 } else { 0 },
+            middle,
             healing: self.healing(start, end)?,
             ..Default::default()
         })

@@ -137,7 +137,7 @@ pub struct Service {
     /// Serve only ranges the store holds a complete copy of (S-06).
     gated: bool,
     /// Appends, reads and scans served, by range, for placement (#127 / S-19).
-    pub load: Arc<crate::load::Load>,
+    pub load: Arc<bedrock_lib::ranges::Load>,
 }
 
 /// When each holder host was last seen, by (cell, host).
@@ -415,7 +415,7 @@ impl pb::volume_server::Volume for Service {
         let outcome = self.append_once(actor, &request).await?;
         let bytes: usize = request.entries.iter().map(Message::encoded_len).sum();
         self.load
-            .record(hash, 1 + bytes as u64 / crate::load::APPEND_BYTES);
+            .record(hash, 1 + bytes as u64 / bedrock_lib::ranges::APPEND_BYTES);
         // A slot whose log ends below what S3 holds skips to it, so a holder that recovered from a slot that truncated
         // can append here (S-06, `Skip` in volume.tla). The answer then names the new end, from which the holder
         // resends.
@@ -776,7 +776,9 @@ impl pb::volume_server::Volume for Service {
         })
         .await?
         .map_err(|e| status(e.into()))?;
-        let repaired = Store::messages(&self.store.repaired().within(request.start, request.end));
+        let repaired = bedrock_lib::ranges::hash_spans(
+            &self.store.repaired().within(request.start, request.end),
+        );
         let (closed, left) = (request.closed_after)
             .map(|after| self.store.closed_after(&after, request.limit))
             .unwrap_or_default();

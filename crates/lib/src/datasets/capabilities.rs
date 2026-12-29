@@ -10,9 +10,11 @@ pub const VOLUME: &str = "volume";
 pub const GATEWAY: &str = "gateway";
 /// `bedrock-compute`: actor hosts are members of their cell (#116 / S-08), with no datasets.
 pub const COMPUTE: &str = "compute";
+/// `bedrock-analytics`: analytics storage hosts (#232 / Track P), placed in unpushed hash ranges per cell.
+pub const ANALYTICS: &str = "analytics";
 
 /// Services with a membership namespace in each cell, including services without ranged datasets.
-pub const SERVICES: [&str; 6] = [QUICKSILVER, KV, CDN, VOLUME, GATEWAY, COMPUTE];
+pub const SERVICES: [&str; 7] = [QUICKSILVER, KV, CDN, VOLUME, GATEWAY, COMPUTE, ANALYTICS];
 
 struct Capability {
     dataset: &'static str,
@@ -61,6 +63,13 @@ const CAPABILITIES: &[Capability] = &[
         full_replica: false,
         namespaces: &[],
         ranged_service: Some(VOLUME),
+    },
+    Capability {
+        dataset: ANALYTICS,
+        pushed: false,
+        full_replica: false,
+        namespaces: &[],
+        ranged_service: Some(ANALYTICS),
     },
     Capability {
         dataset: MEMBERSHIP,

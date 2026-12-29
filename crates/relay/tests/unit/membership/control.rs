@@ -922,3 +922,67 @@ fn internal_planner_writes_do_not_fill_the_operator_retry_window() {
     assert_eq!(saved.state().namespaces["cdn.sto-1"].head, 1100);
     assert!(saved.state().retries.is_empty());
 }
+
+#[test]
+fn six_service_control_disk_upgrades_with_empty_analytics_and_rejects_unknown_namespaces() {
+    let mut cluster = Cluster::new();
+    cluster.elect(0);
+    let term = cluster.actors[0].raw.raft.term;
+    let mut receipt = cluster.propose(0, write("seed", 0, term, b"one"));
+    cluster.pump(|_, _| false);
+    assert_eq!(receipt.try_recv().unwrap().unwrap(), 1);
+
+    let analytics = namespace("analytics", "sto-1");
+    let mut saved = Saved::open(&*cluster.disks[0], &config(0)).unwrap();
+    let old_state = saved.state().clone();
+    assert!(old_state.applied > 0);
+    let mut six_state = old_state.clone();
+    six_state.namespaces.remove(&analytics);
+
+    let mut six_snapshot = saved.snapshot.clone();
+    six_snapshot.set_data(disk::checked(six_state.encode_to_vec()).into());
+    saved.disk.state = Some(six_state.clone());
+    saved.snapshot = six_snapshot.clone();
+    let old_engine = MemoryEngine::new("six-service");
+    saved.persist(&old_engine).unwrap();
+
+    let loaded = Saved::open(&old_engine, &config(0)).unwrap();
+    assert_eq!(loaded.state().namespaces.len(), SERVICES.len());
+    assert_eq!(loaded.state().namespaces[&analytics], Namespace::default());
+    assert_eq!(loaded.state().namespaces["cdn.sto-1"].head, 1);
+    assert_eq!(loaded.state().namespaces["cdn.sto-1"].values.len(), 1);
+
+    // Restoring an older 6-service snapshot onto a 7-service disk also upgrades cleanly.
+    let mut target = Saved::open(&MemoryEngine::new("restore-target"), &config(0))
+        .unwrap()
+        .disk;
+    target.restore(&six_snapshot).unwrap();
+    assert_eq!(
+        target.state.as_ref().unwrap().namespaces[&analytics],
+        Namespace::default()
+    );
+
+    // A disk with an unknown namespace (even replacing a missing newer service) still fails closed.
+    let mut foreign_state = six_state.clone();
+    foreign_state
+        .namespaces
+        .insert(namespace("unknown", "sto-1"), Namespace::default());
+    let mut foreign_snapshot = saved.snapshot.clone();
+    foreign_snapshot.set_data(disk::checked(foreign_state.encode_to_vec()).into());
+    saved.disk.state = Some(foreign_state);
+    saved.snapshot = foreign_snapshot;
+    let foreign_engine = MemoryEngine::new("foreign-service");
+    saved.persist(&foreign_engine).unwrap();
+    assert!(Saved::open(&foreign_engine, &config(0)).is_err());
+
+    // A 6-service state cannot pass against a snapshot whose analytics namespace is non-empty.
+    let mut nonempty_state = old_state;
+    nonempty_state.namespaces.get_mut(&analytics).unwrap().head = 1;
+    let mut nonempty_snapshot = saved.snapshot.clone();
+    nonempty_snapshot.set_data(disk::checked(nonempty_state.encode_to_vec()).into());
+    saved.disk.state = Some(six_state);
+    saved.snapshot = nonempty_snapshot;
+    let mismatch_engine = MemoryEngine::new("mismatch");
+    saved.persist(&mismatch_engine).unwrap();
+    assert!(Saved::open(&mismatch_engine, &config(0)).is_err());
+}

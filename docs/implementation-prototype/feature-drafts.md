@@ -66,7 +66,8 @@ crates/
 ├── kv/           # bedrock/kv  — customer KV: value caches, REST API, namespace management → binary `bedrock-kv`
 ├── cdn/          # bedrock/cdn — artifact_storage, artifact_transfer, paths, retention → binary `bedrock-cdn`
 ├── compute/      # bedrock/compute — one execution layer, actor host, Worker invocation, built-in d1/kv/queue/cron → binary `bedrock-compute` (track O)
-└── volume/       # bedrock/volume  — actor claims, quorum log, overlay, cold tier, alarms → binary `bedrock-volume` (track O)
+├── volume/       # bedrock/volume  — actor claims, quorum log, overlay, cold tier, alarms → binary `bedrock-volume` (track O)
+└── analytics/    # bedrock/analytics — analytics storage in `analytics.{cell}` hash ranges → binary `bedrock-analytics` (track P)
 ```
 
 ### Deployment model: separate binaries, one shared library
@@ -86,13 +87,14 @@ server runs every service, each service is its own process, and code is shared a
 | `bedrock-gateway` (B-57, B-57b, B-42) | Public entry point, internal routing between cells, API-key checks and the local `auth` copy (§4 decision 15); actor routing (S-08) | — (follows its relay's tier) |
 | `bedrock-compute` (S-07, binary S-20) | One execution layer: sandboxed customer code (Workers, Durable Objects) and built-in `d1`, `kv`, `queue` and `cron` handlers in Rust; actor host; stateless Worker invocation (§4 decision 16) | — |
 | `bedrock-volume` (S-03; cold tier S-05) | Actor storage: claims, leases, quorum log, overlay, flushes to S3, alarm index; `volume` hash ranges per cell (§4 decision 16) | — |
+| `bedrock-analytics` (#232, track P) | Analytics storage in unpushed `analytics.{cell}` hash ranges; sibling-cell `Relay.Routes` for `analytics`, `compute` and `gateway` (§4 decision 15) | — |
 
 Rules this implies:
 
 - **Relays are their own binary.** `bedrock-relay` holds no product logic: it is generic over datasets and uses `lib`
   for everything (`lib/relays` for fan-out and tiers, `lib/replication` for streams, `lib/storage` RocksDB for its replay log,
   `lib/membership` for the cell view). A Quicksilver, KV or CDN crash never takes a relay with it, and relays deploy on their own schedule.
-- **`quicksilver`, `kv`, `cdn`, `relay`, `api`, `gateway`, `compute` and `volume` depend on `lib` only, never on each other.**
+- **`quicksilver`, `kv`, `cdn`, `relay`, `api`, `gateway`, `compute`, `volume` and `analytics` depend on `lib` only, never on each other.**
 - **KV and CDN share infrastructure, not data.** Writes use `bedrock-api` and its sequencing/durability system.
   `bedrock-quicksilver` subscribes to `quicksilver`; `bedrock-cdn` follows only the `cdn` ranges its relay pushes.
   Customer `kv` has no relay subscriptions, replay queues or subscription-driven placement. Its writes go to the
@@ -1294,7 +1296,9 @@ issue, its body is written from those sections in the usual template. All are cr
       rendezvous and Gateway/Compute use stay with S-18 and B-57.
     - **Amendment 2026-11-14 (decision 16): sibling cells in one DC.** Compute and volume nodes may fetch the `volume.{cell}`
       routing tables of sibling cells in the same DC through `Relay.Routes`, for direct quorum traffic. Going through a
-      Gateway would add a hop to every commit. Reads and requests between cells otherwise still go through a Gateway.
+      Gateway would add a hop to every commit. Likewise, `analytics`, `compute` and `gateway` callers may fetch sibling
+      cells' `analytics.{cell}` tables through `Relay.Routes` (#232, track P). Reads and requests between cells otherwise
+      still go through a Gateway.
 16. **Stateful actors on `bedrock-compute` and `bedrock-volume`.** Decided 2026-11-13; KV part decided 2026-11-14. The
     plan is [`statefull/v2.md`](statefull/v2.md), implemented by track O (S-01 … S-19).
     - **Actors** are the single primitive for Durable Objects, D1, Queues, Cron, Workflows and customer-KV writers. An

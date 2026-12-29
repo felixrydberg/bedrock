@@ -36,7 +36,6 @@ mod spans;
 pub use alarms::AlarmCandidate;
 pub use keys::{Actor, claim_key, prefix_len, span};
 pub use log::Pending;
-pub use spans::Spans;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -44,6 +43,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
 use bedrock_lib::placement::FLUSH_LAG_MS;
+use bedrock_lib::ranges::Spans;
 use bedrock_lib::replication::pb::RangeSize;
 #[cfg(test)]
 use bedrock_lib::replication::pb::Span;
