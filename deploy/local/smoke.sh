@@ -296,6 +296,11 @@ has '"preview_url": null' cli deploy "$folder"
 closed() { ! site "$earlier" / >/dev/null 2>&1; }
 retry closed
 has '"max_retries": 7' cli record list quicksilver infrastructure queue/
+# One that cannot start replaces nothing.
+echo 'throw new Error("boom at startup"); export default {}' >"$folder/worker.js"
+out=$(cli deploy "$folder" 2>&1) && exit 1
+grep -qF 'boom at startup' <<<"$out"
+expect folder site smoke-folder /
 cli worker delete smoke-folder >/dev/null
 echo 'import x from "./x.txt"; export default {}' >"$folder/worker.js"
 refused deploy "$folder"

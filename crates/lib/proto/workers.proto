@@ -22,7 +22,15 @@ message HttpResponse { uint32 status = 1; repeated Header headers = 2; bytes bod
 // the same `HttpRequest` and `HttpResponse`, encoded; with `InvokeRequest.rpc` set, the payload is the method's arguments.
 service Workers {
   rpc Invoke(WorkerRequest) returns (WorkerReply);
+  // Starts a live deployment as a request would, without one, then stops it (#303): the deploy control plane activates it
+  // only if it started. Customer code runs its top level and no handler.
+  rpc Start(StartRequest) returns (StartReply);
 }
+// `min_revision`: a deployments namespace revision at which the deployment is live.
+message StartRequest { string worker = 1; string deployment_id = 2; uint64 min_revision = 3; }
+// `error`: why this deployment cannot start, the runtime's own words; empty when it started. A gRPC error is the host's
+// failure and says nothing about the deployment.
+message StartReply { string error = 1; }
 // `min_revision`: the deployments namespace revision the caller has seen, so a just-activated deployment is used.
 // `deployment_id` (#98 / B-51): run this live deployment of `worker` rather than the active one, so a Gateway's routing
 // and the bundle that runs come from one deployment; empty runs the active one.

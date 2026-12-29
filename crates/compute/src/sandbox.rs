@@ -31,6 +31,8 @@
 //! CDN (B-35), and its calls have no storage. A preview (#301) is a pinned deployment that is not active. It runs with its
 //! own record's bindings, usually the same databases, namespaces and queues, and the objects it calls run the active
 //! deployment's code.
+//! Before a deployment is activated, one host starts it without a call ([`Executor::check`], #303), apart from the Worker's
+//! warm loads, so the active deployment does not start cold.
 //!
 //! WebSockets (#190 / S-23, `docs/spec/websockets.md`): the Gateway holds the sockets, and a socket event is one more
 //! [`Call`] of the object. What the handler sends, closes or attaches leaves the sandbox once, in order, as
@@ -77,7 +79,7 @@ use bedrock_lib::actors::{ActorId, ActorNamespace, Kind, Topology};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::cdn::{self, File, Hash, PathRow, Publisher};
 use bedrock_lib::client::Client;
-use bedrock_lib::datasets::capabilities::GATEWAY;
+use bedrock_lib::datasets::capabilities::{COMPUTE, GATEWAY};
 use bedrock_lib::deploy::{self, ALARM_WALL, Deployment, Limit, Settings};
 use bedrock_lib::kv;
 use bedrock_lib::queue;
@@ -536,6 +538,10 @@ const COMPILE_LIMIT: Duration = Duration::from_secs(300);
 /// Background compiles at once, each holding its whole output. One over this is skipped until another cold load misses.
 const COMPILES: usize = 4;
 
+/// Deployments started at once only to see whether they do (#303), each a process beside the ones that serve. One over
+/// this waits.
+const CHECKS: usize = 2;
+
 /// The cache key: the bundle's hash, the runtime and the compatibility date, each length-prefixed.
 pub fn compiled_key(bundle: &Hash, runtime: &str, compatibility_date: &str) -> Hash {
     let mut input = Vec::new();
@@ -729,6 +735,7 @@ pub struct SandboxExecutor {
     /// Compiled-cache lookups and background compiles by outcome.
     cache: Family<Outcome, Counter>,
     compiles: Arc<Semaphore>,
+    checks: Arc<Semaphore>,
     // ponytail: every Worker this host ran stays warm until the process ends; evict the least recently used once a
     // host runs more Workers than fit.
     warm: Arc<Mutex<Warm>>,
@@ -743,6 +750,7 @@ impl SandboxExecutor {
             services,
             cache: Family::default(),
             compiles: Arc::new(Semaphore::new(COMPILES)),
+            checks: Arc::new(Semaphore::new(CHECKS)),
             warm: Default::default(),
             asset_budgets: Default::default(),
             instances: Default::default(),
@@ -879,9 +887,7 @@ impl SandboxExecutor {
                 "Worker {worker} is another owner's"
             )));
         }
-        let hash = deployment
-            .bundle()
-            .ok_or_else(|| Error::Unsupported(format!("Worker {worker} deploys no bundle")))?;
+        let hash = bundle_of(worker, &deployment)?;
         let cell = {
             let mut warm = self.warm.lock().unwrap_or_else(PoisonError::into_inner);
             let key = (hash.0.to_vec(), deployment.settings.clone());
@@ -1014,6 +1020,12 @@ impl SandboxExecutor {
     }
 }
 
+fn bundle_of(worker: &str, deployment: &Deployment) -> Result<Hash, Error> {
+    deployment
+        .bundle()
+        .ok_or_else(|| Error::Unsupported(format!("Worker {worker} deploys no bundle")))
+}
+
 #[async_trait]
 impl Executor for SandboxExecutor {
     async fn start(&self, spec: ExecutionSpec) -> Result<Box<dyn Instance>, Error> {
@@ -1039,6 +1051,14 @@ impl Executor for SandboxExecutor {
             }
             spec => Ok(Box::new(self.running(spec, None).await?)),
         }
+    }
+
+    async fn check(&self, worker: String, id: String, min_revision: u64) -> Result<(), Error> {
+        let _permit = self.checks.acquire().await.expect("never closed");
+        let deployment = self.services.deployment(&worker, &id, min_revision).await?;
+        let hash = bundle_of(&worker, &deployment)?;
+        let settings = deployment.settings().map_err(unavailable)?;
+        self.launch(hash, settings).await.map(drop)
     }
 }
 
@@ -2574,7 +2594,8 @@ fn to_json(value: ValueRef<'_>) -> Json {
     }
 }
 
-/// The `Workers` service: a stateless Worker request on this host, sent by a Gateway of its cell (B-51).
+/// The `Workers` service: a stateless Worker request on this host, sent by a Gateway of its cell (B-51), and the start of
+/// a deployment before it is activated (#303).
 pub struct Workers {
     executor: Arc<dyn Executor>,
     cell: String,
@@ -2664,6 +2685,35 @@ impl pb::workers_server::Workers for Workers {
             reply
         };
         Ok(Response::new(reply))
+    }
+
+    async fn start(
+        &self,
+        request: Request<pb::StartRequest>,
+    ) -> Result<Response<pb::StartReply>, Status> {
+        // Whoever deploys reads the cell's records as one of these, and neither gets an answer of the code here.
+        if let Some(caller) = bedrock_lib::transport::Caller::of(&request) {
+            caller.require(&[GATEWAY, COMPUTE], Some(&self.cell))?;
+        }
+        if self.left.load(Ordering::Relaxed) {
+            return Err(Status::resource_exhausted("the host is stopping"));
+        }
+        let pb::StartRequest {
+            worker,
+            deployment_id,
+            min_revision,
+        } = request.into_inner();
+        let error = match self
+            .executor
+            .check(worker, deployment_id, min_revision)
+            .await
+        {
+            Ok(()) => String::new(),
+            Err(Error::Start(detail)) => detail,
+            Err(Error::Limit(limit)) => limit.message().into(),
+            Err(other) => return Err(Status::failed_precondition(other.to_string())),
+        };
+        Ok(Response::new(pb::StartReply { error }))
     }
 }
 

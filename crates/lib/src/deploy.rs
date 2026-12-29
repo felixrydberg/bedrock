@@ -12,7 +12,7 @@
 //!
 //! A record is [`State::Pending`] while its files may be publishing, [`State::Live`] once they all are, and
 //! [`State::Deleted`] before any of them is released. [`Deployer::deploy`] writes it pending, publishes to the CDN
-//! (B-33), optionally waits for readiness (B-45), then makes it live and, when asked, active. Delete marks it deleted,
+//! (B-33), optionally waits for readiness (B-45), then makes it live and, when asked, activates it. Delete marks it deleted,
 //! refused while it is active, then releases its CDN keys. Deleted is final: the ID is never deployed again, so no
 //! release can run under a later deploy. Only a live record is served or activated, so the active pointer only names
 //! a deployment whose rows and ref keys exist. `docs/spec/deploy.tla` checks this protocol. A live deployment that is not
@@ -21,6 +21,12 @@
 //! while the namespace is still at that revision (`If-Match`), also when it changes nothing or refuses, so no outcome
 //! rests on an owner that was behind. Every step is keyed by `deployment_id` and converges when rerun after a failure
 //! or a kill. A publish still landing after its caller gave up only adds rows; deleting again releases them.
+//!
+//! An activation, a rollback included, first has a Compute host of the caller's cell start the deployment's Worker,
+//! without a request (#303). One that cannot start is refused with the runtime's error ([`Error::Invalid`]), and the
+//! active deployment stays; without a host that can tell, the activation is [`Error::Unavailable`]. The first host that
+//! can tell decides, for every cell: a compatibility date that only another host's older runtime refuses is not caught.
+//! A deployment that was refused stays live, not active, until it is deleted.
 //!
 //! A Worker's cron actor (S-13, #121) reads its schedules from the active deployment, when asked and at least every
 //! [`cron::RECHECK`]. The first activation with schedules records a new actor as `arming`, waits until it has set its
@@ -37,8 +43,9 @@ use crate::actors::{ActorId, Topology};
 use crate::cdn::{self, Changes, Error, File, Hash, Publisher, retry};
 use crate::client::{Client, Found, Location, TIMEOUT};
 use crate::cron;
-use crate::datasets::capabilities::QUICKSILVER;
+use crate::datasets::capabilities::{COMPUTE, QUICKSILVER};
 use crate::replication::writer::encoded_change_len;
+use crate::transport::Class;
 
 /// Quicksilver's namespace for deployment records. Deploys conflict only with each other, not with other metadata.
 pub const NAMESPACE: &str = "deployments";
@@ -632,7 +639,7 @@ pub struct Deploy<'a> {
     /// The assets, each with its path, and at most one Worker bundle, without one.
     pub files: &'a [File],
     pub wait: Option<Wait>,
-    /// Makes the deployment active in the same transaction as its record.
+    /// Then activates the deployment, as [`Deployer::activate`].
     pub activate: bool,
 }
 
@@ -641,6 +648,10 @@ const PLANS: u32 = 16;
 
 /// Cron actors one activation arms before it fails as unavailable: more than one only when `delete_worker` took the last.
 const ARMS: u32 = 3;
+
+/// How long one Compute host may take to start a deployment, its bundle's read included: as long as a Gateway gives a
+/// request that starts one.
+const START: Duration = Duration::from_secs(60);
 
 /// Publishes, activates, rolls back and deletes deployments. Any of these may run concurrently, from any number of
 /// callers, also on the same deployment.
@@ -655,7 +666,7 @@ pub struct Deployer {
 
 impl Deployer {
     /// Writes the record pending, or checks that an earlier run's names the same request, publishes `deploy.files`,
-    /// waits for them when asked, then makes the record live and, with `activate`, active. A rerun after the record
+    /// waits for them when asked, then makes the record live and, with `activate`, activates it. A rerun after the record
     /// went live only activates. Refused once the deployment is deleted, also when that happens during the deploy, and for
     /// a Worker ID in the form of a deployment's ([`is_id`]).
     /// Returns the Quicksilver revision from which the live record (and the active pointer, when asked) is readable.
@@ -707,23 +718,24 @@ impl Deployer {
         let wait = wait.map(distinct).transpose()?;
         let record_key = deployment_key(deployment_id)?;
         let active_key = active_key(&record.worker_id)?;
-        // The finalize must fit one bulk, at its largest `cdn_revision`, or the claim would stay pending. It reads, and
-        // so rewrites, the active pointer only when it sets it.
+        // The finalize, at its largest `cdn_revision`, and the activation must each fit one bulk, or the claim would stay
+        // pending or never become active.
         let largest = Deployment {
             cdn_revision: u64::MAX,
             state: State::Deleted as i32,
             ..record.clone()
         };
-        let mut finalize = encoded_change_len(&record_key, Some(&largest.encode_to_vec()));
+        let mut largest = encoded_change_len(&record_key, Some(&largest.encode_to_vec()));
         if activate {
-            finalize += encoded_change_len(&active_key, Some(deployment_id.as_bytes()));
+            let mut activation = encoded_change_len(&active_key, Some(deployment_id.as_bytes()));
             if let Some(marker) = &marker {
-                finalize += encoded_change_len(&cron_key, Some(marker));
+                activation += encoded_change_len(&cron_key, Some(marker));
             }
+            largest = largest.max(activation);
         }
-        if finalize > self.publisher.bulk_max_bytes {
+        if largest > self.publisher.bulk_max_bytes {
             return Err(Error::Invalid(format!(
-                "a record of {finalize} bytes exceeds the {}-byte bulk cap",
+                "a record of {largest} bytes exceeds the {}-byte bulk cap",
                 self.publisher.bulk_max_bytes
             )));
         }
@@ -757,25 +769,23 @@ impl Deployer {
         }
         record.state = State::Live as i32;
         let value = record.encode_to_vec();
-        let finalize = |found: &[Option<Vec<u8>>]| match stored(&found[0])? {
-            Some(stored) if stored.is(State::Live) => Ok(Vec::new()),
-            Some(_) => Ok(vec![(record_key.clone(), Some(value.clone()))]),
-            None => Err(Error::Invalid(format!(
-                "deployment {deployment_id} has no record"
-            ))),
-        };
-        if !activate {
-            return self
-                .transact(std::slice::from_ref(&record_key), finalize)
-                .await;
+        let finalized = self
+            .transact(std::slice::from_ref(&record_key), |found| {
+                match stored(&found[0])? {
+                    Some(stored) if stored.is(State::Live) => Ok(Vec::new()),
+                    Some(_) => Ok(vec![(record_key.clone(), Some(value.clone()))]),
+                    None => Err(Error::Invalid(format!(
+                        "deployment {deployment_id} has no record"
+                    ))),
+                }
+            })
+            .await?;
+        // Compute starts only a live deployment, so it is activated once it is one.
+        if activate {
+            self.activate(&record.worker_id, deployment_id).await
+        } else {
+            Ok(finalized)
         }
-        // Type-erased for the same reason as `read`, here and in `activate`.
-        let committed: Pin<Box<dyn Future<Output = _> + Send + '_>> = Box::pin(self.commit_active(
-            &record.worker_id,
-            deployment_id,
-            |found| Ok((finalize(found)?, settings.clone())),
-        ));
-        committed.await
     }
 
     async fn publish(
@@ -809,58 +819,60 @@ impl Deployer {
         Ok(())
     }
 
-    /// Makes live `deployment_id` the active deployment of `worker_id`; activating an earlier one is a rollback. Only
-    /// the record is read: its artifacts are as warm as their last request left them (B-44, B-45). Returns the revision
-    /// from which the pointer is readable.
+    /// Makes live `deployment_id` the active deployment of `worker_id`, once a Compute host has started its Worker;
+    /// activating an earlier one is a rollback. Its other artifacts are as warm as their last request left them (B-44,
+    /// B-45). Returns the revision from which the pointer is readable.
     pub async fn activate(&self, worker_id: &str, deployment_id: &str) -> Result<u64, Error> {
-        let plan = |found: &[Option<Vec<u8>>]| {
-            match decode(found[0].clone()).map_err(unavailable)? {
-                Some(record) if record.worker_id != worker_id => Err(Error::Invalid(format!(
-                    "deployment {deployment_id} belongs to another Worker"
-                ))),
-                // A record from before its settings were checked could not start.
-                Some(record) if record.is(State::Live) => {
+        // Type-erased for the same reason as `read`.
+        let committed: Pin<Box<dyn Future<Output = _> + Send + '_>> =
+            Box::pin(self.commit_active(worker_id, deployment_id));
+        committed.await
+    }
+
+    /// [`Deployer::activate`]. The Worker is started, and then a cron actor armed, only once a plan confirmed at the
+    /// namespace's head needs it, so a refused activation does neither. After each it plans again: the deployment may
+    /// have been deleted meanwhile, or `delete_worker` may have taken the actor, and then it arms another.
+    async fn commit_active(&self, worker_id: &str, deployment_id: &str) -> Result<u64, Error> {
+        let keys = [
+            deployment_key(deployment_id)?,
+            active_key(worker_id)?,
+            cron_key(worker_id)?,
+        ];
+        let mut started = false;
+        let mut armed: Option<String> = None;
+        let mut arms = 0;
+        loop {
+            let (mut unstarted, mut unarmed, mut actor) = (false, None, None);
+            let revision = self
+                .transact(&keys, |found| {
+                    (unstarted, unarmed, actor) = (false, None, None);
+                    let record = match decode(found[0].clone()).map_err(unavailable)? {
+                        Some(record) if record.worker_id != worker_id => {
+                            return Err(Error::Invalid(format!(
+                                "deployment {deployment_id} belongs to another Worker"
+                            )));
+                        }
+                        Some(record) if record.is(State::Live) => record,
+                        _ => {
+                            return Err(Error::Invalid(format!(
+                                "no live deployment {deployment_id}"
+                            )));
+                        }
+                    };
+                    // A record from before its settings were checked could not start.
                     let settings = record.settings().map_err(|e| {
                         Error::Invalid(format!(
                             "deployment {deployment_id}: settings: {}",
                             e.message()
                         ))
                     })?;
-                    Ok((Vec::new(), settings))
-                }
-                _ => Err(Error::Invalid(format!(
-                    "no live deployment {deployment_id}"
-                ))),
-            }
-        };
-        let committed: Pin<Box<dyn Future<Output = _> + Send + '_>> =
-            Box::pin(self.commit_active(worker_id, deployment_id, plan));
-        committed.await
-    }
-
-    /// Makes `deployment_id` active for `worker_id`. `plan` decides from the deployment's record: other changes and the
-    /// settings that become active, or a refusal. A cron actor is armed only once a plan, confirmed at the namespace's
-    /// head, needs one, so a refused activation leaves none. Then it plans again, and arms another when `delete_worker`
-    /// took that one meanwhile.
-    async fn commit_active(
-        &self,
-        worker_id: &str,
-        deployment_id: &str,
-        mut plan: impl FnMut(&[Option<Vec<u8>>]) -> Result<(Changes, Settings), Error>,
-    ) -> Result<u64, Error> {
-        let keys = [
-            deployment_key(deployment_id)?,
-            active_key(worker_id)?,
-            cron_key(worker_id)?,
-        ];
-        let mut armed: Option<String> = None;
-        for arms in 0..=ARMS {
-            let (mut unarmed, mut actor) = (None, None);
-            let revision = self
-                .transact(&keys, |found| {
-                    (unarmed, actor) = (None, None);
-                    let (mut changes, settings) = plan(found)?;
-                    match cron_actor(found[2].as_deref(), &settings, armed.as_deref())? {
+                    let cron = cron_actor(found[2].as_deref(), &settings, armed.as_deref())?;
+                    if !started && record.bundle().is_some() {
+                        unstarted = true;
+                        return Ok(Vec::new());
+                    }
+                    let mut changes = Vec::new();
+                    match cron {
                         CronActor::Unneeded => {}
                         CronActor::Unarmed(recorded) => {
                             unarmed = Some((recorded, settings.cron_region));
@@ -877,20 +889,84 @@ impl Deployer {
                     Ok(changes)
                 })
                 .await?;
+            if unstarted {
+                self.start(worker_id, deployment_id, revision).await?;
+                started = true;
+                continue;
+            }
             let Some((recorded, region)) = unarmed else {
                 if let Some(id) = actor {
                     self.reread_crons(&id, worker_id, revision).await;
                 }
                 return Ok(revision);
             };
-            if arms < ARMS {
-                armed = self
-                    .arm_cron_actor(worker_id, &region, recorded, revision)
-                    .await?;
+            if arms == ARMS {
+                return Err(Error::Unavailable(format!(
+                    "the Worker's cron actor changed during activation {ARMS} times in a row"
+                )));
             }
+            arms += 1;
+            armed = self
+                .arm_cron_actor(worker_id, &region, recorded, revision)
+                .await?;
+        }
+    }
+
+    /// Has a Compute host of this cell start `deployment_id`, live at `revision`, without a request (#303). The hosts are
+    /// asked in the order a Gateway sends them the Worker's requests, each only when no earlier one could tell.
+    async fn start(
+        &self,
+        worker_id: &str,
+        deployment_id: &str,
+        revision: u64,
+    ) -> Result<(), Error> {
+        let hash = crate::placement::hash_of(COMPUTE, "workers", worker_id.as_bytes());
+        let request = crate::volume::StartRequest {
+            worker: worker_id.into(),
+            deployment_id: deployment_id.into(),
+            min_revision: revision,
+        };
+        let mut last = Status::unavailable("no healthy compute host in this cell");
+        let mut stale = None;
+        // A cached table may lack a host that joined, so an empty one is fetched again.
+        for _ in 0..2 {
+            let table = self.client.routes(COMPUTE, stale).await;
+            let table = table.map_err(unavailable)?;
+            let hosts = self.client.holders_first(&table, COMPUTE, hash);
+            if hosts.is_empty() {
+                stale = Some(table.revision);
+                continue;
+            }
+            for host in hosts {
+                let request = request.clone();
+                let started = self
+                    .client
+                    .call_member_on(&host, Class::Bulk, START, |channel| async move {
+                        crate::volume::workers_client::WorkersClient::new(channel)
+                            .start(request)
+                            .await
+                    })
+                    .await;
+                match started {
+                    Ok(reply) if reply.error.is_empty() => return Ok(()),
+                    Ok(reply) => {
+                        return Err(Error::Invalid(format!(
+                            "deployment {deployment_id} cannot start: {}",
+                            reply.error
+                        )));
+                    }
+                    Err(status) => {
+                        tracing::warn!(host = %host.node_id, %status, "a host could not try the deployment");
+                        last = status;
+                    }
+                }
+            }
+            // For a rerun: these hosts may be gone.
+            self.client.failed(COMPUTE, &table, &last).await;
+            break;
         }
         Err(Error::Unavailable(format!(
-            "the Worker's cron actor changed during activation {ARMS} times in a row"
+            "no compute host could try deployment {deployment_id}: {last}"
         )))
     }
 

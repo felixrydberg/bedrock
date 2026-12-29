@@ -327,6 +327,122 @@ async fn another_owners_worker_is_never_launched() {
     assert_eq!(sandbox.launches.load(Ordering::SeqCst), 0);
 }
 
+/// The check before an activation (#303): deployment `throws` cannot start, `spins` passes a limit while it does, and
+/// `unread` has a bundle this host cannot read. None of their handlers is ever called.
+struct Checked(Slow, Arc<AtomicBool>);
+
+#[async_trait]
+impl Services for Checked {
+    async fn namespace(&self, id: &str) -> Result<ActorNamespace, Error> {
+        self.0.namespace(id).await
+    }
+    async fn active(&self, worker: &str, at: u64) -> Result<(String, u64), Error> {
+        self.0.active(worker, at).await
+    }
+    async fn deployment(&self, worker: &str, id: &str, at: u64) -> Result<Deployment, Error> {
+        self.1.store(id == "spins", Ordering::SeqCst);
+        Ok(Deployment {
+            bundle: Hash::of(id.as_bytes()).0.to_vec(),
+            ..self.0.deployment(worker, id, at).await?
+        })
+    }
+    async fn bundle(&self, hash: &Hash) -> Result<Bytes, Error> {
+        match *hash {
+            hash if hash == Hash::of(b"throws") => Ok(Bytes::from_static(b"throws")),
+            hash if hash == Hash::of(b"unread") => Err(Error::Handler("no CDN node".into())),
+            _ => Ok(Bytes::from_static(b"fire")),
+        }
+    }
+    async fn call(&self, request: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
+        self.0.call(request).await
+    }
+}
+
+#[tokio::test]
+async fn a_checked_deployment_is_started_without_a_call_or_the_active_one_starting_cold() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut sandbox = TestSandbox::default();
+    let counted = calls.clone();
+    sandbox.code.insert(
+        b"fire".to_vec(),
+        Arc::new(move |_, _, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            async {
+                Ok(pb::HttpResponse {
+                    status: 200,
+                    ..Default::default()
+                })
+            }
+            .boxed()
+        }),
+    );
+    let services = Checked(Slow::default(), sandbox.over_limit.clone());
+    let sandbox = Arc::new(sandbox);
+    let executor = SandboxExecutor::new(sandbox.clone(), Arc::new(services));
+    let launches = || sandbox.launches.load(Ordering::SeqCst);
+    request(&executor).await;
+    assert_eq!((launches(), calls.load(Ordering::SeqCst)), (1, 1));
+
+    let workers = Workers::new(Arc::new(executor.clone()), "eu-1a".into());
+    let check = async |deployment: &str| {
+        let request = pb::StartRequest {
+            worker: "w".into(),
+            deployment_id: deployment.into(),
+            min_revision: 0,
+        };
+        let reply = pb::workers_server::Workers::start(&workers, Request::new(request)).await;
+        reply.map(|r| r.into_inner().error).map_err(|s| s.code())
+    };
+    assert_eq!(check("next").await, Ok(String::new()));
+    assert_eq!(launches(), 2);
+    assert_eq!(check("throws").await, Ok("unknown test bundle".into()));
+    assert_eq!(check("unread").await, Err(tonic::Code::FailedPrecondition));
+    assert_eq!(
+        check("spins").await,
+        Ok(Limit::Memory.message().to_owned()),
+        "loading ran the code, so any host would stop it"
+    );
+    // The active deployment is still warm.
+    let before = launches();
+    request(&executor).await;
+    assert_eq!((launches(), calls.load(Ordering::SeqCst)), (before, 2));
+}
+
+/// Whoever deploys may ask for a start (#303); only a Gateway may send a request.
+#[tokio::test]
+async fn a_start_admits_gateway_and_compute_callers_of_its_cell() {
+    use pb::workers_server::Workers as _;
+    let sandbox = Arc::new(TestSandbox::default());
+    let executor = SandboxExecutor::new(sandbox, Arc::new(Slow::default()));
+    let workers = Workers::new(Arc::new(executor), "eu-1a".into());
+    fn from<T>(service: &str, cell: &str, message: T) -> Request<T> {
+        let mut request = Request::new(message);
+        request
+            .extensions_mut()
+            .insert(bedrock_lib::transport::Caller {
+                service: service.into(),
+                cell: cell.into(),
+                node_id: "n".into(),
+                hosts: Vec::new(),
+            });
+        request
+    }
+    for (service, cell, admitted) in [
+        ("gateway", "eu-1a", true),
+        ("compute", "eu-1a", true),
+        ("compute", "us-1a", false),
+        ("kv", "eu-1a", false),
+    ] {
+        let start = from(service, cell, pb::StartRequest::default());
+        let refused = workers.start(start).await.err().map(|s| s.code());
+        let expected = (!admitted).then_some(tonic::Code::PermissionDenied);
+        assert_eq!(refused, expected, "{service} in {cell}");
+    }
+    let invoke = from("compute", "eu-1a", pb::WorkerRequest::default());
+    let refused = workers.invoke(invoke).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::PermissionDenied);
+}
+
 /// Previews (#301) never make their Worker's active deployment start cold, and a Worker has [`PREVIEW_LOADS`] of them
 /// loaded at most: one more takes the place of an idle one, or is refused while calls use them all.
 #[tokio::test]

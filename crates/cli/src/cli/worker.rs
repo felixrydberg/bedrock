@@ -503,9 +503,8 @@ const NODE: [&str; 42] = [
     "zlib",
 ];
 
-/// Refuses a script that no sandbox can start: it gets this one module, so an import of any other fails.
-// ponytail: a script that throws, or a runtime older than its compatibility date, still fails only once it is live;
-// that takes the cluster starting a deployment before it activates it.
+/// Refuses a script that no sandbox can start, before anything is published: it gets this one module, so an import of any
+/// other fails. The cluster refuses to activate one that fails otherwise (#303).
 pub(super) fn startable(script: &[u8]) -> std::result::Result<(), String> {
     let text = std::str::from_utf8(script).map_err(|_| "it is not UTF-8")?;
     let allocator = Allocator::default();
@@ -745,6 +744,8 @@ pub async fn deploy(cluster: &Cluster, mut upload: Upload, tenant: String) -> Re
                 }
             } else if activate && serving.is_some() {
                 format!("deploy again; {left}")
+            } else if matches!(e, cdn::Error::Invalid(_)) {
+                "fix that and deploy again without --id".to_owned()
             } else {
                 format!("repeat it with --id {id}")
             };

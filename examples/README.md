@@ -48,7 +48,7 @@ A Cloudflare project deploys the same way, with these differences:
   npx esbuild src/index.ts --bundle --format=esm --external:node:* --external:cloudflare:* --loader:.txt=text --outfile=dist/index.js
   ```
 
-- A script that throws while it starts, or a compatibility date newer than the cluster's workerd, is not noticed: the deploy succeeds and the Worker answers 503. Deploy the earlier deployment again with `worker deploy WORKER DEPLOYMENT`.
+- A script that throws while it starts, or a compatibility date newer than the cluster's workerd, is refused with workerd's error, and the earlier deployment keeps serving. Only the cell the CLI connects to is asked, and making a script live, a rollback included, needs a running Compute host there. Assets without a script and `worker deploy --upload-only` do not.
 - `preview_urls` is off unless it is `true`. While a deployment with it is active, anyone who has the ID of one of the Worker's deployments can open it at `{deployment}.localhost`, and a deploy prints that address as `preview_url`. A preview uses the same databases and namespaces.
 - A KV `id` is the namespace's title, or its ID in Bedrock. D1 databases go by `database_name`.
 - Settings that do not apply to Bedrock, such as `routes` and `observability`, are listed as `ignored` in the output. `env` is one of them: the top-level settings are deployed. Add a hostname with `worker route`. A `limits.cpu_ms` above 10 seconds applies, up to 30.
