@@ -14,9 +14,10 @@ Each rule names the deliberate bug that TLC catches without it.
    slots learned, and flushes nothing above it.
 3. **A new leader starts at the highest of the watermark it read and what its slots truncated through**
    (`stale_watermark`). The catalog is a remote actor, so its watermark can move between the read and the claim. A
-   leader that starts too low gives new batches sequences the catalog already counts as registered, and those batches are
-   lost. 4. **A repaired slot votes again only once a later claim has committed an entry of its own** (`repaired_votes`), as
-   in [volume.md](volume.md). Until then it takes claims and appends without counting towards a quorum.
+   leader that starts too low gives new batches sequences the catalog already counts as registered, and those batches
+   are lost.
+4. **A repaired slot votes again only once a later claim has committed an entry of its own** (`repaired_votes`), as in
+   [volume.md](volume.md). Until then it takes claims and appends without counting towards a quorum.
 5. **Only committed entries are flushed** (`flush_uncommitted`). Two leaders can give one sequence to different batches,
    and the catalog keeps the first one registered.
 6. **One `RegisterFile` transaction takes every file of a flush** (`register_per_file`). A flush writes one file per
