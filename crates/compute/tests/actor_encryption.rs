@@ -14,12 +14,13 @@ use bedrock_compute::actors::host::{ActorHost, Placement};
 use bedrock_compute::actors::serve::Actors;
 use bedrock_compute::actors::storage::{SIZE_KEY, Storage};
 use bedrock_compute::actors::volume::{self, Host, Slot};
-use bedrock_compute::builtin::kv_handler;
+use bedrock_compute::builtin::{cron_handler, d1_handler, kv_handler};
 use bedrock_compute::runtime::{Error, ExecutionSpec, Executor, Instance, RustExecutor};
 use bedrock_lib::actors::{self, ActorId, ActorNamespace, Dc, Kind, Topology};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::cdn::{self, Bulks, Changes};
 use bedrock_lib::client::Client;
+use bedrock_lib::cron;
 use bedrock_lib::crypto::aead::{MAGIC, peek_key_version};
 use bedrock_lib::crypto::cache::{DekCache, DekCacheConfig};
 use bedrock_lib::crypto::directory::{TenantKeyManager, TenantKeyResolver};
@@ -1465,9 +1466,13 @@ async fn kms_outage_fails_closed_and_releases_volume_claim() {
         "expected Unavailable, got {err:?}"
     );
     assert_eq!(host.awake().await, 0);
+    let released = states
+        .iter()
+        .filter(|s| s.lock().unwrap().release_count >= 1)
+        .count();
     assert!(
-        states.iter().any(|s| s.lock().unwrap().release_count >= 1),
-        "claim must be released when DEK unwrap fails"
+        released >= 2,
+        "a quorum must release the claim when DEK unwrap fails, got {released}"
     );
 
     env.sim.set_unavailable(false);
@@ -2316,6 +2321,145 @@ async fn serve_invoke_reply_preserves_permission_denied_and_data_loss_codes() {
         cold_revoked.code,
         cold_revoked.message
     );
+}
+
+/// A database that was never created answers as a deleted one, though no tenant's key can wake its actor.
+#[tokio::test]
+async fn a_d1_database_without_a_record_answers_404_and_never_starts() {
+    let env = Env::new("tenant-a", "eu").await;
+    let (_states, placement) = start_volume_slots().await;
+    let client = env.qs.client.clone();
+    let crypto = Arc::new(ActorCrypto::new(
+        env.resolver.clone(),
+        Arc::new(QuicksilverTenantResolver::new(client.clone())),
+    ));
+    let rust = Arc::new(RustExecutor::new([(Kind::D1, d1_handler(client.clone()))]));
+    let host = make_host(&env.qs.admin, placement, crypto, rust.clone(), rust);
+    let service = Actors::new(host.clone(), pb::Holder::default())
+        .with_kv(Arc::new(kv::DirectoryView::new(client)));
+    let (regions, _) = make_topology();
+    let id = ActorId::from_name(&regions, "eu", d1::NAMESPACE_ID, "db")
+        .unwrap()
+        .to_string();
+    let query = || {
+        let payload = pb::HttpRequest {
+            method: "POST".into(),
+            url: "/query".into(),
+            body: br#"{"sql":"SELECT 1"}"#.to_vec(),
+            ..Default::default()
+        };
+        service.invoke(Request::new(pb::InvokeRequest {
+            actor: Some(d1::actor(&id)),
+            payload: payload.encode_to_vec(),
+            owner: "tenant-b".into(),
+            ..Default::default()
+        }))
+    };
+
+    let reply = query().await.unwrap().into_inner();
+    assert_eq!(reply.code, 0, "{}", reply.message);
+    let response = pb::HttpResponse::decode(reply.payload.as_slice()).unwrap();
+    let body = String::from_utf8(response.body).unwrap();
+    assert_eq!(response.status, 404, "{body}");
+    assert!(body.contains(r#""code":7404"#), "{body}");
+    assert_eq!(host.awake().await, 0);
+
+    // One that exists is not reported missing because its tenant has no key.
+    let record = d1::Database {
+        version: d1::FORMAT_VERSION,
+        owner: "tenant-b".into(),
+        name: "db".into(),
+        created_at: 1,
+    };
+    let key = d1::key(&id).unwrap();
+    env.qs
+        .state
+        .lock()
+        .unwrap()
+        .put(key, record.encode_to_vec());
+    let reply = query().await.unwrap().into_inner();
+    assert_ne!(reply.code, 0);
+    assert_eq!(host.awake().await, 0);
+}
+
+#[tokio::test]
+async fn cron_state_is_encrypted_at_rest_and_tamper_checked() {
+    const CRON: &str = "0 0 1 1 *";
+    let env = Env::new("tenant-a", "eu").await;
+    let (states, placement) = start_volume_slots().await;
+    let client = env.qs.client.clone();
+    let (regions, _) = make_topology();
+    let id = ActorId::from_name(&regions, "eu", cron::NAMESPACE_ID, "w1")
+        .unwrap()
+        .to_string();
+    let deployment = deploy::Deployment {
+        worker_id: "w1".into(),
+        owner: "tenant-a".into(),
+        state: deploy::State::Live as i32,
+        settings: deploy::Settings {
+            crons: vec![CRON.into()],
+            cron_region: "eu".into(),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+        ..Default::default()
+    };
+    let marker = deploy::cron_key("w1").unwrap();
+    for (key, value) in [
+        (deploy::cron_owner_key(&id).unwrap(), b"tenant-a".to_vec()),
+        (marker.clone(), id.clone().into_bytes()),
+        (deploy::active_key("w1").unwrap(), b"dep1".to_vec()),
+        (
+            deploy::deployment_key("dep1").unwrap(),
+            deployment.encode_to_vec(),
+        ),
+    ] {
+        env.qs.state.lock().unwrap().put(key, value);
+    }
+    let crypto = Arc::new(ActorCrypto::new(
+        env.resolver.clone(),
+        Arc::new(QuicksilverTenantResolver::new(client.clone())),
+    ));
+    let workers = Arc::new(RustExecutor::new([]));
+    let rust = Arc::new(RustExecutor::new([(
+        Kind::Cron,
+        cron_handler(client, workers),
+    )]));
+    let host = make_host(&env.qs.admin, placement, crypto, rust.clone(), rust);
+    let actor = cron::actor(&id);
+    let request = cron::Request {
+        worker: "w1".into(),
+        ..Default::default()
+    }
+    .encode_to_vec();
+
+    let awake = host.acquire(&actor).await.unwrap();
+    awake.invoke(request.clone()).await.unwrap();
+    let key = (actor.namespace.clone(), actor.id.clone());
+    wait_for_key(&states, &key, b"s").await;
+    let flip = || {
+        for state in &states {
+            let mut guard = state.lock().unwrap();
+            let slot = guard.actors.get_mut(&key).unwrap();
+            let sealed = slot.kv.get_mut(b"s".as_slice()).unwrap();
+            assert!(sealed.starts_with(MAGIC));
+            assert!(!contains_bytes(sealed, CRON.as_bytes()));
+            *sealed.last_mut().unwrap() ^= 0x01;
+        }
+    };
+
+    flip();
+    let err = awake.invoke(request.clone()).await.unwrap_err();
+    assert!(
+        matches!(err, Error::Volume(volume::Error::Rpc(ref s)) if s.code() == Code::DataLoss),
+        "expected DataLoss for tampered cron state, got {err:?}"
+    );
+
+    // Restored, it opens: without the Worker's record, only the stored state still names the Worker.
+    flip();
+    env.qs.state.lock().unwrap().entries.remove(&marker);
+    let awake = host.acquire(&actor).await.unwrap();
+    awake.invoke(request).await.unwrap();
 }
 
 struct BlockingExecutor {

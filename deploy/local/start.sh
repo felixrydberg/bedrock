@@ -176,22 +176,22 @@ until code=$(curl -s -o /dev/null -w '%{http_code}' --cacert "$TLS/ca.crt" "$BAO
   kill -0 "$BAO_PID" 2>/dev/null || { echo "OpenBao exited during startup" >&2; exit 1; }
   sleep 0.5
 done
+# OpenBao shows its keys only once, so they go straight to disk. A crash before they are written still loses them.
 if [ "$code" = 501 ]; then
-  init_out=$(NO_COLOR=1 bao operator init -key-shares=1 -key-threshold=1)
-  unseal=$(sed -n 's/^Unseal Key 1: *//p' <<<"$init_out")
-  token=$(sed -n 's/^Initial Root Token: *//p' <<<"$init_out")
-  [ -n "$unseal" ] && [ -n "$token" ] || { echo "failed to parse openbao init output" >&2; exit 1; }
-  (
-    umask 077
-    printf '%s\n' "$unseal" >"$OPENBAO/unseal"
-    printf '%s\n' "$token" >"$OPENBAO/token"
-  )
+  (umask 077; NO_COLOR=1 bao operator init -key-shares=1 -key-threshold=1 >"$OPENBAO/init")
 fi
+unseal=$(sed -n 's/^Unseal Key 1: *//p' "$OPENBAO/init" || true)
+token=$(sed -n 's/^Initial Root Token: *//p' "$OPENBAO/init" || true)
+if [ -z "$unseal" ] || [ -z "$token" ]; then
+  echo "OpenBao is initialized but $OPENBAO/init lacks its unseal key or root token, so its data is lost." >&2
+  echo "Reset the local stack: docker compose -f deploy/local/compose.yml down -v" >&2
+  exit 1
+fi
+(umask 077; printf '%s\n' "$token" >"$OPENBAO/token")
 if [ "$code" != 200 ]; then
-  NO_COLOR=1 bao operator unseal "$(cat "$OPENBAO/unseal")" >/dev/null
+  NO_COLOR=1 bao operator unseal "$unseal" >/dev/null
 fi
-export BAO_TOKEN
-BAO_TOKEN=$(cat "$OPENBAO/token")
+export BAO_TOKEN=$token
 if ! NO_COLOR=1 bao secrets list | grep '^transit/' >/dev/null; then
   NO_COLOR=1 bao secrets enable -path=transit transit >/dev/null
 fi

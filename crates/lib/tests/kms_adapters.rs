@@ -445,6 +445,21 @@ fn aws_kms_json_helpers_and_error_mapping() {
             CryptoError::Revoked { .. }
         ));
     }
+    // One code for a disconnected custom key store, which is retried, and for a key that is going away.
+    let invalid_state = |state: &str| {
+        let body = format!(
+            r#"{{"__type":"KMSInvalidStateException","message":"arn:aws:kms:eu-central-1:1:key/k is {state}."}}"#
+        );
+        map_aws_kms_error(400, body.as_bytes())
+    };
+    assert!(matches!(
+        invalid_state("unavailable"),
+        CryptoError::Unavailable(_)
+    ));
+    assert!(matches!(
+        invalid_state("pending deletion"),
+        CryptoError::Revoked { .. }
+    ));
     assert!(matches!(
         map_aws_kms_error(
             400,

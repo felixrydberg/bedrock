@@ -405,6 +405,17 @@ pub fn map_aws_kms_error(status: u16, body: &[u8]) -> CryptoError {
             .map_or(parsed.error_type.as_str(), |(_, name)| name);
         let detail = sanitize_detail(&parsed.message);
         match code {
+            // The key's custom key store is disconnected, which passes; a key pending deletion has the same code. AWS
+            // tells them apart only by this text (its "Key states of AWS KMS keys" page).
+            "KMSInvalidStateException"
+                if parsed
+                    .message
+                    .trim_end()
+                    .trim_end_matches('.')
+                    .ends_with(" is unavailable") =>
+            {
+                return CryptoError::Unavailable(format!("AWS KMS error ({code}): {detail}"));
+            }
             "DisabledException" | "KMSInvalidStateException" | "AccessDeniedException" => {
                 return CryptoError::Revoked {
                     tenant: "aws-kms".into(),

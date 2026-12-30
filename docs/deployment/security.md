@@ -246,6 +246,28 @@ eviction and never written to disk, logs, or metrics. Protecting live RAM from a
 Confidential VMs (AMD SEV-SNP or Intel TDX) with attested KMS unwrap; that deployment upgrade keeps the on-disk and S3
 format unchanged.
 
+### Upgrading from a build without encryption
+
+Actor data written before this change has no encryption envelope, and this build cannot read it: reads fail with
+`DATA_LOSS` and `invalid envelope magic` or `ciphertext too short`. That is a format mismatch, not damaged bytes. There is
+no in-place migration and no plaintext fallback.
+
+Reset alpha actor storage before starting this build, which deletes all actor data (KV, D1, Durable Objects, Queues, Cron
+and Workflows): start the cluster anew, with an empty `data_dir` on every node, API and relays included, and an empty S3
+bucket. Emptying only the volume nodes is not enough: relays still assign them their ranges, so they count as having lost
+data and do not vote. For the local stack, run `docker compose -f deploy/local/compose.yml down -v`.
+
+### Compute hosts: core dumps
+
+`bedrock-compute` starts workerd with `RLIMIT_CORE` 0, so the kernel writes no core file of a process that holds a
+tenant's memory. The kernel ignores that limit when `kernel.core_pattern` starts with `|`, and pipes the dump to that
+program (`core(5)`). On every compute host, do one of:
+
+- set `kernel.core_pattern` to a value that is not a pipe, such as `core`;
+- configure the collector to discard dumps without storing or forwarding them.
+
+The setting is the host kernel's, also for containers: check `/proc/sys/kernel/core_pattern` on the host.
+
 ### Independent per-region OpenBao Transit clusters
 
 Run one independent 3- or 5-node OpenBao HA Raft cluster per region (`eu`, `us`, `ap`) across that region's DCs. Do

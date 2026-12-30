@@ -427,7 +427,17 @@ impl Actors {
         };
         // Its bytes need not stay in memory while the event waits.
         drop(event);
-        let reply = match self.host.acquire_at(&actor, min_revision).await {
+        let mut woken = self.host.acquire_at(&actor, min_revision).await;
+        // A database without a record has no tenant whose key could wake it: answered as a deleted one. The refusal may
+        // also be a missing key, so the record decides.
+        if actor.kind == Kind::D1 as i32
+            && matches!(woken, Err(Error::Refused(_)))
+            && let Some(directory) = &self.kv
+            && let Ok((None, _)) = d1::read(&directory.client, &actor.id, 0).await
+        {
+            woken = Err(Error::Volume(volume::Error::Deleted));
+        }
+        let reply = match woken {
             Ok(awake) => match match request.alarm_ms {
                 Some(at_ms) => awake.alarm(at_ms).await.map(|()| Vec::new()),
                 None => match request.socket.take() {

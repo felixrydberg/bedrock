@@ -578,7 +578,8 @@ fn configure_child(command: &mut Command, settings_fd: libc::c_int) {
         command.pre_exec(move || {
             #[cfg(target_os = "linux")]
             {
-                // No core dump of a process the backstop aborts: it holds a tenant's memory.
+                // No core file of a process the backstop aborts: it holds a tenant's memory. A piped `core_pattern`
+                // ignores this limit (docs/deployment/security.md, "Compute hosts: core dumps").
                 let none = libc::rlimit {
                     rlim_cur: 0,
                     rlim_max: 0,
