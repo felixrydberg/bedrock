@@ -1,6 +1,7 @@
 //! Contract tests for A-06 `_system` telemetry sink, AE/OTLP compat layer, and deferred lib follow-ups (#232 / A-06).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -8,14 +9,15 @@ use bedrock_lib::actors::{Dc, Regions, Topology};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::analytics::compat::{
     AE_MAX_BLOB_BYTES, AE_MAX_BLOBS, AE_MAX_DOUBLES, AE_MAX_INDEX_BYTES, AE_MAX_SQL_BYTES,
-    AeDataPoint, DEFAULT_SERVICE_NAME, OTLP_MAX_BODY_BYTES, OTLP_MAX_ROWS, parse_otlp_logs,
-    parse_otlp_metrics, parse_otlp_traces, rewrite_ae_sql,
+    AE_MAX_SQL_DEPTH, AeDataPoint, DEFAULT_SERVICE_NAME, OTLP_MAX_ATTR_BYTES_PER_ROW,
+    OTLP_MAX_BODY_BYTES, OTLP_MAX_OUTPUT_BYTES, OTLP_MAX_ROWS, parse_otlp_logs, parse_otlp_metrics,
+    parse_otlp_traces, rewrite_ae_sql,
 };
 use bedrock_lib::analytics::dataset::system_dataset_id;
 use bedrock_lib::analytics::pb::PurgeDatasetRequest;
 use bedrock_lib::analytics::telemetry::{
-    MemoryTelemetryTransport, TelemetryConfig, TelemetrySink, TelemetryTransport,
-    system_dataset_id_for_region,
+    MAX_QUEUE_CAPACITY, MemoryTelemetryTransport, TelemetryConfig, TelemetrySink,
+    TelemetryTransport, system_dataset_id_for_region,
 };
 use bedrock_lib::analytics::{
     AnalyticsMetrics, EventRow, LogRow, MetricRow, RowBatch, SpanRow, TableKind,
@@ -125,6 +127,48 @@ impl TelemetryTransport for BlockingTransport {
     }
 }
 
+struct NotifyingTransport {
+    sent: Arc<std::sync::Mutex<Vec<(String, RowBatch)>>>,
+    rows: Arc<AtomicUsize>,
+    target_rows: usize,
+    reached: Arc<Notify>,
+    fail_once: Arc<std::sync::atomic::AtomicBool>,
+    failed_notify: Arc<Notify>,
+}
+
+#[async_trait]
+impl TelemetryTransport for NotifyingTransport {
+    async fn send(&self, dataset_id: &str, batch: RowBatch) -> Result<(), Status> {
+        if self.fail_once.swap(false, Ordering::SeqCst) {
+            self.failed_notify.notify_waiters();
+            return Err(Status::unavailable("ingest down"));
+        }
+        let n = batch.len();
+        self.sent
+            .lock()
+            .unwrap()
+            .push((dataset_id.to_owned(), batch));
+        let total = self.rows.fetch_add(n, Ordering::SeqCst) + n;
+        if total >= self.target_rows {
+            self.reached.notify_waiters();
+        }
+        Ok(())
+    }
+}
+
+struct HangingTransport {
+    entered: Arc<Notify>,
+}
+
+#[async_trait]
+impl TelemetryTransport for HangingTransport {
+    async fn send(&self, _dataset_id: &str, _batch: RowBatch) -> Result<(), Status> {
+        self.entered.notify_waiters();
+        std::future::pending::<()>().await;
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn telemetry_sink_batches_by_table_stamps_defaults_and_drains_on_shutdown() {
     let regions = test_regions();
@@ -142,10 +186,11 @@ async fn telemetry_sink_batches_by_table_stamps_defaults_and_drains_on_shutdown(
             max_batch_rows: 100,
             max_queue_batches: 4,
             flush_interval: Duration::from_secs(60),
+            ..Default::default()
         },
         ds_id.clone(),
         transport.clone(),
-        metrics,
+        metrics.clone(),
     );
     assert_eq!(sink.region(), "eu");
     assert_eq!(sink.service_name(), "gateway");
@@ -189,13 +234,40 @@ async fn telemetry_sink_batches_by_table_stamps_defaults_and_drains_on_shutdown(
             }
         }
     }
+
+    // Empty service_name defaults to DEFAULT_SERVICE_NAME and oversized queue config is capped cleanly.
+    let (default_sink, default_handle) = TelemetrySink::start(
+        TelemetryConfig {
+            region: "eu".into(),
+            service_name: String::new(),
+            max_batch_rows: usize::MAX,
+            max_queue_batches: usize::MAX,
+            flush_interval: Duration::from_secs(60),
+            ..Default::default()
+        },
+        ds_id,
+        transport,
+        metrics,
+    );
+    assert_eq!(default_sink.service_name(), DEFAULT_SERVICE_NAME);
+    const { assert!(MAX_QUEUE_CAPACITY <= 65_536) };
+    default_handle.shutdown().await;
 }
 
 #[tokio::test]
 async fn telemetry_sink_flushes_on_size_and_on_interval() {
     let admin = Admin::new();
     let metrics = AnalyticsMetrics::register(&admin, "us-c1", "us-dc1");
-    let transport = Arc::new(MemoryTelemetryTransport::new());
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reached = Arc::new(Notify::new());
+    let transport = Arc::new(NotifyingTransport {
+        sent: sent.clone(),
+        rows: Arc::new(AtomicUsize::new(0)),
+        target_rows: 4,
+        reached: reached.clone(),
+        fail_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        failed_notify: Arc::new(Notify::new()),
+    });
 
     let (sink, handle) = TelemetrySink::start(
         TelemetryConfig {
@@ -204,29 +276,24 @@ async fn telemetry_sink_flushes_on_size_and_on_interval() {
             max_batch_rows: 3,
             max_queue_batches: 8,
             flush_interval: Duration::from_millis(30),
+            ..Default::default()
         },
         "us_sys",
-        transport.clone(),
+        transport,
         metrics,
     );
 
-    // 3 events flush immediately on batch size.
+    let notified = reached.notified();
     assert!(sink.emit_event(event("a", 1)));
     assert!(sink.emit_event(event("b", 2)));
     assert!(sink.emit_event(event("c", 3)));
-    // 1 trailing log flushes on interval without shutdown.
     assert!(sink.emit_log(log_row("", "trailing")));
 
-    let mut flushed = false;
-    for _ in 0..40 {
-        if transport.total_rows() == 4 {
-            flushed = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(flushed, "expected size and interval flushes to emit 4 rows");
-    let batches = transport.batches();
+    tokio::time::timeout(Duration::from_secs(2), notified)
+        .await
+        .expect("expected size and interval flushes to emit 4 rows");
+
+    let batches = sent.lock().unwrap().clone();
     assert!(
         batches
             .iter()
@@ -242,7 +309,7 @@ async fn telemetry_sink_flushes_on_size_and_on_interval() {
 }
 
 #[tokio::test]
-async fn telemetry_sink_drops_non_blocking_when_full_and_handles_transport_errors() {
+async fn telemetry_sink_drops_non_blocking_handles_errors_and_times_out_hung_send() {
     let admin = Admin::new();
     let metrics = AnalyticsMetrics::register(&admin, "eu-c1", "eu-dc1");
     let entered = Arc::new(Notify::new());
@@ -262,17 +329,17 @@ async fn telemetry_sink_drops_non_blocking_when_full_and_handles_transport_error
             max_batch_rows: 1,
             max_queue_batches: 2,
             flush_interval: Duration::from_secs(60),
+            ..Default::default()
         },
         "eu_sys",
         blocking,
         metrics.clone(),
     );
 
-    // First item enters BlockingTransport::send and pauses the batcher.
+    let entered_wait = entered.notified();
     assert!(sink.emit_event(event("inflight", 1)));
-    entered.notified().await;
+    entered_wait.await;
 
-    // Fill the 2-slot queue; subsequent sends must drop immediately without blocking.
     let mut dropped = 0u64;
     for i in 0..10 {
         if !sink.emit_event(event(&format!("burst-{i}"), 2)) {
@@ -293,9 +360,17 @@ async fn telemetry_sink_drops_non_blocking_when_full_and_handles_transport_error
     handle.shutdown().await;
     assert_eq!(sent.lock().unwrap().len(), 3);
 
-    // Verify send errors increment metric with outcome="send_error" without killing the batcher.
-    let err_transport = Arc::new(MemoryTelemetryTransport::new());
-    err_transport.set_failure(Some(Status::unavailable("ingest down")));
+    // Deterministic send_error handling without polling loops.
+    let err_sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let failed_notify = Arc::new(Notify::new());
+    let err_transport = Arc::new(NotifyingTransport {
+        sent: err_sent.clone(),
+        rows: Arc::new(AtomicUsize::new(0)),
+        target_rows: 1,
+        reached: Arc::new(Notify::new()),
+        fail_once: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        failed_notify: failed_notify.clone(),
+    });
     let (sink2, handle2) = TelemetrySink::start(
         TelemetryConfig {
             region: "eu".into(),
@@ -303,26 +378,51 @@ async fn telemetry_sink_drops_non_blocking_when_full_and_handles_transport_error
             max_batch_rows: 1,
             max_queue_batches: 4,
             flush_interval: Duration::from_secs(60),
+            ..Default::default()
         },
         "eu_sys",
-        err_transport.clone(),
-        metrics,
+        err_transport,
+        metrics.clone(),
     );
+    let failed_wait = failed_notify.notified();
     assert!(sink2.emit_log(log_row("", "will-fail")));
-    for _ in 0..40 {
-        if admin.render().contains("outcome=\"send_error\"") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    err_transport.set_failure(None);
+    tokio::time::timeout(Duration::from_secs(2), failed_wait)
+        .await
+        .expect("expected transport error");
     assert!(sink2.emit_log(log_row("", "will-succeed")));
     handle2.shutdown().await;
 
     let rendered = admin.render();
     assert!(rendered.contains("tier=\"logs\""));
     assert!(rendered.contains("outcome=\"send_error\""));
-    assert_eq!(err_transport.total_rows(), 1);
+    assert_eq!(err_sent.lock().unwrap().len(), 1);
+
+    // Hung transport send is bounded by send_timeout so shutdown returns promptly.
+    let hang_entered = Arc::new(Notify::new());
+    let (sink3, handle3) = TelemetrySink::start(
+        TelemetryConfig {
+            region: "eu".into(),
+            service_name: "volume".into(),
+            max_batch_rows: 1,
+            max_queue_batches: 2,
+            flush_interval: Duration::from_secs(60),
+            send_timeout: Duration::from_millis(50),
+        },
+        "eu_sys",
+        Arc::new(HangingTransport {
+            entered: hang_entered.clone(),
+        }),
+        metrics,
+    );
+    let hang_wait = hang_entered.notified();
+    assert!(sink3.emit_span(span_row("", "hang")));
+    hang_wait.await;
+    tokio::time::timeout(Duration::from_secs(2), handle3.shutdown())
+        .await
+        .expect("shutdown must not hang forever on stuck transport");
+    let rendered = admin.render();
+    assert!(rendered.contains("tier=\"spans\""));
+    assert!(rendered.contains("outcome=\"send_error\""));
 }
 
 #[test]
@@ -346,7 +446,6 @@ fn ae_data_point_validation_and_event_row_mapping() {
     assert_eq!(attrs["doubles"], serde_json::json!([200.0, 12.5]));
     assert_eq!(attrs["_sample_interval"], serde_json::json!(10.0));
 
-    // Defaults.
     let default_row = AeDataPoint::default().into_event_row(99).unwrap();
     assert!(default_row.timestamp_ns > 0);
     assert_eq!(default_row.index_key, None);
@@ -355,7 +454,6 @@ fn ae_data_point_validation_and_event_row_mapping() {
         serde_json::from_str(default_row.attributes_json.as_deref().unwrap()).unwrap();
     assert_eq!(attrs["_sample_interval"], serde_json::json!(1.0));
 
-    // Exact limits accepted.
     let max_ok = AeDataPoint {
         blobs: vec!["a".repeat(AE_MAX_BLOB_BYTES / AE_MAX_BLOBS); AE_MAX_BLOBS],
         doubles: vec![1.0; AE_MAX_DOUBLES],
@@ -365,7 +463,29 @@ fn ae_data_point_validation_and_event_row_mapping() {
     };
     assert!(max_ok.into_event_row(1).is_ok());
 
-    // Violations rejected.
+    // Multi-byte UTF-8 counts bytes, not chars (4 bytes per emoji).
+    let utf8_blob_ok = AeDataPoint {
+        blobs: vec!["🦀".repeat(AE_MAX_BLOB_BYTES / 4)],
+        ..Default::default()
+    };
+    assert!(utf8_blob_ok.into_event_row(1).is_ok());
+    let utf8_blob_bad = AeDataPoint {
+        blobs: vec!["🦀".repeat(AE_MAX_BLOB_BYTES / 4 + 1)],
+        ..Default::default()
+    };
+    assert_eq!(
+        utf8_blob_bad.into_event_row(1).unwrap_err().code(),
+        Code::InvalidArgument
+    );
+    let utf8_idx_bad = AeDataPoint {
+        indexes: vec!["🦀".repeat(AE_MAX_INDEX_BYTES / 4 + 1)],
+        ..Default::default()
+    };
+    assert_eq!(
+        utf8_idx_bad.into_event_row(1).unwrap_err().code(),
+        Code::InvalidArgument
+    );
+
     let invalid_cases = [
         AeDataPoint {
             blobs: vec!["x".into(); AE_MAX_BLOBS + 1],
@@ -400,6 +520,10 @@ fn ae_data_point_validation_and_event_row_mapping() {
             ..Default::default()
         },
         AeDataPoint {
+            timestamp_ns: Some(-1),
+            ..Default::default()
+        },
+        AeDataPoint {
             sample_interval: Some(0.0),
             ..Default::default()
         },
@@ -425,10 +549,10 @@ fn ae_data_point_validation_and_event_row_mapping() {
 }
 
 #[test]
-fn rewrite_ae_sql_rewrites_supported_syntax_and_preserves_literals() {
+fn rewrite_ae_sql_rewrites_supported_syntax_and_preserves_context() {
     let sql = "SELECT blob1, blob20, double1, double20, index1, _sample_interval, \
         toStartOfInterval(coalesce(timestamp, NOW()), INTERVAL '5' MINUTE) AS bucket, \
-        intDiv(intDiv(double1, double2), 2) AS q, \
+        intDiv(intDiv(-7, 2), 2) AS q, \
         formatDateTime(timestamp, '%Y-%m-%d') AS day, \
         'blob1 DROP; PRAGMA' AS lit \
         FROM my_dataset WHERE blob1 = 'double1'";
@@ -448,52 +572,81 @@ fn rewrite_ae_sql_rewrites_supported_syntax_and_preserves_literals() {
         )
     );
     assert!(out.contains("time_bucket(INTERVAL '5' MINUTE, coalesce(timestamp, now()))"));
-    assert!(out.contains(
-        "CAST(FLOOR((CAST(FLOOR((COALESCE(CAST(json_extract(attributes, '$.doubles[0]') AS DOUBLE), 0.0)) / (COALESCE(CAST(json_extract(attributes, '$.doubles[1]') AS DOUBLE), 0.0))) AS BIGINT)) / (2)) AS BIGINT)"
-    ));
+    assert!(out.contains("CAST(TRUNC((CAST(TRUNC((-7) / (2)) AS BIGINT)) / (2)) AS BIGINT)"));
+    assert!(!out.contains("FLOOR("));
     assert!(out.contains("strftime(timestamp, '%Y-%m-%d')"));
     assert!(out.contains("'blob1 DROP; PRAGMA'"));
     assert!(out.contains("= 'double1'"));
     assert!(out.contains("FROM events WHERE"));
 
-    // Quoted/backticked dataset names and case-insensitive FROM.
+    // Quoted/backticked dataset names, backticked column translation, JOIN, comma FROM.
     assert_eq!(
         rewrite_ae_sql("select blob2 from \"my_dataset\"", "my_dataset").unwrap(),
         "select COALESCE(json_extract_string(attributes, '$.blobs[1]'), '') from events"
     );
     assert_eq!(
-        rewrite_ae_sql("SELECT index1 From `my_dataset` AS d", "my_dataset").unwrap(),
-        "SELECT COALESCE(index_key, '') From events AS d"
+        rewrite_ae_sql("SELECT `col` From `my_dataset` AS d", "my_dataset").unwrap(),
+        "SELECT \"col\" From events AS d"
+    );
+    assert_eq!(
+        rewrite_ae_sql(
+            "SELECT d.blob1, 1 AS blob1, d.now() FROM other_tbl JOIN my_dataset d ON 1=1",
+            "my_dataset"
+        )
+        .unwrap(),
+        "SELECT d.blob1, 1 AS blob1, d.now() FROM other_tbl JOIN events d ON 1=1"
+    );
+    assert_eq!(
+        rewrite_ae_sql("SELECT 1 FROM other_tbl, my_dataset", "my_dataset").unwrap(),
+        "SELECT 1 FROM other_tbl, events"
     );
 
-    // Must not rewrite prefix collisions, out-of-range blob/double names, or leading zeros.
-    let unchanged = rewrite_ae_sql(
-        "SELECT blob0, blob21, blob01, double0, double21 FROM my_dataset_2",
-        "my_dataset",
-    )
-    .unwrap();
+    // Prefix collisions, out-of-range blob/double names, leading zeros unchanged.
     assert_eq!(
-        unchanged,
+        rewrite_ae_sql(
+            "SELECT blob0, blob21, blob01, double0, double21 FROM my_dataset_2",
+            "my_dataset",
+        )
+        .unwrap(),
         "SELECT blob0, blob21, blob01, double0, double21 FROM my_dataset_2"
     );
 
-    // WITH CTE allowed.
-    let cte = rewrite_ae_sql(
+    // CTE shadowing prevents rewriting matching CTE name to events.
+    let shadowed = rewrite_ae_sql("WITH ds AS (SELECT 1 AS a) SELECT * FROM ds", "ds").unwrap();
+    assert_eq!(shadowed, "WITH ds AS (SELECT 1 AS a) SELECT * FROM ds");
+
+    let non_shadowed = rewrite_ae_sql(
         "WITH c AS (SELECT blob1 FROM my_dataset) SELECT * FROM c",
         "my_dataset",
     )
     .unwrap();
-    assert!(cte.contains("FROM events"));
-    assert!(cte.ends_with("FROM c"));
+    assert!(non_shadowed.contains("FROM events"));
+    assert!(non_shadowed.ends_with("FROM c"));
 }
 
 #[test]
 fn rewrite_ae_sql_rejects_dangerous_and_malformed_queries() {
+    let mut deep_expr = "1".to_owned();
+    for _ in 0..=AE_MAX_SQL_DEPTH {
+        deep_expr = format!("intDiv({deep_expr}, 2)");
+    }
+    let deep_sql = format!("SELECT {deep_expr} FROM ds");
+
     let rejected = [
         "",
         "   -- just a comment",
         "SELECT 1; SELECT 2",
         "SELECT 1;",
+        "SELECT $$'$$; COPY events TO '/tmp/x'",
+        "SELECT $tag$'foo'$tag$ FROM ds",
+        "SELECT E'abc\\'def' FROM ds",
+        "SELECT \"read_parquet\"('x') FROM ds",
+        "SELECT \"getenv\"('HOME') FROM ds",
+        "SELECT \"duckdb_secrets\"() FROM ds",
+        "SELECT `copy` FROM ds",
+        "SELECT * FROM '/etc/passwd'",
+        "SELECT * FROM ds JOIN 's3://bucket/key' ON 1=1",
+        "SELECT * FROM ds, '/etc/passwd'",
         "/* leading */ DROP TABLE events",
         "UPDATE events SET x = 1",
         "SELECT 'unterminated",
@@ -501,6 +654,7 @@ fn rewrite_ae_sql_rejects_dangerous_and_malformed_queries() {
         "SELECT `unterminated",
         "SELECT /* unterminated comment",
         "SELECT intDiv(1, 2",
+        deep_sql.as_str(),
         &format!("SELECT {}", "a".repeat(AE_MAX_SQL_BYTES)),
     ];
     for query in rejected {
@@ -534,17 +688,52 @@ fn rewrite_ae_sql_rejects_dangerous_and_malformed_queries() {
         "CHECKPOINT",
         "VACUUM",
         "READ_CSV",
+        "READ_CSV_AUTO",
         "READ_PARQUET",
         "READ_JSON",
+        "READ_JSON_AUTO",
+        "READ_JSON_OBJECTS",
+        "READ_JSON_OBJECTS_AUTO",
+        "READ_NDJSON",
+        "READ_NDJSON_AUTO",
+        "READ_NDJSON_OBJECTS",
         "READ_TEXT",
         "READ_BLOB",
+        "SNIFF_CSV",
+        "CSV_SCAN",
+        "JSON_SCAN",
         "GLOB",
         "PARQUET_SCAN",
         "PARQUET_METADATA",
+        "PARQUET_SCHEMA",
+        "PARQUET_KV_METADATA",
+        "PARQUET_FILE_METADATA",
+        "SQLITE_SCAN",
+        "SQLITE_ATTACH",
+        "POSTGRES_SCAN",
+        "MYSQL_SCAN",
+        "QUERY",
+        "QUERY_TABLE",
         "DUCKDB_SETTINGS",
         "DUCKDB_SECRETS",
+        "DUCKDB_DATABASES",
+        "DUCKDB_TABLES",
+        "DUCKDB_VIEWS",
+        "DUCKDB_COLUMNS",
+        "DUCKDB_FUNCTIONS",
+        "DUCKDB_EXTENSIONS",
+        "DUCKDB_MEMORY",
+        "DUCKDB_TEMPORARY_FILES",
+        "PRAGMA_DATABASE_LIST",
+        "PRAGMA_TABLE_INFO",
+        "PRAGMA_VERSION",
+        "WHICH_SECRET",
+        "SQLITE_MASTER",
+        "SQLITE_SCHEMA",
         "CURRENT_SETTING",
         "GETENV",
+        "EXECUTE",
+        "PREPARE",
     ] {
         let q = format!("SELECT * FROM ds WHERE {kw}(1)");
         assert_eq!(
@@ -557,7 +746,6 @@ fn rewrite_ae_sql_rejects_dangerous_and_malformed_queries() {
 
 #[test]
 fn otlp_parsers_decode_logs_traces_metrics_and_enforce_limits() {
-    // Logs (with missing service.name defaulting to unknown_service).
     let logs_json = br#"{
       "resourceLogs": [{
         "resource": { "attributes": [{ "key": "env", "value": { "stringValue": "prod" } }] },
@@ -590,7 +778,6 @@ fn otlp_parsers_decode_logs_traces_metrics_and_enforce_limits() {
     assert_eq!(attrs["lib"], "sdk");
     assert_eq!(attrs["code"], 500);
 
-    // Traces (with service.name and string enums).
     let traces_json = br#"{
       "resourceSpans": [{
         "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "edge" } }] },
@@ -619,7 +806,6 @@ fn otlp_parsers_decode_logs_traces_metrics_and_enforce_limits() {
     assert_eq!(spans[0].status_code, 2);
     assert_eq!(spans[0].status_message.as_deref(), Some("timeout"));
 
-    // Metrics (gauge asDouble + sum asInt).
     let metrics_json = br#"{
       "resourceMetrics": [{
         "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "worker" } }] },
@@ -651,28 +837,191 @@ fn otlp_parsers_decode_logs_traces_metrics_and_enforce_limits() {
     assert_eq!(metrics[1].value_f64, None);
     assert_eq!(metrics[1].value_i64, Some(99));
 
-    // Invalid JSON, empty batch, body cap, and row cap.
+    // Invalid JSON, empty batch, body cap.
     assert!(parse_otlp_logs(b"{not json", 1).is_err());
     assert!(parse_otlp_logs(br#"{"resourceLogs":[]}"#, 1).is_err());
     assert!(parse_otlp_traces(br#"{"resourceSpans":[]}"#, 1).is_err());
     assert!(parse_otlp_metrics(br#"{"resourceMetrics":[]}"#, 1).is_err());
-
     let oversized = vec![b' '; OTLP_MAX_BODY_BYTES + 1];
     assert!(parse_otlp_logs(&oversized, 1).is_err());
 
-    let mut items = Vec::with_capacity(OTLP_MAX_ROWS + 1);
-    for i in 0..=OTLP_MAX_ROWS {
-        items.push(format!(
-            r#"{{"timeUnixNano":"{i}","body":{{"stringValue":"x"}}}}"#
-        ));
-    }
-    let too_many = format!(
-        r#"{{"resourceLogs":[{{"scopeLogs":[{{"logRecords":[{}]}}]}}]}}"#,
-        items.join(",")
+    // Timestamp overflow, negative timestamp, end < start, NaN/Inf, i32 overflow, non-object entries.
+    assert_eq!(
+        parse_otlp_logs(
+            br#"{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"18446744073709551615"}]}]}]}"#,
+            1
+        )
+        .unwrap_err()
+        .code(),
+        Code::InvalidArgument
     );
     assert_eq!(
-        parse_otlp_logs(too_many.as_bytes(), 1).unwrap_err().code(),
+        parse_otlp_logs(
+            br#"{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":-5}]}]}]}"#,
+            1
+        )
+        .unwrap_err()
+        .code(),
         Code::InvalidArgument
+    );
+    assert_eq!(
+        parse_otlp_logs(
+            br#"{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"-5"}]}]}]}"#,
+            1
+        )
+        .unwrap_err()
+        .code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        parse_otlp_logs(
+            br#"{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"severityNumber":3000000000}]}]}]}"#,
+            1
+        )
+        .unwrap_err()
+        .code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        parse_otlp_logs(
+            br#"{"resourceLogs":[{"scopeLogs":[{"logRecords":["not-an-object"]}]}]}"#,
+            1
+        )
+        .unwrap_err()
+        .code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        parse_otlp_traces(
+            br#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"startTimeUnixNano":500,"endTimeUnixNano":100}]}]}]}"#,
+            1
+        )
+        .unwrap_err()
+        .code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        parse_otlp_traces(
+            br#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"kind":3000000000}]}]}]}"#,
+            1
+        )
+        .unwrap_err()
+        .code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        parse_otlp_traces(
+            br#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"status":{"code":3000000000}}]}]}]}"#,
+            1
+        )
+        .unwrap_err()
+        .code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        parse_otlp_traces(br#"{"resourceSpans":[{"scopeSpans":[{"spans":[42]}]}]}"#, 1)
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        parse_otlp_metrics(
+            br#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"m","gauge":{"dataPoints":[{"asDouble":"NaN"}]}}]}]}]}"#,
+            1
+        )
+        .unwrap_err()
+        .code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        parse_otlp_metrics(
+            br#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"m","gauge":{"dataPoints":[{"asDouble":"inf"}]}}]}]}]}"#,
+            1
+        )
+        .unwrap_err()
+        .code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        parse_otlp_metrics(
+            br#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"m","gauge":{"dataPoints":[true]}}]}]}]}"#,
+            1
+        )
+        .unwrap_err()
+        .code(),
+        Code::InvalidArgument
+    );
+
+    // Row caps on logs, traces, and metrics.
+    let mut log_items = Vec::with_capacity(OTLP_MAX_ROWS + 1);
+    let mut span_items = Vec::with_capacity(OTLP_MAX_ROWS + 1);
+    let mut dp_items = Vec::with_capacity(OTLP_MAX_ROWS + 1);
+    for i in 0..=OTLP_MAX_ROWS {
+        log_items.push(format!(r#"{{"timeUnixNano":"{i}"}}"#));
+        span_items.push(format!(r#"{{"startTimeUnixNano":"{i}"}}"#));
+        dp_items.push(format!(r#"{{"timeUnixNano":"{i}","asInt":1}}"#));
+    }
+    assert_eq!(
+        parse_otlp_logs(
+            format!(
+                r#"{{"resourceLogs":[{{"scopeLogs":[{{"logRecords":[{}]}}]}}]}}"#,
+                log_items.join(",")
+            )
+            .as_bytes(),
+            1
+        )
+        .unwrap_err()
+        .code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        parse_otlp_traces(
+            format!(
+                r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{}]}}]}}]}}"#,
+                span_items.join(",")
+            )
+            .as_bytes(),
+            1
+        )
+        .unwrap_err()
+        .code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        parse_otlp_metrics(
+            format!(
+                r#"{{"resourceMetrics":[{{"scopeMetrics":[{{"metrics":[{{"name":"m","sum":{{"dataPoints":[{}]}}}}]}}]}}]}}"#,
+                dp_items.join(",")
+            )
+            .as_bytes(),
+            1
+        )
+        .unwrap_err()
+        .code(),
+        Code::InvalidArgument
+    );
+
+    // Attribute amplification DoS caps (per-row and total expanded output).
+    let huge_res_attr = "x".repeat(OTLP_MAX_ATTR_BYTES_PER_ROW + 1);
+    let per_row_bomb = format!(
+        r#"{{"resourceLogs":[{{"resource":{{"attributes":[{{"key":"k","value":{{"stringValue":"{huge_res_attr}"}}}}]}},"scopeLogs":[{{"logRecords":[{{}}]}}]}}]}}"#
+    );
+    assert_eq!(
+        parse_otlp_logs(per_row_bomb.as_bytes(), 1)
+            .unwrap_err()
+            .code(),
+        Code::ResourceExhausted
+    );
+
+    let shared_attr = "y".repeat(32 * 1024);
+    let rows_needed = (OTLP_MAX_OUTPUT_BYTES / (32 * 1024)) + 2;
+    let empty_recs = vec!["{}"; rows_needed].join(",");
+    let amp_bomb = format!(
+        r#"{{"resourceLogs":[{{"resource":{{"attributes":[{{"key":"k","value":{{"stringValue":"{shared_attr}"}}}}]}},"scopeLogs":[{{"logRecords":[{empty_recs}]}}]}}]}}"#
+    );
+    assert_eq!(
+        parse_otlp_logs(amp_bomb.as_bytes(), 1).unwrap_err().code(),
+        Code::ResourceExhausted
     );
 }
 
@@ -696,13 +1045,20 @@ fn purge_dataset_request_month_round_trip() {
 }
 
 #[cfg(not(madsim))]
-mod revision_checks {
+mod native_checks {
     use std::collections::BTreeMap;
     use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
     use bedrock_lib::admin::Admin;
+    use bedrock_lib::analytics::pb::{
+        IngestReply, IngestRequest, analytics_ingest_server::AnalyticsIngest,
+        analytics_ingest_server::AnalyticsIngestServer,
+    };
+    use bedrock_lib::analytics::telemetry::{GrpcTelemetryTransport, TelemetryTransport};
+    use bedrock_lib::analytics::{EventRow, RowBatch};
     use bedrock_lib::cdn::{self, Bulks, Changes};
     use bedrock_lib::client::Client;
     use bedrock_lib::crypto::analytics::{
@@ -720,13 +1076,60 @@ mod revision_checks {
     use bedrock_lib::transport::Peers;
     use prost::Message;
     use tokio_stream::Stream;
-    use tonic::{Request, Response, Status, Streaming};
+    use tonic::transport::Endpoint;
+    use tonic::{Code, Request, Response, Status, Streaming};
+
+    struct RedirectIngest {
+        redirect: String,
+    }
+
+    #[tonic::async_trait]
+    impl AnalyticsIngest for RedirectIngest {
+        async fn ingest(
+            &self,
+            _request: Request<IngestRequest>,
+        ) -> Result<Response<IngestReply>, Status> {
+            Ok(Response::new(IngestReply {
+                leader_redirect: self.redirect.clone(),
+                ..Default::default()
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn grpc_telemetry_transport_rejects_leader_redirect() {
+        let addr = serve(tonic::transport::Server::builder().add_service(
+            AnalyticsIngestServer::new(RedirectIngest {
+                redirect: "10.0.0.9:5000".into(),
+            }),
+        ))
+        .await;
+        let channel = Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let transport = GrpcTelemetryTransport::new(channel);
+        let batch = RowBatch::Events(vec![EventRow {
+            timestamp_ns: 1,
+            committed_at_ms: 1,
+            event_name: "e".into(),
+            index_key: None,
+            value: None,
+            attributes_json: None,
+        }]);
+        let err = transport.send("eu_sys", batch).await.unwrap_err();
+        assert_eq!(err.code(), Code::Unavailable);
+        assert!(err.message().contains("redirected"));
+    }
 
     #[derive(Default)]
     struct Store {
         revision: u64,
         entries: BTreeMap<Vec<u8>, Vec<u8>>,
         seen_min_revs: Vec<(Vec<u8>, u64)>,
+        stale_reply_count: AtomicUsize,
+        always_stale_tenant: AtomicBool,
     }
 
     struct Holder {
@@ -744,6 +1147,14 @@ mod revision_checks {
             store
                 .seen_min_revs
                 .push((req.key.clone(), req.min_revision));
+            if store.always_stale_tenant.load(Ordering::SeqCst) && req.key.starts_with(b"tenants/")
+            {
+                store.stale_reply_count.fetch_add(1, Ordering::SeqCst);
+                return Ok(Response::new(pb::GetReply {
+                    revision: req.min_revision.saturating_sub(1),
+                    value: None,
+                }));
+            }
             if store.revision < req.min_revision {
                 return Err(Status::aborted("behind"));
             }
@@ -796,6 +1207,8 @@ mod revision_checks {
     #[derive(Clone)]
     struct MemBulks {
         store: Arc<Mutex<Store>>,
+        revoke_on_conflict_once: Arc<Option<(Vec<u8>, Vec<u8>)>>,
+        conflict_fired: Arc<AtomicBool>,
     }
 
     #[async_trait]
@@ -808,6 +1221,13 @@ mod revision_checks {
             expected: Option<u64>,
         ) -> Result<u64, cdn::Error> {
             let mut store = self.store.lock().unwrap();
+            if let Some((rev_key, rev_val)) = &*self.revoke_on_conflict_once
+                && !self.conflict_fired.swap(true, Ordering::SeqCst)
+            {
+                store.revision += 1;
+                store.entries.insert(rev_key.clone(), rev_val.clone());
+                return Err(cdn::Error::Conflict(store.revision));
+            }
             if let Some(exp) = expected
                 && store.revision != exp
             {
@@ -841,17 +1261,28 @@ mod revision_checks {
         address
     }
 
-    #[tokio::test]
-    async fn ensure_tenant_not_revoked_threads_min_revision() {
-        let store = Arc::new(Mutex::new(Store {
-            revision: 5,
-            ..Default::default()
-        }));
-        let holder_addr = serve(tonic::transport::Server::builder().add_service(
-            pb::reads_server::ReadsServer::new(Holder {
-                store: store.clone(),
-            }),
-        ))
+    fn revoked_record(region: &str, kek: &str) -> Vec<u8> {
+        TenantKeyRecord {
+            tenant_id: "t1".into(),
+            region: region.into(),
+            active_version: 1,
+            state: RecordState::Revoked as i32,
+            versions: vec![KeyVersionEntry {
+                key_version: 1,
+                kek_ref: kek.into(),
+                wrapped_dek: vec![],
+                created_at_ms: 1,
+            }],
+            updated_at_ms: 2,
+        }
+        .encode_to_vec()
+    }
+
+    async fn make_client(store: Arc<Mutex<Store>>) -> Arc<Client> {
+        let holder_addr = serve(
+            tonic::transport::Server::builder()
+                .add_service(pb::reads_server::ReadsServer::new(Holder { store })),
+        )
         .await;
         let range = pb::Range {
             owners: vec![pb::range::Owner {
@@ -888,26 +1319,39 @@ mod revision_checks {
                 .add_service(pb::relay_server::RelayServer::new(Relay { table })),
         )
         .await;
-
         let admin = Admin::new();
-        let client = Arc::new(Client::new(
+        Arc::new(Client::new(
             &admin,
             Arc::new(Peers::new(&admin)),
             vec![relay_addr],
             String::new(),
-        ));
+        ))
+    }
+
+    #[tokio::test]
+    async fn ensure_tenant_not_revoked_threads_min_revision_and_rechecks_conflicts_and_home() {
+        let store = Arc::new(Mutex::new(Store {
+            revision: 5,
+            ..Default::default()
+        }));
+        let client = make_client(store.clone()).await;
         let bulks = MemBulks {
             store: store.clone(),
+            revoke_on_conflict_once: Arc::new(None),
+            conflict_fired: Arc::new(AtomicBool::new(false)),
         };
         let manager = AnalyticsKeyManager::new(client.clone(), bulks);
         let eu_kek = KekRef::new("sim://eu/kek-1").unwrap();
         let eu_kek2 = KekRef::new("sim://eu/kek-2").unwrap();
+        let us_kek = KekRef::new("sim://us/kek-1").unwrap();
         let providers = Arc::new(
-            RegionKeyProviders::new().with_region("eu", Arc::new(SimKeyProvider::new("sim-eu"))),
+            RegionKeyProviders::new()
+                .with_region("eu", Arc::new(SimKeyProvider::new("sim-eu")))
+                .with_region("us", Arc::new(SimKeyProvider::new("sim-us"))),
         );
-        let keks = BTreeMap::from([("eu".into(), eu_kek.clone())]);
+        let keks = BTreeMap::from([("eu".into(), eu_kek.clone()), ("us".into(), us_kek.clone())]);
 
-        // provision checks tenant revocation at head revision 5, then commits revision 6.
+        // provision checks tenant revocation at revision 5, then commits 6.
         manager
             .provision(
                 &providers,
@@ -915,25 +1359,26 @@ mod revision_checks {
                     tenant_id: "t1",
                     dataset_id: "eu-ds1",
                     home_region: "eu",
-                    jurisdiction_pinned: true,
+                    jurisdiction_pinned: false,
                     region_keks: &keks,
                 },
             )
             .await
             .unwrap();
-        let tenant_key = tenant_key_path("t1", "eu").unwrap().into_bytes();
+        let eu_tenant_key = tenant_key_path("t1", "eu").unwrap().into_bytes();
+        let us_tenant_key = tenant_key_path("t1", "us").unwrap().into_bytes();
         assert_eq!(
             store
                 .lock()
                 .unwrap()
                 .seen_min_revs
                 .iter()
-                .find(|(k, _)| k == &tenant_key)
+                .find(|(k, _)| k == &eu_tenant_key)
                 .map(|(_, r)| *r),
             Some(5)
         );
 
-        // rotate_dek checks tenant revocation at dataset revision 6, then commits revision 7.
+        // rotate_dek checks tenant revocation at dataset revision 6, then commits 7.
         store.lock().unwrap().seen_min_revs.clear();
         manager
             .rotate_dek("eu-ds1", &keks, &providers)
@@ -945,56 +1390,48 @@ mod revision_checks {
                 .unwrap()
                 .seen_min_revs
                 .iter()
-                .find(|(k, _)| k == &tenant_key)
+                .find(|(k, _)| k == &eu_tenant_key)
                 .map(|(_, r)| *r),
             Some(6)
         );
 
-        // rewrap_kek checks tenant revocation at dataset revision 7, then commits revision 8.
+        // rewrap_kek in non-home region checks BOTH target region and home_region.
         store.lock().unwrap().seen_min_revs.clear();
         manager
-            .rewrap_kek("eu-ds1", "eu", &eu_kek2, &providers)
+            .rewrap_kek("eu-ds1", "us", &us_kek, &providers)
             .await
             .unwrap();
-        assert_eq!(
-            store
-                .lock()
-                .unwrap()
-                .seen_min_revs
-                .iter()
-                .find(|(k, _)| k == &tenant_key)
-                .map(|(_, r)| *r),
-            Some(7)
-        );
+        {
+            let s = store.lock().unwrap();
+            assert!(s.seen_min_revs.contains(&(us_tenant_key.clone(), 7)));
+            assert!(s.seen_min_revs.contains(&(eu_tenant_key.clone(), 7)));
+        }
 
-        // resolve checks tenant revocation at >= min_revision (8) and detects revocation.
+        // Revoking home_region blocks rewrap_kek in foreign region.
         {
             let mut s = store.lock().unwrap();
-            s.seen_min_revs.clear();
-            let revoked = TenantKeyRecord {
-                tenant_id: "t1".into(),
-                region: "eu".into(),
-                active_version: 1,
-                state: RecordState::Revoked as i32,
-                versions: vec![KeyVersionEntry {
-                    key_version: 1,
-                    kek_ref: eu_kek.as_str().into(),
-                    wrapped_dek: vec![],
-                    created_at_ms: 1,
-                }],
-                updated_at_ms: 2,
-            };
+            s.revision += 1;
             s.entries
-                .insert(tenant_key.clone(), revoked.encode_to_vec());
+                .insert(eu_tenant_key.clone(), revoked_record("eu", eu_kek.as_str()));
         }
+        assert!(matches!(
+            manager
+                .rewrap_kek("eu-ds1", "us", &us_kek, &providers)
+                .await,
+            Err(CryptoError::Revoked { region, .. }) if region == "eu"
+        ));
+
+        // resolve checks tenant revocation at >= min_revision and detects revocation.
+        store.lock().unwrap().seen_min_revs.clear();
         let resolver = AnalyticsKeyResolver::new(
-            client,
+            client.clone(),
             Arc::new(DekCache::new(DekCacheConfig::default())),
-            providers,
+            providers.clone(),
             "eu",
         );
+        let cur_rev = store.lock().unwrap().revision;
         assert!(matches!(
-            resolver.resolve("eu-ds1", None, 8).await,
+            resolver.resolve("eu-ds1", None, cur_rev).await,
             Err(CryptoError::Revoked { .. })
         ));
         assert_eq!(
@@ -1003,9 +1440,66 @@ mod revision_checks {
                 .unwrap()
                 .seen_min_revs
                 .iter()
-                .find(|(k, _)| k == &tenant_key)
+                .find(|(k, _)| k == &eu_tenant_key)
                 .map(|(_, r)| *r),
-            Some(8)
+            Some(cur_rev)
         );
+
+        // Stale Ok(GetReply { revision < min_revision }) retries and fails closed as Unavailable.
+        store
+            .lock()
+            .unwrap()
+            .always_stale_tenant
+            .store(true, Ordering::SeqCst);
+        assert!(matches!(
+            resolver.resolve("eu-ds1", None, cur_rev).await,
+            Err(CryptoError::Unavailable(_))
+        ));
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .stale_reply_count
+                .load(Ordering::SeqCst)
+                >= 4
+        );
+        store
+            .lock()
+            .unwrap()
+            .always_stale_tenant
+            .store(false, Ordering::SeqCst);
+
+        // provision conflict retry re-checks revocation at the new head revision.
+        let store2 = Arc::new(Mutex::new(Store {
+            revision: 1,
+            ..Default::default()
+        }));
+        let client2 = make_client(store2.clone()).await;
+        let eu_key2 = tenant_key_path("t1", "eu").unwrap().into_bytes();
+        let bulks2 = MemBulks {
+            store: store2,
+            revoke_on_conflict_once: Arc::new(Some((
+                eu_key2,
+                revoked_record("eu", eu_kek2.as_str()),
+            ))),
+            conflict_fired: Arc::new(AtomicBool::new(false)),
+        };
+        let manager2 = AnalyticsKeyManager::new(client2, bulks2);
+        let keks2 = BTreeMap::from([("eu".into(), eu_kek2)]);
+        assert!(matches!(
+            manager2
+                .provision(
+                    &providers,
+                    DatasetKeyProvisionRequest {
+                        tenant_id: "t1",
+                        dataset_id: "eu-ds2",
+                        home_region: "eu",
+                        jurisdiction_pinned: true,
+                        region_keks: &keks2,
+                    },
+                )
+                .await,
+            Err(CryptoError::Revoked { region, .. }) if region == "eu"
+        ));
     }
 }

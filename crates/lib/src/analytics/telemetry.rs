@@ -11,6 +11,7 @@ use tonic::transport::Channel;
 
 use crate::actors::{self, Regions};
 
+use super::compat::DEFAULT_SERVICE_NAME;
 use super::dataset;
 use super::metrics::AnalyticsMetrics;
 use super::pb;
@@ -19,7 +20,10 @@ use super::schema::{EventRow, LogRow, MetricRow, RowBatch, SpanRow, TableKind};
 
 pub const DEFAULT_MAX_BATCH_ROWS: usize = 1000;
 pub const DEFAULT_MAX_QUEUE_BATCHES: usize = 64;
+pub const MAX_QUEUE_CAPACITY: usize = 65_536;
 pub const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+pub const DEFAULT_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Configuration for [`TelemetrySink`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,6 +33,7 @@ pub struct TelemetryConfig {
     pub max_batch_rows: usize,
     pub max_queue_batches: usize,
     pub flush_interval: Duration,
+    pub send_timeout: Duration,
 }
 
 impl Default for TelemetryConfig {
@@ -39,6 +44,7 @@ impl Default for TelemetryConfig {
             max_batch_rows: DEFAULT_MAX_BATCH_ROWS,
             max_queue_batches: DEFAULT_MAX_QUEUE_BATCHES,
             flush_interval: DEFAULT_FLUSH_INTERVAL,
+            send_timeout: DEFAULT_SEND_TIMEOUT,
         }
     }
 }
@@ -58,6 +64,10 @@ pub trait TelemetryTransport: Send + Sync {
 }
 
 /// gRPC [`TelemetryTransport`] backed by `AnalyticsIngestClient`.
+///
+/// [`GrpcTelemetryTransport::new`] caps encoded requests at [`DEFAULT_MAX_MESSAGE_BYTES`].
+/// Callers needing custom tonic limits can construct the client and pass it to
+/// [`GrpcTelemetryTransport::from_client`].
 #[derive(Clone)]
 pub struct GrpcTelemetryTransport {
     client: AnalyticsIngestClient<Channel>,
@@ -66,7 +76,8 @@ pub struct GrpcTelemetryTransport {
 impl GrpcTelemetryTransport {
     pub fn new(channel: Channel) -> Self {
         Self {
-            client: AnalyticsIngestClient::new(channel),
+            client: AnalyticsIngestClient::new(channel)
+                .max_encoding_message_size(DEFAULT_MAX_MESSAGE_BYTES),
         }
     }
 
@@ -86,7 +97,14 @@ impl TelemetryTransport for GrpcTelemetryTransport {
             min_revision: 0,
         };
         let mut client = self.client.clone();
-        client.ingest(req).await.map(|_| ())
+        let reply = client.ingest(req).await?.into_inner();
+        if !reply.leader_redirect.is_empty() {
+            return Err(Status::unavailable(format!(
+                "telemetry ingest redirected to leader {}",
+                reply.leader_redirect
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -217,11 +235,18 @@ impl TelemetrySink {
     ) -> (Self, TelemetryHandle) {
         let max_batch_rows = config.max_batch_rows.max(1);
         let max_queue_batches = config.max_queue_batches.max(1);
-        let capacity = max_queue_batches.saturating_mul(max_batch_rows);
+        let capacity = max_queue_batches
+            .saturating_mul(max_batch_rows)
+            .clamp(1, MAX_QUEUE_CAPACITY);
         let flush_interval = config.flush_interval.max(Duration::from_millis(1));
+        let send_timeout = config.send_timeout.max(Duration::from_millis(1));
         let dataset_id: Arc<str> = dataset_id.into().into();
         let region: Arc<str> = config.region.into();
-        let service_name: Arc<str> = config.service_name.into();
+        let service_name: Arc<str> = if config.service_name.is_empty() {
+            DEFAULT_SERVICE_NAME.into()
+        } else {
+            config.service_name.into()
+        };
 
         let (tx, rx) = mpsc::channel(capacity);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -240,6 +265,7 @@ impl TelemetrySink {
             dataset_id,
             max_batch_rows,
             flush_interval,
+            send_timeout,
             transport,
             metrics,
         ));
@@ -371,19 +397,32 @@ impl Buffers {
         dataset_id: &str,
         transport: &dyn TelemetryTransport,
         metrics: &AnalyticsMetrics,
+        send_timeout: Duration,
     ) {
         let Some(batch) = self.take(table) else {
             return;
         };
         let count = batch.len() as u64;
-        if let Err(err) = transport.send(dataset_id, batch).await {
-            metrics.record_telemetry_dropped(table.as_str(), "send_error", count);
-            tracing::warn!(
-                table = table.as_str(),
-                rows = count,
-                error = %err,
-                "failed to flush _system telemetry batch"
-            );
+        match tokio::time::timeout(send_timeout, transport.send(dataset_id, batch)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                metrics.record_telemetry_dropped(table.as_str(), "send_error", count);
+                tracing::warn!(
+                    table = table.as_str(),
+                    rows = count,
+                    error = %err,
+                    "failed to flush _system telemetry batch"
+                );
+            }
+            Err(_) => {
+                metrics.record_telemetry_dropped(table.as_str(), "send_error", count);
+                tracing::warn!(
+                    table = table.as_str(),
+                    rows = count,
+                    timeout_ms = send_timeout.as_millis() as u64,
+                    "timed out flushing _system telemetry batch"
+                );
+            }
         }
     }
 
@@ -392,6 +431,7 @@ impl Buffers {
         dataset_id: &str,
         transport: &dyn TelemetryTransport,
         metrics: &AnalyticsMetrics,
+        send_timeout: Duration,
     ) {
         for table in [
             TableKind::Events,
@@ -399,18 +439,20 @@ impl Buffers {
             TableKind::Spans,
             TableKind::Metrics,
         ] {
-            self.flush_table(table, dataset_id, transport, metrics)
+            self.flush_table(table, dataset_id, transport, metrics, send_timeout)
                 .await;
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_batcher(
     mut rx: mpsc::Receiver<TelemetryItem>,
     mut shutdown_rx: oneshot::Receiver<()>,
     dataset_id: Arc<str>,
     max_batch_rows: usize,
     flush_interval: Duration,
+    send_timeout: Duration,
     transport: Arc<dyn TelemetryTransport>,
     metrics: AnalyticsMetrics,
 ) {
@@ -419,10 +461,10 @@ async fn run_batcher(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Consume the immediate initial tick so periodic flushes wait one full interval.
     interval.tick().await;
+    let mut next_flush = crate::monotonic_now() + flush_interval;
 
     loop {
         tokio::select! {
-            biased;
             _ = &mut shutdown_rx => {
                 rx.close();
                 while let Some(item) = rx.recv().await {
@@ -430,12 +472,12 @@ async fn run_batcher(
                     buffers.push(item);
                     if buffers.len(table) >= max_batch_rows {
                         buffers
-                            .flush_table(table, &dataset_id, transport.as_ref(), &metrics)
+                            .flush_table(table, &dataset_id, transport.as_ref(), &metrics, send_timeout)
                             .await;
                     }
                 }
                 buffers
-                    .flush_all(&dataset_id, transport.as_ref(), &metrics)
+                    .flush_all(&dataset_id, transport.as_ref(), &metrics, send_timeout)
                     .await;
                 break;
             }
@@ -446,13 +488,19 @@ async fn run_batcher(
                         buffers.push(item);
                         if buffers.len(table) >= max_batch_rows {
                             buffers
-                                .flush_table(table, &dataset_id, transport.as_ref(), &metrics)
+                                .flush_table(table, &dataset_id, transport.as_ref(), &metrics, send_timeout)
                                 .await;
+                        }
+                        if crate::monotonic_now() >= next_flush {
+                            buffers
+                                .flush_all(&dataset_id, transport.as_ref(), &metrics, send_timeout)
+                                .await;
+                            next_flush = crate::monotonic_now() + flush_interval;
                         }
                     }
                     None => {
                         buffers
-                            .flush_all(&dataset_id, transport.as_ref(), &metrics)
+                            .flush_all(&dataset_id, transport.as_ref(), &metrics, send_timeout)
                             .await;
                         break;
                     }
@@ -460,8 +508,9 @@ async fn run_batcher(
             }
             _ = interval.tick() => {
                 buffers
-                    .flush_all(&dataset_id, transport.as_ref(), &metrics)
+                    .flush_all(&dataset_id, transport.as_ref(), &metrics, send_timeout)
                     .await;
+                next_flush = crate::monotonic_now() + flush_interval;
             }
         }
     }

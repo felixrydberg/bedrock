@@ -1,5 +1,7 @@
 //! Cloudflare Analytics Engine write/SQL compatibility and OTLP JSON ingest parsers (#232 / A-06).
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tonic::Status;
@@ -12,9 +14,12 @@ pub const AE_MAX_DOUBLES: usize = 20;
 pub const AE_MAX_INDEXES: usize = 1;
 pub const AE_MAX_INDEX_BYTES: usize = 96;
 pub const AE_MAX_SQL_BYTES: usize = 32 * 1024;
+pub const AE_MAX_SQL_DEPTH: usize = 64;
 
 pub const OTLP_MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
 pub const OTLP_MAX_ROWS: usize = 10_000;
+pub const OTLP_MAX_ATTR_BYTES_PER_ROW: usize = 64 * 1024;
+pub const OTLP_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_SERVICE_NAME: &str = "unknown_service";
 
 const FORBIDDEN_SQL_KEYWORDS: &[&str] = &[
@@ -40,17 +45,72 @@ const FORBIDDEN_SQL_KEYWORDS: &[&str] = &[
     "CHECKPOINT",
     "VACUUM",
     "READ_CSV",
+    "READ_CSV_AUTO",
     "READ_PARQUET",
     "READ_JSON",
+    "READ_JSON_AUTO",
+    "READ_JSON_OBJECTS",
+    "READ_JSON_OBJECTS_AUTO",
+    "READ_NDJSON",
+    "READ_NDJSON_AUTO",
+    "READ_NDJSON_OBJECTS",
     "READ_TEXT",
     "READ_BLOB",
+    "SNIFF_CSV",
+    "CSV_SCAN",
+    "JSON_SCAN",
     "GLOB",
     "PARQUET_SCAN",
     "PARQUET_METADATA",
+    "PARQUET_SCHEMA",
+    "PARQUET_KV_METADATA",
+    "PARQUET_FILE_METADATA",
+    "SQLITE_SCAN",
+    "SQLITE_ATTACH",
+    "POSTGRES_SCAN",
+    "MYSQL_SCAN",
+    "QUERY",
+    "QUERY_TABLE",
     "DUCKDB_SETTINGS",
     "DUCKDB_SECRETS",
+    "DUCKDB_DATABASES",
+    "DUCKDB_TABLES",
+    "DUCKDB_VIEWS",
+    "DUCKDB_COLUMNS",
+    "DUCKDB_FUNCTIONS",
+    "DUCKDB_EXTENSIONS",
+    "DUCKDB_MEMORY",
+    "DUCKDB_TEMPORARY_FILES",
+    "PRAGMA_DATABASE_LIST",
+    "PRAGMA_TABLE_INFO",
+    "PRAGMA_VERSION",
+    "WHICH_SECRET",
+    "SQLITE_MASTER",
+    "SQLITE_SCHEMA",
     "CURRENT_SETTING",
     "GETENV",
+    "EXECUTE",
+    "PREPARE",
+];
+
+const FROM_CLAUSE_END_KEYWORDS: &[&str] = &[
+    "WHERE",
+    "GROUP",
+    "HAVING",
+    "ORDER",
+    "LIMIT",
+    "OFFSET",
+    "UNION",
+    "INTERSECT",
+    "EXCEPT",
+    "QUALIFY",
+    "WINDOW",
+    "ON",
+    "USING",
+    "SETTINGS",
+    "FORMAT",
+    "FETCH",
+    "INTO",
 ];
 
 /// Cloudflare Workers Analytics Engine write payload mapped onto Bedrock `events`.
@@ -126,9 +186,17 @@ impl AeDataPoint {
             ));
         }
 
-        let timestamp_ns = self
-            .timestamp_ns
-            .unwrap_or_else(|| (crate::wall_ms() as i64).saturating_mul(1_000_000));
+        let timestamp_ns = match self.timestamp_ns {
+            Some(ts) if ts < 0 => {
+                return Err(Status::invalid_argument(
+                    "AE timestamp_ns must be non-negative",
+                ));
+            }
+            Some(ts) => ts,
+            None => i64::try_from(crate::wall_ms())
+                .unwrap_or(i64::MAX)
+                .saturating_mul(1_000_000),
+        };
         let attributes_json = serde_json::to_string(&AeAttributes {
             blobs: &self.blobs,
             doubles: &self.doubles,
@@ -179,6 +247,11 @@ fn lex_sql(sql: &str) -> Result<Vec<Token<'_>>, Status> {
         let start = i;
         let b = bytes[i];
         match b {
+            b'$' => {
+                return Err(Status::invalid_argument(
+                    "dollar-quoted strings and '$' tokens are not allowed in AE SQL",
+                ));
+            }
             b'\'' => {
                 i += 1;
                 let mut closed = false;
@@ -331,6 +404,11 @@ fn lex_sql(sql: &str) -> Result<Vec<Token<'_>>, Status> {
                     text: &sql[start..i],
                 });
             }
+            b'e' | b'E' if i + 1 < bytes.len() && bytes[i + 1] == b'\'' => {
+                return Err(Status::invalid_argument(
+                    "escape string literals (E'...') are not allowed in AE SQL",
+                ));
+            }
             _ if b.is_ascii_alphabetic() || b == b'_' => {
                 i += 1;
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
@@ -365,6 +443,12 @@ fn lex_sql(sql: &str) -> Result<Vec<Token<'_>>, Status> {
     Ok(tokens)
 }
 
+fn is_forbidden_keyword(ident: &str) -> bool {
+    FORBIDDEN_SQL_KEYWORDS
+        .iter()
+        .any(|kw| ident.eq_ignore_ascii_case(kw))
+}
+
 /// Validates and rewrites a Cloudflare Analytics Engine SQL query into DuckDB SQL against `events`.
 pub fn rewrite_ae_sql(sql: &str, dataset_name: &str) -> Result<String, Status> {
     if sql.len() > AE_MAX_SQL_BYTES {
@@ -396,19 +480,35 @@ pub fn rewrite_ae_sql(sql: &str, dataset_name: &str) -> Result<String, Status> {
     }
 
     for tok in &tokens {
-        if tok.kind == TokenKind::Word
-            && FORBIDDEN_SQL_KEYWORDS
-                .iter()
-                .any(|kw| tok.text.eq_ignore_ascii_case(kw))
-        {
-            return Err(Status::invalid_argument(format!(
-                "forbidden SQL keyword: {}",
-                tok.text
-            )));
+        match tok.kind {
+            TokenKind::Word if is_forbidden_keyword(tok.text) => {
+                return Err(Status::invalid_argument(format!(
+                    "forbidden SQL keyword: {}",
+                    tok.text
+                )));
+            }
+            TokenKind::DoubleQuoted => {
+                let ident = unescape_quoted(tok.text, '"');
+                if is_forbidden_keyword(&ident) {
+                    return Err(Status::invalid_argument(format!(
+                        "forbidden SQL keyword: {ident}"
+                    )));
+                }
+            }
+            TokenKind::BacktickQuoted => {
+                let ident = unescape_quoted(tok.text, '`');
+                if is_forbidden_keyword(&ident) {
+                    return Err(Status::invalid_argument(format!(
+                        "forbidden SQL keyword: {ident}"
+                    )));
+                }
+            }
+            _ => {}
         }
     }
 
-    rewrite_tokens(&tokens, dataset_name)
+    let ctes = collect_cte_names(&tokens);
+    rewrite_tokens(&tokens, dataset_name, &ctes, 0)
 }
 
 fn next_sig(tokens: &[Token<'_>], mut idx: usize) -> Option<usize> {
@@ -419,6 +519,15 @@ fn next_sig(tokens: &[Token<'_>], mut idx: usize) -> Option<usize> {
         idx += 1;
     }
     None
+}
+
+fn ident_text(tok: Token<'_>) -> Option<String> {
+    match tok.kind {
+        TokenKind::Word => Some(tok.text.to_owned()),
+        TokenKind::DoubleQuoted => Some(unescape_quoted(tok.text, '"')),
+        TokenKind::BacktickQuoted => Some(unescape_quoted(tok.text, '`')),
+        _ => None,
+    }
 }
 
 fn matches_dataset_ident(tok: Token<'_>, dataset_name: &str) -> bool {
@@ -441,6 +550,31 @@ fn unescape_quoted(raw: &str, quote: char) -> String {
     let mut single = String::with_capacity(1);
     single.push(quote);
     inner.replace(&doubled, &single)
+}
+
+fn backtick_to_double_quoted(raw: &str) -> String {
+    let unescaped = unescape_quoted(raw, '`');
+    let escaped = unescaped.replace('"', "\"\"");
+    format!("\"{escaped}\"")
+}
+
+fn find_matching_rparen(tokens: &[Token<'_>], lparen_idx: usize) -> Result<usize, Status> {
+    let mut depth = 1usize;
+    let mut i = lparen_idx + 1;
+    while i < tokens.len() {
+        match tokens[i].kind {
+            TokenKind::LParen => depth += 1,
+            TokenKind::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Err(Status::invalid_argument("unbalanced parentheses in SQL"))
 }
 
 fn parse_paren_args<'a>(
@@ -486,6 +620,93 @@ fn parse_paren_args<'a>(
     ))
 }
 
+fn collect_cte_names(tokens: &[Token<'_>]) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let Some(mut idx) = next_sig(tokens, 0) else {
+        return names;
+    };
+    if tokens[idx].kind != TokenKind::Word || !tokens[idx].text.eq_ignore_ascii_case("WITH") {
+        return names;
+    }
+    let Some(mut cur) = next_sig(tokens, idx + 1) else {
+        return names;
+    };
+    if tokens[cur].kind == TokenKind::Word && tokens[cur].text.eq_ignore_ascii_case("RECURSIVE") {
+        let Some(next) = next_sig(tokens, cur + 1) else {
+            return names;
+        };
+        cur = next;
+    }
+
+    while let Some(name) = ident_text(tokens[cur]) {
+        idx = cur + 1;
+        let Some(mut after_name) = next_sig(tokens, idx) else {
+            break;
+        };
+        // Skip optional column list: cte(a, b) AS (...)
+        if tokens[after_name].kind == TokenKind::LParen {
+            let Ok(rparen) = find_matching_rparen(tokens, after_name) else {
+                break;
+            };
+            let Some(next) = next_sig(tokens, rparen + 1) else {
+                break;
+            };
+            after_name = next;
+        }
+        if tokens[after_name].kind != TokenKind::Word
+            || !tokens[after_name].text.eq_ignore_ascii_case("AS")
+        {
+            break;
+        }
+        let Some(mut after_as) = next_sig(tokens, after_name + 1) else {
+            break;
+        };
+        // Skip optional MATERIALIZED / NOT MATERIALIZED.
+        if tokens[after_as].kind == TokenKind::Word
+            && tokens[after_as].text.eq_ignore_ascii_case("NOT")
+        {
+            let Some(next) = next_sig(tokens, after_as + 1) else {
+                break;
+            };
+            after_as = next;
+        }
+        if tokens[after_as].kind == TokenKind::Word
+            && tokens[after_as].text.eq_ignore_ascii_case("MATERIALIZED")
+        {
+            let Some(next) = next_sig(tokens, after_as + 1) else {
+                break;
+            };
+            after_as = next;
+        }
+        if tokens[after_as].kind != TokenKind::LParen {
+            break;
+        }
+        let Ok(body_end) = find_matching_rparen(tokens, after_as) else {
+            break;
+        };
+        names.insert(name.to_ascii_lowercase());
+        let Some(next) = next_sig(tokens, body_end + 1) else {
+            break;
+        };
+        if tokens[next].kind != TokenKind::Comma {
+            break;
+        }
+        let Some(next_cte) = next_sig(tokens, next + 1) else {
+            break;
+        };
+        cur = next_cte;
+    }
+
+    names
+}
+
+fn is_shadowed_by_cte(tok: Token<'_>, ctes: &BTreeSet<String>) -> bool {
+    if ctes.is_empty() {
+        return false;
+    }
+    ident_text(tok).is_some_and(|name| ctes.contains(&name.to_ascii_lowercase()))
+}
+
 fn parse_ae_index(word: &str, prefix: &str) -> Option<usize> {
     if word.len() <= prefix.len() || !word[..prefix.len()].eq_ignore_ascii_case(prefix) {
         return None;
@@ -520,32 +741,155 @@ fn rewrite_ae_column(word: &str) -> Option<String> {
     None
 }
 
-fn rewrite_tokens(tokens: &[Token<'_>], dataset_name: &str) -> Result<String, Status> {
+fn is_from_clause_end(word: &str) -> bool {
+    FROM_CLAUSE_END_KEYWORDS
+        .iter()
+        .any(|kw| word.eq_ignore_ascii_case(kw))
+}
+
+fn emit_token(out: &mut String, tok: Token<'_>) {
+    if tok.kind == TokenKind::BacktickQuoted {
+        out.push_str(&backtick_to_double_quoted(tok.text));
+    } else {
+        out.push_str(tok.text);
+    }
+}
+
+fn rewrite_tokens(
+    tokens: &[Token<'_>],
+    dataset_name: &str,
+    ctes: &BTreeSet<String>,
+    depth: usize,
+) -> Result<String, Status> {
+    if depth > AE_MAX_SQL_DEPTH {
+        return Err(Status::invalid_argument(format!(
+            "AE SQL query nesting exceeds max depth {AE_MAX_SQL_DEPTH}"
+        )));
+    }
+
     let mut out = String::new();
     let mut i = 0;
+    let mut prev_sig: Option<Token<'_>> = None;
+    let mut in_from_clause = false;
+    let mut expect_table = false;
 
     while i < tokens.len() {
         let tok = tokens[i];
+        if matches!(tok.kind, TokenKind::Whitespace | TokenKind::Comment) {
+            out.push_str(tok.text);
+            i += 1;
+            continue;
+        }
+
+        let prev_is_dot = prev_sig.is_some_and(|t| t.kind == TokenKind::Dot);
+        let prev_is_as = prev_sig
+            .is_some_and(|t| t.kind == TokenKind::Word && t.text.eq_ignore_ascii_case("AS"));
+
+        if expect_table {
+            match tok.kind {
+                TokenKind::SingleQuoted => {
+                    return Err(Status::invalid_argument(
+                        "string literals are not allowed in FROM or JOIN clauses",
+                    ));
+                }
+                TokenKind::LParen => {
+                    let rparen = find_matching_rparen(tokens, i)?;
+                    let inner = &tokens[i + 1..rparen];
+                    let mut child_ctes = ctes.clone();
+                    child_ctes.extend(collect_cte_names(inner));
+                    out.push('(');
+                    out.push_str(&rewrite_tokens(
+                        inner,
+                        dataset_name,
+                        &child_ctes,
+                        depth + 1,
+                    )?);
+                    out.push(')');
+                    prev_sig = Some(tokens[rparen]);
+                    expect_table = false;
+                    i = rparen + 1;
+                    continue;
+                }
+                TokenKind::Word
+                    if tok.text.eq_ignore_ascii_case("LATERAL")
+                        || tok.text.eq_ignore_ascii_case("ONLY") =>
+                {
+                    out.push_str(tok.text);
+                    prev_sig = Some(tok);
+                    i += 1;
+                    continue;
+                }
+                TokenKind::Word | TokenKind::DoubleQuoted | TokenKind::BacktickQuoted => {
+                    let followed_by_dot =
+                        next_sig(tokens, i + 1).is_some_and(|n| tokens[n].kind == TokenKind::Dot);
+                    if !followed_by_dot
+                        && !is_shadowed_by_cte(tok, ctes)
+                        && matches_dataset_ident(tok, dataset_name)
+                    {
+                        out.push_str("events");
+                    } else {
+                        emit_token(&mut out, tok);
+                    }
+                    prev_sig = Some(tok);
+                    expect_table = false;
+                    i += 1;
+                    continue;
+                }
+                _ => {
+                    expect_table = false;
+                }
+            }
+        }
+
+        if tok.kind == TokenKind::Comma && in_from_clause {
+            out.push(',');
+            expect_table = true;
+            prev_sig = Some(tok);
+            i += 1;
+            continue;
+        }
+
+        if tok.kind == TokenKind::LParen {
+            let rparen = find_matching_rparen(tokens, i)?;
+            let inner = &tokens[i + 1..rparen];
+            let mut child_ctes = ctes.clone();
+            child_ctes.extend(collect_cte_names(inner));
+            out.push('(');
+            out.push_str(&rewrite_tokens(
+                inner,
+                dataset_name,
+                &child_ctes,
+                depth + 1,
+            )?);
+            out.push(')');
+            prev_sig = Some(tokens[rparen]);
+            i = rparen + 1;
+            continue;
+        }
+
         if tok.kind == TokenKind::Word {
             if tok.text.eq_ignore_ascii_case("FROM") {
                 out.push_str(tok.text);
-                if let Some(target_idx) = next_sig(tokens, i + 1) {
-                    let followed_by_dot = next_sig(tokens, target_idx + 1)
-                        .is_some_and(|n| tokens[n].kind == TokenKind::Dot);
-                    if !followed_by_dot && matches_dataset_ident(tokens[target_idx], dataset_name) {
-                        for gap in &tokens[i + 1..target_idx] {
-                            out.push_str(gap.text);
-                        }
-                        out.push_str("events");
-                        i = target_idx + 1;
-                        continue;
-                    }
-                }
+                in_from_clause = true;
+                expect_table = true;
+                prev_sig = Some(tok);
                 i += 1;
                 continue;
             }
+            if tok.text.eq_ignore_ascii_case("JOIN") {
+                out.push_str(tok.text);
+                in_from_clause = true;
+                expect_table = true;
+                prev_sig = Some(tok);
+                i += 1;
+                continue;
+            }
+            if in_from_clause && is_from_clause_end(tok.text) {
+                in_from_clause = false;
+            }
 
-            if let Some(paren_idx) = next_sig(tokens, i + 1)
+            if !prev_is_dot
+                && let Some(paren_idx) = next_sig(tokens, i + 1)
                 && tokens[paren_idx].kind == TokenKind::LParen
             {
                 if tok.text.eq_ignore_ascii_case("toStartOfInterval") {
@@ -555,13 +899,14 @@ fn rewrite_tokens(tokens: &[Token<'_>], dataset_name: &str) -> Result<String, St
                             "toStartOfInterval expects 2 arguments",
                         ));
                     }
-                    let expr = rewrite_tokens(args[0], dataset_name)?;
-                    let interval = rewrite_tokens(args[1], dataset_name)?;
+                    let expr = rewrite_tokens(args[0], dataset_name, ctes, depth + 1)?;
+                    let interval = rewrite_tokens(args[1], dataset_name, ctes, depth + 1)?;
                     out.push_str("time_bucket(");
                     out.push_str(interval.trim());
                     out.push_str(", ");
                     out.push_str(expr.trim());
                     out.push(')');
+                    prev_sig = Some(tokens[next_i - 1]);
                     i = next_i;
                     continue;
                 }
@@ -570,13 +915,14 @@ fn rewrite_tokens(tokens: &[Token<'_>], dataset_name: &str) -> Result<String, St
                     if args.len() != 2 {
                         return Err(Status::invalid_argument("intDiv expects 2 arguments"));
                     }
-                    let a = rewrite_tokens(args[0], dataset_name)?;
-                    let b = rewrite_tokens(args[1], dataset_name)?;
-                    out.push_str("CAST(FLOOR((");
+                    let a = rewrite_tokens(args[0], dataset_name, ctes, depth + 1)?;
+                    let b = rewrite_tokens(args[1], dataset_name, ctes, depth + 1)?;
+                    out.push_str("CAST(TRUNC((");
                     out.push_str(a.trim());
                     out.push_str(") / (");
                     out.push_str(b.trim());
                     out.push_str(")) AS BIGINT)");
+                    prev_sig = Some(tokens[next_i - 1]);
                     i = next_i;
                     continue;
                 }
@@ -587,13 +933,14 @@ fn rewrite_tokens(tokens: &[Token<'_>], dataset_name: &str) -> Result<String, St
                             "formatDateTime expects 2 arguments",
                         ));
                     }
-                    let ts = rewrite_tokens(args[0], dataset_name)?;
-                    let fmt = rewrite_tokens(args[1], dataset_name)?;
+                    let ts = rewrite_tokens(args[0], dataset_name, ctes, depth + 1)?;
+                    let fmt = rewrite_tokens(args[1], dataset_name, ctes, depth + 1)?;
                     out.push_str("strftime(");
                     out.push_str(ts.trim());
                     out.push_str(", ");
                     out.push_str(fmt.trim());
                     out.push(')');
+                    prev_sig = Some(tokens[next_i - 1]);
                     i = next_i;
                     continue;
                 }
@@ -603,19 +950,25 @@ fn rewrite_tokens(tokens: &[Token<'_>], dataset_name: &str) -> Result<String, St
                         return Err(Status::invalid_argument("NOW expects 0 arguments"));
                     }
                     out.push_str("now()");
+                    prev_sig = Some(tokens[next_i - 1]);
                     i = next_i;
                     continue;
                 }
             }
 
-            if let Some(rewritten) = rewrite_ae_column(tok.text) {
+            if !prev_is_dot
+                && !prev_is_as
+                && let Some(rewritten) = rewrite_ae_column(tok.text)
+            {
                 out.push_str(&rewritten);
+                prev_sig = Some(tok);
                 i += 1;
                 continue;
             }
         }
 
-        out.push_str(tok.text);
+        emit_token(&mut out, tok);
+        prev_sig = Some(tok);
         i += 1;
     }
 
@@ -626,38 +979,43 @@ fn rewrite_tokens(tokens: &[Token<'_>], dataset_name: &str) -> Result<String, St
 pub fn parse_otlp_logs(body: &[u8], committed_at_ms: i64) -> Result<RowBatch, Status> {
     let root = parse_otlp_root(body)?;
     let mut rows = Vec::new();
+    let mut total_output_bytes = 0usize;
 
     if let Some(resource_logs) = root.get("resourceLogs").and_then(Value::as_array) {
         for rl in resource_logs {
+            let rl_obj = expect_object(rl, "resourceLogs entry")?;
             let res_attrs =
-                extract_attributes(rl.get("resource").and_then(|r| r.get("attributes")));
+                extract_attributes(rl_obj.get("resource").and_then(|r| r.get("attributes")));
             let service_name = extract_service_name(&res_attrs);
-            if let Some(scope_logs) = rl.get("scopeLogs").and_then(Value::as_array) {
+            if let Some(scope_logs) = rl_obj.get("scopeLogs").and_then(Value::as_array) {
                 for sl in scope_logs {
+                    let sl_obj = expect_object(sl, "scopeLogs entry")?;
                     let scope_attrs =
-                        extract_attributes(sl.get("scope").and_then(|s| s.get("attributes")));
-                    if let Some(log_records) = sl.get("logRecords").and_then(Value::as_array) {
+                        extract_attributes(sl_obj.get("scope").and_then(|s| s.get("attributes")));
+                    let base_attrs = BaseAttributes::new(&res_attrs, &scope_attrs)?;
+                    if let Some(log_records) = sl_obj.get("logRecords").and_then(Value::as_array) {
                         for lr in log_records {
+                            let lr_obj = expect_object(lr, "logRecords entry")?;
                             check_row_limit(rows.len())?;
                             let timestamp_ns = parse_ts_ns(
-                                lr.get("timeUnixNano")
-                                    .or_else(|| lr.get("observedTimeUnixNano")),
+                                lr_obj
+                                    .get("timeUnixNano")
+                                    .or_else(|| lr_obj.get("observedTimeUnixNano")),
                             )?;
                             let severity_number =
-                                lr.get("severityNumber")
-                                    .and_then(Value::as_i64)
-                                    .unwrap_or(0) as i32;
-                            let severity_text = lr
+                                parse_i32_field(lr_obj.get("severityNumber"), "severityNumber")?;
+                            let severity_text = lr_obj
                                 .get("severityText")
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_owned();
-                            let trace_id = non_empty_str(lr.get("traceId"));
-                            let span_id = non_empty_str(lr.get("spanId"));
-                            let body = extract_body_string(lr.get("body"));
-                            let item_attrs = extract_attributes(lr.get("attributes"));
-                            let attributes_json =
-                                merge_attributes_json(&res_attrs, &scope_attrs, &item_attrs)?;
+                            let trace_id = non_empty_str(lr_obj.get("traceId"));
+                            let span_id = non_empty_str(lr_obj.get("spanId"));
+                            let body = extract_body_string(lr_obj.get("body"));
+                            add_output_budget(&mut total_output_bytes, body.len())?;
+                            let item_attrs = extract_attributes(lr_obj.get("attributes"));
+                            let attributes_json = base_attrs
+                                .merge_with_budget(&item_attrs, &mut total_output_bytes)?;
                             rows.push(LogRow {
                                 timestamp_ns,
                                 committed_at_ms,
@@ -688,46 +1046,61 @@ pub fn parse_otlp_logs(body: &[u8], committed_at_ms: i64) -> Result<RowBatch, St
 pub fn parse_otlp_traces(body: &[u8], committed_at_ms: i64) -> Result<RowBatch, Status> {
     let root = parse_otlp_root(body)?;
     let mut rows = Vec::new();
+    let mut total_output_bytes = 0usize;
 
     if let Some(resource_spans) = root.get("resourceSpans").and_then(Value::as_array) {
         for rs in resource_spans {
+            let rs_obj = expect_object(rs, "resourceSpans entry")?;
             let res_attrs =
-                extract_attributes(rs.get("resource").and_then(|r| r.get("attributes")));
+                extract_attributes(rs_obj.get("resource").and_then(|r| r.get("attributes")));
             let service_name = extract_service_name(&res_attrs);
-            if let Some(scope_spans) = rs.get("scopeSpans").and_then(Value::as_array) {
+            if let Some(scope_spans) = rs_obj.get("scopeSpans").and_then(Value::as_array) {
                 for ss in scope_spans {
+                    let ss_obj = expect_object(ss, "scopeSpans entry")?;
                     let scope_attrs =
-                        extract_attributes(ss.get("scope").and_then(|s| s.get("attributes")));
-                    if let Some(spans) = ss.get("spans").and_then(Value::as_array) {
+                        extract_attributes(ss_obj.get("scope").and_then(|s| s.get("attributes")));
+                    let base_attrs = BaseAttributes::new(&res_attrs, &scope_attrs)?;
+                    if let Some(spans) = ss_obj.get("spans").and_then(Value::as_array) {
                         for sp in spans {
+                            let sp_obj = expect_object(sp, "spans entry")?;
                             check_row_limit(rows.len())?;
-                            let timestamp_ns = parse_ts_ns(sp.get("startTimeUnixNano"))?;
-                            let end_timestamp_ns = parse_ts_ns(sp.get("endTimeUnixNano"))?;
+                            let timestamp_ns = parse_ts_ns(sp_obj.get("startTimeUnixNano"))?;
+                            let end_val = sp_obj.get("endTimeUnixNano");
+                            let end_timestamp_ns = parse_ts_ns(end_val)?;
+                            if end_val.is_some_and(|v| !v.is_null())
+                                && end_timestamp_ns < timestamp_ns
+                            {
+                                return Err(Status::invalid_argument(
+                                    "OTLP span endTimeUnixNano precedes startTimeUnixNano",
+                                ));
+                            }
                             let duration_ns = end_timestamp_ns.saturating_sub(timestamp_ns).max(0);
-                            let trace_id = sp
+                            let trace_id = sp_obj
                                 .get("traceId")
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_owned();
-                            let span_id = sp
+                            let span_id = sp_obj
                                 .get("spanId")
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_owned();
-                            let parent_span_id = non_empty_str(sp.get("parentSpanId"));
-                            let name = sp
+                            let parent_span_id = non_empty_str(sp_obj.get("parentSpanId"));
+                            let name = sp_obj
                                 .get("name")
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_owned();
-                            let kind = parse_span_kind(sp.get("kind"));
-                            let status = sp.get("status");
-                            let status_code = parse_status_code(status.and_then(|s| s.get("code")));
+                            add_output_budget(&mut total_output_bytes, name.len())?;
+                            let kind = parse_span_kind(sp_obj.get("kind"))?;
+                            let status = sp_obj.get("status");
+                            let status_code =
+                                parse_status_code(status.and_then(|s| s.get("code")))?;
                             let status_message =
                                 non_empty_str(status.and_then(|s| s.get("message")));
-                            let item_attrs = extract_attributes(sp.get("attributes"));
-                            let attributes_json =
-                                merge_attributes_json(&res_attrs, &scope_attrs, &item_attrs)?;
+                            let item_attrs = extract_attributes(sp_obj.get("attributes"));
+                            let attributes_json = base_attrs
+                                .merge_with_budget(&item_attrs, &mut total_output_bytes)?;
                             rows.push(SpanRow {
                                 timestamp_ns,
                                 end_timestamp_ns,
@@ -762,26 +1135,31 @@ pub fn parse_otlp_traces(body: &[u8], committed_at_ms: i64) -> Result<RowBatch, 
 pub fn parse_otlp_metrics(body: &[u8], committed_at_ms: i64) -> Result<RowBatch, Status> {
     let root = parse_otlp_root(body)?;
     let mut rows = Vec::new();
+    let mut total_output_bytes = 0usize;
 
     if let Some(resource_metrics) = root.get("resourceMetrics").and_then(Value::as_array) {
         for rm in resource_metrics {
+            let rm_obj = expect_object(rm, "resourceMetrics entry")?;
             let res_attrs =
-                extract_attributes(rm.get("resource").and_then(|r| r.get("attributes")));
+                extract_attributes(rm_obj.get("resource").and_then(|r| r.get("attributes")));
             let service_name = extract_service_name(&res_attrs);
-            if let Some(scope_metrics) = rm.get("scopeMetrics").and_then(Value::as_array) {
+            if let Some(scope_metrics) = rm_obj.get("scopeMetrics").and_then(Value::as_array) {
                 for sm in scope_metrics {
+                    let sm_obj = expect_object(sm, "scopeMetrics entry")?;
                     let scope_attrs =
-                        extract_attributes(sm.get("scope").and_then(|s| s.get("attributes")));
-                    if let Some(metrics) = sm.get("metrics").and_then(Value::as_array) {
+                        extract_attributes(sm_obj.get("scope").and_then(|s| s.get("attributes")));
+                    let base_attrs = BaseAttributes::new(&res_attrs, &scope_attrs)?;
+                    if let Some(metrics) = sm_obj.get("metrics").and_then(Value::as_array) {
                         for m in metrics {
-                            let metric_name = m
+                            let m_obj = expect_object(m, "metrics entry")?;
+                            let metric_name = m_obj
                                 .get("name")
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_owned();
-                            let unit = non_empty_str(m.get("unit"));
+                            let unit = non_empty_str(m_obj.get("unit"));
                             for (field, metric_type) in [("gauge", 1i32), ("sum", 2i32)] {
-                                let Some(dps) = m
+                                let Some(dps) = m_obj
                                     .get(field)
                                     .and_then(|s| s.get("dataPoints"))
                                     .and_then(Value::as_array)
@@ -789,18 +1167,18 @@ pub fn parse_otlp_metrics(body: &[u8], committed_at_ms: i64) -> Result<RowBatch,
                                     continue;
                                 };
                                 for dp in dps {
+                                    let dp_obj = expect_object(dp, "dataPoints entry")?;
                                     check_row_limit(rows.len())?;
                                     let timestamp_ns = parse_ts_ns(
-                                        dp.get("timeUnixNano")
-                                            .or_else(|| dp.get("startTimeUnixNano")),
+                                        dp_obj
+                                            .get("timeUnixNano")
+                                            .or_else(|| dp_obj.get("startTimeUnixNano")),
                                     )?;
                                     let (value_f64, value_i64) = parse_dp_value(dp)?;
-                                    let item_attrs = extract_attributes(dp.get("attributes"));
-                                    let attributes_json = merge_attributes_json(
-                                        &res_attrs,
-                                        &scope_attrs,
-                                        &item_attrs,
-                                    )?;
+                                    let item_attrs = extract_attributes(dp_obj.get("attributes"));
+                                    add_output_budget(&mut total_output_bytes, metric_name.len())?;
+                                    let attributes_json = base_attrs
+                                        .merge_with_budget(&item_attrs, &mut total_output_bytes)?;
                                     rows.push(MetricRow {
                                         timestamp_ns,
                                         committed_at_ms,
@@ -839,6 +1217,12 @@ fn parse_otlp_root(body: &[u8]) -> Result<Value, Status> {
         .map_err(|e| Status::invalid_argument(format!("invalid OTLP JSON: {e}")))
 }
 
+fn expect_object<'a>(value: &'a Value, label: &str) -> Result<&'a Map<String, Value>, Status> {
+    value
+        .as_object()
+        .ok_or_else(|| Status::invalid_argument(format!("OTLP {label} must be a JSON object")))
+}
+
 fn check_row_limit(current_len: usize) -> Result<(), Status> {
     if current_len >= OTLP_MAX_ROWS {
         return Err(Status::invalid_argument(format!(
@@ -848,14 +1232,95 @@ fn check_row_limit(current_len: usize) -> Result<(), Status> {
     Ok(())
 }
 
+fn add_output_budget(total: &mut usize, bytes: usize) -> Result<(), Status> {
+    let next = total
+        .checked_add(bytes)
+        .ok_or_else(|| Status::resource_exhausted("OTLP output size overflow"))?;
+    if next > OTLP_MAX_OUTPUT_BYTES {
+        return Err(Status::resource_exhausted(format!(
+            "OTLP batch exceeds {OTLP_MAX_OUTPUT_BYTES} byte expanded output limit"
+        )));
+    }
+    *total = next;
+    Ok(())
+}
+
+struct BaseAttributes {
+    merged: Map<String, Value>,
+    encoded: Option<String>,
+}
+
+impl BaseAttributes {
+    fn new(
+        res_attrs: &Map<String, Value>,
+        scope_attrs: &Map<String, Value>,
+    ) -> Result<Self, Status> {
+        let mut merged = Map::new();
+        for (k, v) in res_attrs {
+            merged.insert(k.clone(), v.clone());
+        }
+        for (k, v) in scope_attrs {
+            merged.insert(k.clone(), v.clone());
+        }
+        let encoded = if merged.is_empty() {
+            None
+        } else {
+            let json = serde_json::to_string(&merged).map_err(|e| {
+                Status::internal(format!("failed to encode OTLP attributes JSON: {e}"))
+            })?;
+            if json.len() > OTLP_MAX_ATTR_BYTES_PER_ROW {
+                return Err(Status::resource_exhausted(format!(
+                    "OTLP resource/scope attributes exceed {OTLP_MAX_ATTR_BYTES_PER_ROW} bytes per row"
+                )));
+            }
+            Some(json)
+        };
+        Ok(Self { merged, encoded })
+    }
+
+    fn merge_with_budget(
+        &self,
+        item_attrs: &Map<String, Value>,
+        total_output_bytes: &mut usize,
+    ) -> Result<Option<String>, Status> {
+        if item_attrs.is_empty() {
+            if let Some(encoded) = &self.encoded {
+                add_output_budget(total_output_bytes, encoded.len())?;
+                return Ok(Some(encoded.clone()));
+            }
+            return Ok(None);
+        }
+
+        if *total_output_bytes >= OTLP_MAX_OUTPUT_BYTES {
+            return Err(Status::resource_exhausted(format!(
+                "OTLP batch exceeds {OTLP_MAX_OUTPUT_BYTES} byte expanded output limit"
+            )));
+        }
+
+        let mut merged = self.merged.clone();
+        for (k, v) in item_attrs {
+            merged.insert(k.clone(), v.clone());
+        }
+        let encoded = serde_json::to_string(&merged)
+            .map_err(|e| Status::internal(format!("failed to encode OTLP attributes JSON: {e}")))?;
+        if encoded.len() > OTLP_MAX_ATTR_BYTES_PER_ROW {
+            return Err(Status::resource_exhausted(format!(
+                "OTLP row attributes exceed {OTLP_MAX_ATTR_BYTES_PER_ROW} bytes"
+            )));
+        }
+        add_output_budget(total_output_bytes, encoded.len())?;
+        Ok(Some(encoded))
+    }
+}
+
 fn parse_ts_ns(value: Option<&Value>) -> Result<i64, Status> {
-    match value {
-        None | Some(Value::Null) => Ok(0),
+    let ts = match value {
+        None | Some(Value::Null) => return Ok(0),
         Some(Value::Number(n)) => n
             .as_i64()
             .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok()))
-            .ok_or_else(|| Status::invalid_argument("invalid OTLP nanosecond timestamp")),
-        Some(Value::String(s)) if s.is_empty() => Ok(0),
+            .ok_or_else(|| Status::invalid_argument("invalid OTLP nanosecond timestamp"))?,
+        Some(Value::String(s)) if s.is_empty() => return Ok(0),
         Some(Value::String(s)) => s
             .parse::<i64>()
             .or_else(|_| {
@@ -863,10 +1328,34 @@ fn parse_ts_ns(value: Option<&Value>) -> Result<i64, Status> {
                     .map_err(|_| ())
                     .and_then(|u| i64::try_from(u).map_err(|_| ()))
             })
-            .map_err(|_| Status::invalid_argument("invalid OTLP nanosecond timestamp string")),
-        Some(_) => Err(Status::invalid_argument(
-            "OTLP nanosecond timestamp must be a string or integer",
-        )),
+            .map_err(|_| Status::invalid_argument("invalid OTLP nanosecond timestamp string"))?,
+        Some(_) => {
+            return Err(Status::invalid_argument(
+                "OTLP nanosecond timestamp must be a string or integer",
+            ));
+        }
+    };
+    if ts < 0 {
+        return Err(Status::invalid_argument(
+            "OTLP nanosecond timestamp must be non-negative",
+        ));
+    }
+    Ok(ts)
+}
+
+fn parse_i32_field(value: Option<&Value>, field: &str) -> Result<i32, Status> {
+    match value {
+        None | Some(Value::Null) => Ok(0),
+        Some(Value::Number(n)) => {
+            let v = n
+                .as_i64()
+                .ok_or_else(|| Status::invalid_argument(format!("invalid OTLP {field} integer")))?;
+            i32::try_from(v)
+                .map_err(|_| Status::invalid_argument(format!("OTLP {field} out of i32 range")))
+        }
+        Some(_) => Err(Status::invalid_argument(format!(
+            "OTLP {field} must be an integer"
+        ))),
     }
 }
 
@@ -904,30 +1393,48 @@ fn non_empty_str(value: Option<&Value>) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn parse_span_kind(value: Option<&Value>) -> i32 {
+fn parse_span_kind(value: Option<&Value>) -> Result<i32, Status> {
     match value {
-        Some(Value::Number(n)) => n.as_i64().unwrap_or(0) as i32,
-        Some(Value::String(s)) => match s.as_str() {
+        None | Some(Value::Null) => Ok(0),
+        Some(Value::Number(n)) => {
+            let v = n
+                .as_i64()
+                .ok_or_else(|| Status::invalid_argument("invalid OTLP span kind integer"))?;
+            i32::try_from(v)
+                .map_err(|_| Status::invalid_argument("OTLP span kind out of i32 range"))
+        }
+        Some(Value::String(s)) => Ok(match s.as_str() {
             "SPAN_KIND_INTERNAL" => 1,
             "SPAN_KIND_SERVER" => 2,
             "SPAN_KIND_CLIENT" => 3,
             "SPAN_KIND_PRODUCER" => 4,
             "SPAN_KIND_CONSUMER" => 5,
             _ => 0,
-        },
-        _ => 0,
+        }),
+        Some(_) => Err(Status::invalid_argument(
+            "OTLP span kind must be an integer or enum string",
+        )),
     }
 }
 
-fn parse_status_code(value: Option<&Value>) -> i32 {
+fn parse_status_code(value: Option<&Value>) -> Result<i32, Status> {
     match value {
-        Some(Value::Number(n)) => n.as_i64().unwrap_or(0) as i32,
-        Some(Value::String(s)) => match s.as_str() {
+        None | Some(Value::Null) => Ok(0),
+        Some(Value::Number(n)) => {
+            let v = n
+                .as_i64()
+                .ok_or_else(|| Status::invalid_argument("invalid OTLP status code integer"))?;
+            i32::try_from(v)
+                .map_err(|_| Status::invalid_argument("OTLP status code out of i32 range"))
+        }
+        Some(Value::String(s)) => Ok(match s.as_str() {
             "STATUS_CODE_OK" => 1,
             "STATUS_CODE_ERROR" => 2,
             _ => 0,
-        },
-        _ => 0,
+        }),
+        Some(_) => Err(Status::invalid_argument(
+            "OTLP status code must be an integer or enum string",
+        )),
     }
 }
 
@@ -1013,27 +1520,4 @@ fn extract_body_string(value: Option<&Value>) -> String {
         Value::Null => String::new(),
         other => serde_json::to_string(&other).unwrap_or_default(),
     }
-}
-
-fn merge_attributes_json(
-    res_attrs: &Map<String, Value>,
-    scope_attrs: &Map<String, Value>,
-    item_attrs: &Map<String, Value>,
-) -> Result<Option<String>, Status> {
-    if res_attrs.is_empty() && scope_attrs.is_empty() && item_attrs.is_empty() {
-        return Ok(None);
-    }
-    let mut merged = Map::new();
-    for (k, v) in res_attrs {
-        merged.insert(k.clone(), v.clone());
-    }
-    for (k, v) in scope_attrs {
-        merged.insert(k.clone(), v.clone());
-    }
-    for (k, v) in item_attrs {
-        merged.insert(k.clone(), v.clone());
-    }
-    serde_json::to_string(&merged)
-        .map(Some)
-        .map_err(|e| Status::internal(format!("failed to encode OTLP attributes JSON: {e}")))
 }

@@ -237,9 +237,6 @@ impl<B: Bulks> AnalyticsKeyManager<B> {
         for region in req.region_keks.keys() {
             regions.insert(region.as_str());
         }
-        for region in regions {
-            ensure_tenant_not_revoked(&self.client, req.tenant_id, region, at).await?;
-        }
 
         let resolved = resolve_region_providers(providers, req.dataset_id, req.region_keks)?;
         let key = path.into_bytes();
@@ -247,6 +244,9 @@ impl<B: Bulks> AnalyticsKeyManager<B> {
 
         for _ in 0..PLANS {
             let (existing, rev) = read_dataset_keys(&self.client, req.dataset_id, at).await?;
+            for region in &regions {
+                ensure_tenant_not_revoked(&self.client, req.tenant_id, region, rev).await?;
+            }
             if let Some(record) = existing {
                 if record.tenant_id != req.tenant_id
                     || record.home_region != req.home_region
@@ -416,6 +416,15 @@ impl<B: Bulks> AnalyticsKeyManager<B> {
                 }
             };
             ensure_tenant_not_revoked(&self.client, &record.tenant_id, region, rev).await?;
+            if region != record.home_region {
+                ensure_tenant_not_revoked(
+                    &self.client,
+                    &record.tenant_id,
+                    &record.home_region,
+                    rev,
+                )
+                .await?;
+            }
             if record.jurisdiction_pinned && region != record.home_region {
                 return Err(CryptoError::RegionDenied {
                     worker: dataset_id.to_owned(),
