@@ -1,6 +1,7 @@
 //! Shared core primitives for per-tenant envelope encryption (#231 / E-01).
 
 pub mod aead;
+pub mod analytics;
 pub mod aws_kms;
 pub mod cache;
 pub mod directory;

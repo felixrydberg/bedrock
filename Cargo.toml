@@ -30,6 +30,10 @@ chacha20poly1305 = "0.10"
 hkdf = "0.12"
 zeroize = { version = "1", features = ["derive"] }
 subtle = "2"
+# Analytics encrypted Parquet codec (#232 / A-01, #231 / E-05).
+arrow-array = { version = "60", default-features = false }
+arrow-schema = { version = "60", default-features = false }
+parquet = { version = "60", default-features = false, features = ["arrow", "encryption", "snap", "zstd"] }
 madsim = "0.2.34"
 # `wal_disable`: volume range databases run without SlateDB's WAL (#113 / S-05).
 slatedb = { version = "=0.17.0", default-features = false, features = ["wal_disable"] }

@@ -4,6 +4,7 @@ fn main() {
     println!("cargo:rerun-if-changed=proto/volume.proto");
     println!("cargo:rerun-if-changed=proto/artifact.proto");
     println!("cargo:rerun-if-changed=proto/workers.proto");
+    println!("cargo:rerun-if-changed=proto/analytics.proto");
     // SAFETY: build scripts are single-threaded.
     unsafe { std::env::set_var("PROTOC", protoc_bin_vendored::protoc_bin_path().unwrap()) };
     tonic_build::configure()
@@ -15,6 +16,7 @@ fn main() {
             ".bedrock.replication.Delivery.events",
             ".bedrock.volume.Change.value",
             ".bedrock.artifact",
+            ".bedrock.analytics.WalEntry.ciphertext",
         ])
         // Ordered maps encode the same bytes on every run, which a replayed seed needs.
         .btree_map(["."])
@@ -24,6 +26,7 @@ fn main() {
                 "proto/volume.proto",
                 "proto/artifact.proto",
                 "proto/workers.proto",
+                "proto/analytics.proto",
             ],
             &["proto"],
         )

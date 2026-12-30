@@ -75,6 +75,27 @@ impl Aad {
         )
     }
 
+    pub fn analytics_wal(
+        tenant_id: &str,
+        dataset_id: &str,
+        source_id: &str,
+        epoch: u64,
+        seq: u64,
+        key_version: KeyVersion,
+    ) -> Self {
+        encode_aad(
+            b"analytics_wal",
+            &[
+                tenant_id.as_bytes(),
+                dataset_id.as_bytes(),
+                source_id.as_bytes(),
+                &epoch.to_be_bytes(),
+                &seq.to_be_bytes(),
+                &key_version.get().to_be_bytes(),
+            ],
+        )
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }

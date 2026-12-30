@@ -37,6 +37,9 @@ subtle.workspace = true
 zeroize.workspace = true
 croner = "5.1"
 chrono = { version = "0.4", default-features = false }
+arrow-array.workspace = true
+arrow-schema.workspace = true
+parquet.workspace = true
 
 # RocksDB runs real threads and files, so simulation builds use the in-memory engine (B-23a).
 # Native object I/O stays outside simulation; namespace I/O uses its deterministic adapter model.
