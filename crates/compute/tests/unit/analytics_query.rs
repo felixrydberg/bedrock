@@ -1,0 +1,822 @@
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use bedrock_lib::analytics::pb::{CompactFileInput, CompactRequest, ManifestFile, QueryRequest};
+use bedrock_lib::analytics::{
+    AnalyticsDataset, CatalogSharding, DatasetState, EventRow, FileStats, RowBatch, TableKind,
+    object_path, read_encrypted_parquet, write_encrypted_parquet,
+};
+use bedrock_lib::crypto::analytics::{
+    AnalyticsDatasetKeys, AnalyticsKeyVersion, derive_parquet_key,
+};
+use bedrock_lib::crypto::cache::{DekCache, DekCacheConfig};
+use bedrock_lib::crypto::records::{KeyVersionEntry, RecordState, TenantKeyRecord};
+use bedrock_lib::crypto::sim::SimKeyProvider;
+use bedrock_lib::crypto::{Dek, KekRef, KeyProvider, KeyVersion, RegionKeyProviders};
+use bedrock_lib::s3::S3Config;
+use tonic::Code;
+
+use super::*;
+
+struct FakeDatasets {
+    datasets: Mutex<BTreeMap<String, AnalyticsDataset>>,
+}
+
+#[async_trait]
+impl DatasetLookup for FakeDatasets {
+    async fn read_dataset(
+        &self,
+        dataset_id: &str,
+        min_revision: u64,
+    ) -> Result<(Option<AnalyticsDataset>, u64), Status> {
+        let ds = self.datasets.lock().unwrap().get(dataset_id).cloned();
+        Ok((ds, min_revision.max(1)))
+    }
+
+    async fn read_regions(&self, _region: &str) -> Result<Regions, Status> {
+        Ok(BTreeMap::new())
+    }
+}
+
+struct FakePlanner {
+    files: Mutex<BTreeMap<TableKind, Vec<ManifestFile>>>,
+}
+
+#[async_trait]
+impl CatalogPlanner for FakePlanner {
+    async fn plan_query(
+        &self,
+        _dataset_id: &str,
+        _dataset: &AnalyticsDataset,
+        table: TableKind,
+        _start_ts_ns: i64,
+        _end_ts_ns: i64,
+    ) -> Result<Vec<ManifestFile>, Status> {
+        Ok(self
+            .files
+            .lock()
+            .unwrap()
+            .get(&table)
+            .cloned()
+            .unwrap_or_default())
+    }
+}
+
+struct TestEnv {
+    dataset_id: String,
+    tenant: String,
+    region: String,
+    datasets: Arc<FakeDatasets>,
+    planner: Arc<FakePlanner>,
+    io: Arc<MemoryParquetIo>,
+    tenants: Arc<Mutex<BTreeMap<(String, String), TenantKeyRecord>>>,
+    deks: BTreeMap<u32, Dek>,
+    service: AnalyticsQueryService,
+}
+
+async fn setup_env(config: AnalyticsQueryConfig) -> TestEnv {
+    let dataset_id = "eu_aaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned();
+    let tenant = "0123456789abcdef0123456789abcdef".to_owned();
+    let region = "eu".to_owned();
+
+    let sim_eu = Arc::new(SimKeyProvider::new("sim").with_region("eu"));
+    let kek = KekRef::new("sim://eu/analytics").unwrap();
+    let dek1 = Dek::from_bytes([0x11; 32]);
+    let dek2 = Dek::from_bytes([0x22; 32]);
+    let w1 = sim_eu.wrap(&kek, &dek1).await.unwrap();
+    let w2 = sim_eu.wrap(&kek, &dek2).await.unwrap();
+
+    let providers = Arc::new(RegionKeyProviders::new().with_region("eu", sim_eu));
+    let key_records = Arc::new(Mutex::new(BTreeMap::from([(
+        dataset_id.clone(),
+        AnalyticsDatasetKeys {
+            format_version: 1,
+            tenant_id: tenant.clone(),
+            dataset_id: dataset_id.clone(),
+            home_region: region.clone(),
+            jurisdiction_pinned: true,
+            active_version: 2,
+            versions: vec![
+                AnalyticsKeyVersion {
+                    key_version: 1,
+                    wrapped_deks: BTreeMap::from([(region.clone(), w1.into_bytes())]),
+                    kek_refs: BTreeMap::from([(region.clone(), kek.as_str().to_owned())]),
+                    created_at_ms: 1000,
+                },
+                AnalyticsKeyVersion {
+                    key_version: 2,
+                    wrapped_deks: BTreeMap::from([(region.clone(), w2.into_bytes())]),
+                    kek_refs: BTreeMap::from([(region.clone(), kek.as_str().to_owned())]),
+                    created_at_ms: 2000,
+                },
+            ],
+            updated_at_ms: 2000,
+        },
+    )])));
+    let tenants = Arc::new(Mutex::new(BTreeMap::new()));
+    let cache = Arc::new(DekCache::new(DekCacheConfig::default()));
+    let keys = Arc::new(AnalyticsKeyResolver::in_memory(
+        cache,
+        providers.clone(),
+        &region,
+        key_records.clone(),
+        tenants.clone(),
+    ));
+
+    let datasets = Arc::new(FakeDatasets {
+        datasets: Mutex::new(BTreeMap::from([(
+            dataset_id.clone(),
+            AnalyticsDataset {
+                version: 1,
+                tenant: tenant.clone(),
+                name: "app-events".into(),
+                home_region: region.clone(),
+                jurisdiction_pinned: true,
+                retention_days: 30,
+                catalog_sharding: CatalogSharding::Single as i32,
+                state: DatasetState::Active as i32,
+                created_at_ms: 1000,
+            },
+        )])),
+    });
+    let planner = Arc::new(FakePlanner {
+        files: Mutex::new(BTreeMap::new()),
+    });
+    let io = Arc::new(MemoryParquetIo::new());
+    let engine = Arc::new(InMemoryQueryEngine::new(io.clone()));
+    let service = AnalyticsQueryService::new(
+        config,
+        &region,
+        datasets.clone(),
+        planner.clone(),
+        io.clone(),
+        keys,
+        engine,
+    );
+
+    let mut deks = BTreeMap::new();
+    deks.insert(1, dek1);
+    deks.insert(2, dek2);
+
+    TestEnv {
+        dataset_id,
+        tenant,
+        region,
+        datasets,
+        planner,
+        io,
+        tenants,
+        deks,
+        service,
+    }
+}
+
+fn write_events_file(
+    env: &TestEnv,
+    file_id: &str,
+    key_version: u32,
+    rows: Vec<EventRow>,
+) -> ManifestFile {
+    let dek = env.deks.get(&key_version).unwrap();
+    let derived = derive_parquet_key(dek, &env.dataset_id, KeyVersion::new(key_version).unwrap());
+    let batch = RowBatch::Events(rows);
+    let (bytes, stats) = write_encrypted_parquet(&batch, &derived, file_id).unwrap();
+    let path = object_path(&env.tenant, &env.dataset_id, stats.min_ts_ns, file_id).unwrap();
+    let byte_size = bytes.len() as u64;
+    env.io.insert(path.clone(), bytes);
+    ManifestFile {
+        file_id: file_id.into(),
+        table: TableKind::Events.to_proto() as i32,
+        dt: "2026-01-01".into(),
+        hr: 0,
+        s3_path: path,
+        tier: 0,
+        state: 0,
+        key_version,
+        row_count: stats.row_count,
+        byte_size,
+        min_ts_ns: stats.min_ts_ns,
+        max_ts_ns: stats.max_ts_ns,
+        stats_json: stats.to_json(),
+        committed_at_min_ms: stats.committed_at_min_ms,
+        created_at_ms: 1000,
+        ..Default::default()
+    }
+}
+
+fn event_row(ts_ns: i64, committed_at_ms: i64, name: &str, val: f64) -> EventRow {
+    EventRow {
+        timestamp_ns: ts_ns,
+        committed_at_ms,
+        event_name: name.into(),
+        index_key: Some("idx-a".into()),
+        value: Some(val),
+        attributes_json: Some(r#"{"env":"prod"}"#.into()),
+    }
+}
+
+#[test]
+fn config_debug_redacts_s3_secret() {
+    let cfg = AnalyticsQueryConfig {
+        s3: Some(S3Config {
+            endpoint: "http://127.0.0.1:9000".into(),
+            bucket: "bedrock-analytics-eu".into(),
+            region: "eu".into(),
+            access_key_id: "AKIA_TEST".into(),
+            secret_access_key: "TOP_SECRET_S3_KEY".into(),
+            max_attempts: 3,
+            attempt_timeout_ms: 5_000,
+        }),
+        ..Default::default()
+    };
+    let dbg = format!("{cfg:?}");
+    assert!(!dbg.contains("TOP_SECRET_S3_KEY"));
+    assert!(cfg.validate().is_ok());
+}
+
+#[test]
+fn sql_validator_enforces_read_only_safety() {
+    // Valid SELECT and WITH queries, including forbidden words inside string literals and comments.
+    assert!(validate_read_only_sql("SELECT * FROM events").is_ok());
+    assert!(
+        validate_read_only_sql(
+            "/* lead comment */ WITH cte AS (SELECT * FROM events) SELECT * FROM cte"
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_read_only_sql("SELECT * FROM events WHERE event_name = 'DROP COPY PRAGMA; -- ok'")
+            .is_ok()
+    );
+    assert!(
+        validate_read_only_sql("SELECT * FROM events WHERE event_name = 'it''s DELETE ok'").is_ok()
+    );
+    assert_eq!(
+        detect_referenced_tables("SELECT * FROM events WHERE body = 'logs spans'"),
+        vec![TableKind::Events]
+    );
+    assert_eq!(
+        detect_referenced_tables(r#"SELECT * FROM "metrics""#),
+        vec![TableKind::Metrics]
+    );
+
+    // Rejected queries.
+    let bad = [
+        "",
+        "   ",
+        "SELECT 1; SELECT 2",
+        "PRAGMA table_info('events')",
+        "COPY events TO '/tmp/out.csv'",
+        "SELECT * FROM read_parquet('/etc/passwd')",
+        "SELECT * FROM read_csv('/etc/passwd')",
+        "SELECT * FROM read_json('/etc/passwd')",
+        "SELECT * FROM read_text('/etc/passwd')",
+        "SELECT * FROM read_blob('/etc/passwd')",
+        "SELECT * FROM glob('/*')",
+        "SELECT * FROM parquet_scan('a.parquet')",
+        "SELECT * FROM parquet_metadata('a.parquet')",
+        "SELECT * FROM duckdb_settings()",
+        "SELECT * FROM duckdb_secrets()",
+        "SELECT current_setting('memory_limit')",
+        "SELECT getenv('AWS_SECRET_ACCESS_KEY')",
+        "SELECT /* hidden */ DROP TABLE events",
+        "/* nested /* comment */ */ DELETE FROM events",
+        "SELECT * FROM \"read_parquet\"('/etc/passwd')",
+        "SELECT 'unterminated",
+        "SELECT \"unterminated",
+        "SELECT /* unterminated",
+        "INSERT INTO events VALUES (1)",
+        "UPDATE events SET value = 1",
+        "CREATE TABLE evil (a INT)",
+        "ATTACH '/tmp/x.db'",
+        "SET memory_limit = '10GB'",
+    ];
+    for q in bad {
+        let err = validate_read_only_sql(q).unwrap_err();
+        assert_eq!(
+            err.code(),
+            Code::InvalidArgument,
+            "expected rejection for {q:?}"
+        );
+    }
+
+    let huge = format!("SELECT '{}'", "a".repeat(MAX_SQL_BYTES + 1));
+    assert_eq!(
+        validate_read_only_sql(&huge).unwrap_err().code(),
+        Code::InvalidArgument
+    );
+}
+
+#[test]
+fn memory_limit_and_months_in_range_validation() {
+    assert!(validate_memory_limit("512MB").is_ok());
+    assert!(validate_memory_limit("2 GiB").is_ok());
+    assert!(validate_memory_limit("0MB").is_err());
+    assert!(validate_memory_limit("512MB'; DROP TABLE x; --").is_err());
+    assert!(validate_memory_limit("128XY").is_err());
+
+    let jan_2026 = 1_767_225_600_000_000_000i64;
+    let mar_2026 = jan_2026 + 65 * 86_400 * 1_000_000_000i64;
+    assert_eq!(
+        months_in_range(jan_2026, mar_2026).unwrap(),
+        vec!["2026-01", "2026-02", "2026-03"]
+    );
+    assert!(months_in_range(0, mar_2026).is_err());
+    assert!(months_in_range(jan_2026, 0).is_err());
+    // 11 years > 120 months must fail safely.
+    let eleven_years = jan_2026 + 11 * 366 * 86_400 * 1_000_000_000i64;
+    assert_eq!(
+        months_in_range(jan_2026, eleven_years).unwrap_err().code(),
+        Code::InvalidArgument
+    );
+}
+
+#[tokio::test]
+async fn tenant_region_and_revocation_isolation() {
+    let env = setup_env(AnalyticsQueryConfig::default()).await;
+    let f1 = write_events_file(
+        &env,
+        "f1",
+        1,
+        vec![event_row(
+            1_767_225_600_000_000_000,
+            1000,
+            "secret-evt",
+            1.0,
+        )],
+    );
+    env.planner
+        .files
+        .lock()
+        .unwrap()
+        .insert(TableKind::Events, vec![f1]);
+
+    // Wrong owner returns NotFound.
+    let err = env
+        .service
+        .query(Request::new(QueryRequest {
+            dataset_id: env.dataset_id.clone(),
+            owner: "other-tenant".into(),
+            sql: "SELECT * FROM events".into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::NotFound);
+
+    // Foreign home_region returns FailedPrecondition.
+    env.datasets
+        .datasets
+        .lock()
+        .unwrap()
+        .get_mut(&env.dataset_id)
+        .unwrap()
+        .home_region = "us".into();
+    let err = env
+        .service
+        .query(Request::new(QueryRequest {
+            dataset_id: env.dataset_id.clone(),
+            owner: env.tenant.clone(),
+            sql: "SELECT * FROM events".into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+
+    // Restore region, then revoke tenant key -> fail closed with PermissionDenied.
+    env.datasets
+        .datasets
+        .lock()
+        .unwrap()
+        .get_mut(&env.dataset_id)
+        .unwrap()
+        .home_region = env.region.clone();
+    env.tenants.lock().unwrap().insert(
+        (env.tenant.clone(), env.region.clone()),
+        TenantKeyRecord {
+            tenant_id: env.tenant.clone(),
+            region: env.region.clone(),
+            active_version: 1,
+            versions: vec![KeyVersionEntry {
+                key_version: 1,
+                kek_ref: "sim://eu/analytics".into(),
+                wrapped_dek: Vec::new(),
+                created_at_ms: 1000,
+            }],
+            state: RecordState::Revoked as i32,
+            updated_at_ms: 3000,
+        },
+    );
+    let err = env
+        .service
+        .query(Request::new(QueryRequest {
+            dataset_id: env.dataset_id.clone(),
+            owner: env.tenant.clone(),
+            sql: "SELECT * FROM events".into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied);
+}
+
+#[tokio::test]
+async fn query_multi_key_version_truncation_and_empty_table() {
+    let env = setup_env(AnalyticsQueryConfig::default()).await;
+    let base_ts = 1_767_225_600_000_000_000i64;
+    let f1 = write_events_file(
+        &env,
+        "f-v1",
+        1,
+        vec![
+            event_row(base_ts + 20, 1002, "b", 2.0),
+            event_row(base_ts + 10, 1001, "a", 1.0),
+        ],
+    );
+    let f2 = write_events_file(
+        &env,
+        "f-v2",
+        2,
+        vec![event_row(base_ts + 30, 1003, "c", 3.0)],
+    );
+    env.planner
+        .files
+        .lock()
+        .unwrap()
+        .insert(TableKind::Events, vec![f1.clone(), f2.clone()]);
+
+    // Truncated query across both key versions.
+    let resp = env
+        .service
+        .query(Request::new(QueryRequest {
+            dataset_id: env.dataset_id.clone(),
+            owner: env.tenant.clone(),
+            sql: "SELECT event_name, value FROM events ORDER BY timestamp ASC".into(),
+            max_rows: 2,
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(resp.files_scanned, 2);
+    assert_eq!(resp.bytes_scanned, f1.byte_size + f2.byte_size);
+    assert!(resp.truncated);
+    assert_eq!(resp.rows_json.len(), 2);
+    assert!(resp.rows_json[0].contains("\"event_name\":\"a\""));
+    assert!(resp.rows_json[1].contains("\"event_name\":\"b\""));
+
+    // Empty table (`logs`) returns 0 count cleanly.
+    let empty = env
+        .service
+        .query(Request::new(QueryRequest {
+            dataset_id: env.dataset_id.clone(),
+            owner: env.tenant.clone(),
+            sql: "SELECT COUNT(*) AS cnt FROM logs".into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(empty.files_scanned, 0);
+    assert!(!empty.truncated);
+    assert_eq!(empty.rows_json, vec![r#"{"cnt":0}"#]);
+}
+
+#[tokio::test]
+async fn compact_merges_rotated_keys_verifies_file_id_and_keeps_ciphertext() {
+    let env = setup_env(AnalyticsQueryConfig::default()).await;
+    let base_ts = 1_767_225_600_000_000_000i64;
+    let f1 = write_events_file(
+        &env,
+        "comp-v1",
+        1,
+        vec![event_row(base_ts + 300, 500, "secret-late-event", 3.0)],
+    );
+    let f2 = write_events_file(
+        &env,
+        "comp-v2",
+        2,
+        vec![
+            event_row(base_ts + 100, 250, "secret-early-event", 1.0),
+            event_row(base_ts + 200, 400, "secret-mid-event", 2.0),
+        ],
+    );
+
+    // file_id mismatch must fail closed with DataLoss.
+    let err = env
+        .service
+        .compact(Request::new(CompactRequest {
+            dataset_id: env.dataset_id.clone(),
+            owner: env.tenant.clone(),
+            table: TableKind::Events.to_proto() as i32,
+            target_tier: 1,
+            input_files: vec![CompactFileInput {
+                file_id: "wrong-file-id".into(),
+                s3_path: f1.s3_path.clone(),
+                key_version: 1,
+                byte_size: f1.byte_size,
+            }],
+            output_dt: "2026-01-01".into(),
+            output_hr: 0,
+            key_version: 0,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::DataLoss);
+
+    // Valid compaction across v1 + v2 -> active v2.
+    let reply = env
+        .service
+        .compact(Request::new(CompactRequest {
+            dataset_id: env.dataset_id.clone(),
+            owner: env.tenant.clone(),
+            table: TableKind::Events.to_proto() as i32,
+            target_tier: 1,
+            input_files: vec![
+                CompactFileInput {
+                    file_id: f1.file_id.clone(),
+                    s3_path: f1.s3_path.clone(),
+                    key_version: 1,
+                    byte_size: f1.byte_size,
+                },
+                CompactFileInput {
+                    file_id: f2.file_id.clone(),
+                    s3_path: f2.s3_path.clone(),
+                    key_version: 2,
+                    byte_size: f2.byte_size,
+                },
+            ],
+            output_dt: "2026-01-01".into(),
+            output_hr: 0,
+            key_version: 0,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(reply.output_files.len(), 1);
+    let out = &reply.output_files[0];
+    assert_eq!(out.tier, 1);
+    assert_eq!(out.key_version, 2);
+    assert_eq!(out.row_count, 3);
+    assert_eq!(out.min_ts_ns, base_ts + 100);
+    assert_eq!(out.max_ts_ns, base_ts + 300);
+    assert_eq!(out.committed_at_min_ms, 250);
+    let stats = FileStats::from_json(&out.stats_json).unwrap();
+    assert_eq!(stats.row_count, 3);
+    assert_eq!(stats.committed_at_min_ms, 250);
+
+    // Confirm raw object bytes leak no plaintext and decrypt cleanly with v2 key + new file_id.
+    let raw = env.io.get(&out.s3_path).unwrap();
+    assert!(!raw.windows(18).any(|w| w == b"secret-early-event"));
+    assert!(!raw.windows(17).any(|w| w == b"secret-late-event"));
+
+    let key_v2 = derive_parquet_key(
+        env.deks.get(&2).unwrap(),
+        &env.dataset_id,
+        KeyVersion::new(2).unwrap(),
+    );
+    let decoded =
+        read_encrypted_parquet(raw, TableKind::Events, &key_v2, Some(&out.file_id)).unwrap();
+    let RowBatch::Events(rows) = decoded else {
+        panic!("expected Events batch");
+    };
+    let names: Vec<&str> = rows.iter().map(|r| r.event_name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "secret-early-event",
+            "secret-mid-event",
+            "secret-late-event"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn concurrency_semaphore_rejects_excess_queries() {
+    let cfg = AnalyticsQueryConfig {
+        max_concurrent_queries: 1,
+        ..Default::default()
+    };
+    let env = setup_env(cfg).await;
+    let permit = env.service.query_sem.clone().acquire_owned().await.unwrap();
+    let err = env
+        .service
+        .query(Request::new(QueryRequest {
+            dataset_id: env.dataset_id.clone(),
+            owner: env.tenant.clone(),
+            sql: "SELECT COUNT(*) FROM events".into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::ResourceExhausted);
+    drop(permit);
+}
+
+#[cfg(all(unix, not(madsim)))]
+#[tokio::test]
+async fn duckdb_subprocess_decrypts_over_http_and_locks_filesystem() {
+    let Ok(duckdb_bin) = std::env::var("BEDROCK_DUCKDB") else {
+        eprintln!("BEDROCK_DUCKDB not set; skipping live DuckDB subprocess test");
+        return;
+    };
+
+    use std::convert::Infallible;
+
+    use http_body_util::Full;
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper::{Request as HttpRequest, Response as HttpResponse, StatusCode};
+    use hyper_util::rt::TokioIo;
+
+    let env = setup_env(AnalyticsQueryConfig::default()).await;
+    let base_ts = 1_767_225_600_000_000_000i64;
+    let f1 = write_events_file(
+        &env,
+        "duck-v1",
+        1,
+        vec![
+            event_row(base_ts + 10, 100, "alpha", 10.5),
+            event_row(base_ts + 20, 200, "beta", 20.5),
+        ],
+    );
+    let f2 = write_events_file(
+        &env,
+        "duck-v2",
+        2,
+        vec![event_row(base_ts + 30, 300, "gamma", 30.5)],
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let io_state = env.io.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let io_conn = io_state.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: HttpRequest<Incoming>| {
+                    let io_req = io_conn.clone();
+                    async move {
+                        let path = req.uri().path().trim_start_matches('/');
+                        let resp = match io_req.get(path) {
+                            Some(bytes) => {
+                                let total = bytes.len();
+                                if let Some(range_hdr) = req
+                                    .headers()
+                                    .get(hyper::header::RANGE)
+                                    .and_then(|v| v.to_str().ok())
+                                    .and_then(|s| s.strip_prefix("bytes="))
+                                    .and_then(|s| s.split_once('-'))
+                                {
+                                    let start = range_hdr.0.parse::<usize>().unwrap_or(0);
+                                    let end = if range_hdr.1.is_empty() {
+                                        total.saturating_sub(1)
+                                    } else {
+                                        range_hdr
+                                            .1
+                                            .parse::<usize>()
+                                            .unwrap_or(total.saturating_sub(1))
+                                            .min(total.saturating_sub(1))
+                                    };
+                                    if start <= end && start < total {
+                                        let slice = bytes.slice(start..=end);
+                                        HttpResponse::builder()
+                                            .status(StatusCode::PARTIAL_CONTENT)
+                                            .header(
+                                                hyper::header::CONTENT_RANGE,
+                                                format!("bytes {start}-{end}/{total}"),
+                                            )
+                                            .header(hyper::header::CONTENT_LENGTH, slice.len())
+                                            .header(hyper::header::ACCEPT_RANGES, "bytes")
+                                            .body(Full::new(slice))
+                                            .unwrap()
+                                    } else {
+                                        HttpResponse::builder()
+                                            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                                            .header(
+                                                hyper::header::CONTENT_RANGE,
+                                                format!("bytes */{total}"),
+                                            )
+                                            .body(Full::new(Bytes::new()))
+                                            .unwrap()
+                                    }
+                                } else {
+                                    HttpResponse::builder()
+                                        .status(StatusCode::OK)
+                                        .header(hyper::header::CONTENT_LENGTH, total)
+                                        .header(hyper::header::ACCEPT_RANGES, "bytes")
+                                        .body(Full::new(bytes))
+                                        .unwrap()
+                                }
+                            }
+                            None => HttpResponse::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                        };
+                        Ok::<_, Infallible>(resp)
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let http_io = Arc::new(
+        env.io
+            .as_ref()
+            .clone()
+            .with_base_url(format!("http://{addr}")),
+    );
+    let mut engine = DuckDbSubprocessEngine::new(&duckdb_bin, http_io);
+    if let Ok(ext_dir) = std::env::var("BEDROCK_DUCKDB_EXT_DIR") {
+        engine = engine.with_extension_directory(ext_dir);
+    }
+
+    let mut keys = BTreeMap::new();
+    keys.insert(
+        1,
+        derive_parquet_key(
+            env.deks.get(&1).unwrap(),
+            &env.dataset_id,
+            KeyVersion::new(1).unwrap(),
+        ),
+    );
+    keys.insert(
+        2,
+        derive_parquet_key(
+            env.deks.get(&2).unwrap(),
+            &env.dataset_id,
+            KeyVersion::new(2).unwrap(),
+        ),
+    );
+
+    let exec = QueryExecution {
+        validated_sql: "SELECT event_name, value FROM events ORDER BY timestamp ASC".into(),
+        files: vec![
+            QueryFile {
+                file_id: f1.file_id.clone(),
+                s3_path: f1.s3_path.clone(),
+                table: TableKind::Events,
+                key_version: 1,
+                byte_size: f1.byte_size,
+            },
+            QueryFile {
+                file_id: f2.file_id.clone(),
+                s3_path: f2.s3_path.clone(),
+                table: TableKind::Events,
+                key_version: 2,
+                byte_size: f2.byte_size,
+            },
+        ],
+        keys,
+        max_rows: 10,
+        timeout: Duration::from_secs(15),
+        presign_ttl: Duration::from_secs(60),
+        memory_limit: "256MB".into(),
+        threads: 1,
+    };
+
+    let result = engine.execute(exec).await.unwrap();
+    assert!(!result.truncated);
+    assert_eq!(result.columns, vec!["event_name", "value"]);
+    assert_eq!(result.rows_json.len(), 3);
+    assert!(result.rows_json[0].contains("alpha"));
+    assert!(result.rows_json[1].contains("beta"));
+    assert!(result.rows_json[2].contains("gamma"));
+
+    // Verify local filesystem access is blocked even when bypassing SQL validator directly.
+    let escape_exec = QueryExecution {
+        validated_sql: "SELECT * FROM read_text('/etc/hostname')".into(),
+        files: Vec::new(),
+        keys: BTreeMap::new(),
+        max_rows: 10,
+        timeout: Duration::from_secs(15),
+        presign_ttl: Duration::from_secs(60),
+        memory_limit: "256MB".into(),
+        threads: 1,
+    };
+    assert!(engine.execute(escape_exec).await.is_err());
+
+    // Verify config tampering is blocked by `lock_configuration = true`.
+    let tamper_exec = QueryExecution {
+        validated_sql: "SELECT 1); SET disabled_filesystems = ''; --".into(),
+        files: Vec::new(),
+        keys: BTreeMap::new(),
+        max_rows: 10,
+        timeout: Duration::from_secs(15),
+        presign_ttl: Duration::from_secs(60),
+        memory_limit: "256MB".into(),
+        threads: 1,
+    };
+    assert!(engine.execute(tamper_exec).await.is_err());
+
+    server.abort();
+}
