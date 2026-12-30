@@ -105,8 +105,6 @@ const FROM_CLAUSE_END_KEYWORDS: &[&str] = &[
     "EXCEPT",
     "QUALIFY",
     "WINDOW",
-    "ON",
-    "USING",
     "SETTINGS",
     "FORMAT",
     "FETCH",
@@ -329,7 +327,7 @@ fn lex_sql(sql: &str) -> Result<Vec<Token<'_>>, Status> {
             }
             b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
                 i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
+                while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
                     i += 1;
                 }
                 tokens.push(Token {
@@ -407,6 +405,15 @@ fn lex_sql(sql: &str) -> Result<Vec<Token<'_>>, Status> {
             b'e' | b'E' if i + 1 < bytes.len() && bytes[i + 1] == b'\'' => {
                 return Err(Status::invalid_argument(
                     "escape string literals (E'...') are not allowed in AE SQL",
+                ));
+            }
+            b'u' | b'U'
+                if i + 2 < bytes.len()
+                    && bytes[i + 1] == b'&'
+                    && (bytes[i + 2] == b'"' || bytes[i + 2] == b'\'') =>
+            {
+                return Err(Status::invalid_argument(
+                    "unicode-escaped literals and identifiers (U&...) are not allowed in AE SQL",
                 ));
             }
             _ if b.is_ascii_alphabetic() || b == b'_' => {
@@ -761,6 +768,28 @@ fn rewrite_tokens(
     ctes: &BTreeSet<String>,
     depth: usize,
 ) -> Result<String, Status> {
+    rewrite_tokens_inner(tokens, dataset_name, ctes, depth, false)
+}
+
+fn starts_subquery(tokens: &[Token<'_>]) -> bool {
+    let Some(first) = next_sig(tokens, 0) else {
+        return false;
+    };
+    tokens[first].kind == TokenKind::Word
+        && (tokens[first].text.eq_ignore_ascii_case("SELECT")
+            || tokens[first].text.eq_ignore_ascii_case("WITH")
+            || tokens[first].text.eq_ignore_ascii_case("VALUES")
+            || tokens[first].text.eq_ignore_ascii_case("FROM")
+            || tokens[first].text.eq_ignore_ascii_case("TABLE"))
+}
+
+fn rewrite_tokens_inner(
+    tokens: &[Token<'_>],
+    dataset_name: &str,
+    ctes: &BTreeSet<String>,
+    depth: usize,
+    initial_expect_table: bool,
+) -> Result<String, Status> {
     if depth > AE_MAX_SQL_DEPTH {
         return Err(Status::invalid_argument(format!(
             "AE SQL query nesting exceeds max depth {AE_MAX_SQL_DEPTH}"
@@ -771,7 +800,7 @@ fn rewrite_tokens(
     let mut i = 0;
     let mut prev_sig: Option<Token<'_>> = None;
     let mut in_from_clause = false;
-    let mut expect_table = false;
+    let mut expect_table = initial_expect_table;
 
     while i < tokens.len() {
         let tok = tokens[i];
@@ -797,12 +826,14 @@ fn rewrite_tokens(
                     let inner = &tokens[i + 1..rparen];
                     let mut child_ctes = ctes.clone();
                     child_ctes.extend(collect_cte_names(inner));
+                    let nested_expect_table = !starts_subquery(inner);
                     out.push('(');
-                    out.push_str(&rewrite_tokens(
+                    out.push_str(&rewrite_tokens_inner(
                         inner,
                         dataset_name,
                         &child_ctes,
                         depth + 1,
+                        nested_expect_table,
                     )?);
                     out.push(')');
                     prev_sig = Some(tokens[rparen]);
@@ -908,6 +939,13 @@ fn rewrite_tokens(
             if tok.text.eq_ignore_ascii_case("JOIN") {
                 out.push_str(tok.text);
                 in_from_clause = true;
+                expect_table = true;
+                prev_sig = Some(tok);
+                i += 1;
+                continue;
+            }
+            if tok.text.eq_ignore_ascii_case("TABLE") {
+                out.push_str(tok.text);
                 expect_table = true;
                 prev_sig = Some(tok);
                 i += 1;
@@ -1019,47 +1057,55 @@ pub fn parse_otlp_logs(body: &[u8], committed_at_ms: i64) -> Result<RowBatch, St
             if let Some(scope_logs) = rl_obj.get("scopeLogs").and_then(Value::as_array) {
                 for sl in scope_logs {
                     let sl_obj = expect_object(sl, "scopeLogs entry")?;
+                    let Some(log_records) = sl_obj
+                        .get("logRecords")
+                        .and_then(Value::as_array)
+                        .filter(|recs| !recs.is_empty())
+                    else {
+                        continue;
+                    };
                     let scope_attrs =
                         extract_attributes(sl_obj.get("scope").and_then(|s| s.get("attributes")));
                     let base_attrs = BaseAttributes::new(&res_attrs, &scope_attrs)?;
-                    if let Some(log_records) = sl_obj.get("logRecords").and_then(Value::as_array) {
-                        for lr in log_records {
-                            let lr_obj = expect_object(lr, "logRecords entry")?;
-                            check_row_limit(rows.len())?;
-                            let timestamp_ns = parse_ts_ns(
-                                lr_obj
-                                    .get("timeUnixNano")
-                                    .or_else(|| lr_obj.get("observedTimeUnixNano")),
-                            )?;
-                            let severity_number =
-                                parse_i32_field(lr_obj.get("severityNumber"), "severityNumber")?;
-                            let severity_text = lr_obj
-                                .get("severityText")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned();
-                            let trace_id = non_empty_str(lr_obj.get("traceId"));
-                            let span_id = non_empty_str(lr_obj.get("spanId"));
-                            let body = extract_body_string(lr_obj.get("body"));
-                            add_output_budget(
-                                &mut total_output_bytes,
-                                service_name.len().saturating_add(body.len()),
-                            )?;
-                            let item_attrs = extract_attributes(lr_obj.get("attributes"));
-                            let attributes_json = base_attrs
-                                .merge_with_budget(&item_attrs, &mut total_output_bytes)?;
-                            rows.push(LogRow {
-                                timestamp_ns,
-                                committed_at_ms,
-                                severity_number,
-                                severity_text,
-                                service_name: service_name.clone(),
-                                trace_id,
-                                span_id,
-                                body,
-                                attributes_json,
-                            });
-                        }
+                    for lr in log_records {
+                        let lr_obj = expect_object(lr, "logRecords entry")?;
+                        check_row_limit(rows.len())?;
+                        let timestamp_ns = parse_ts_ns(
+                            lr_obj
+                                .get("timeUnixNano")
+                                .or_else(|| lr_obj.get("observedTimeUnixNano")),
+                        )?;
+                        let severity_number =
+                            parse_i32_field(lr_obj.get("severityNumber"), "severityNumber")?;
+                        let severity_text = lr_obj
+                            .get("severityText")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let trace_id = non_empty_str(lr_obj.get("traceId"));
+                        let span_id = non_empty_str(lr_obj.get("spanId"));
+                        let body = extract_body_string(lr_obj.get("body"));
+                        let row_fixed_bytes = service_name
+                            .len()
+                            .saturating_add(severity_text.len())
+                            .saturating_add(trace_id.as_deref().map_or(0, str::len))
+                            .saturating_add(span_id.as_deref().map_or(0, str::len))
+                            .saturating_add(body.len());
+                        add_output_budget(&mut total_output_bytes, row_fixed_bytes)?;
+                        let item_attrs = extract_attributes(lr_obj.get("attributes"));
+                        let attributes_json =
+                            base_attrs.merge_with_budget(&item_attrs, &mut total_output_bytes)?;
+                        rows.push(LogRow {
+                            timestamp_ns,
+                            committed_at_ms,
+                            severity_number,
+                            severity_text,
+                            service_name: service_name.clone(),
+                            trace_id,
+                            span_id,
+                            body,
+                            attributes_json,
+                        });
                     }
                 }
             }
@@ -1089,69 +1135,75 @@ pub fn parse_otlp_traces(body: &[u8], committed_at_ms: i64) -> Result<RowBatch, 
             if let Some(scope_spans) = rs_obj.get("scopeSpans").and_then(Value::as_array) {
                 for ss in scope_spans {
                     let ss_obj = expect_object(ss, "scopeSpans entry")?;
+                    let Some(spans) = ss_obj
+                        .get("spans")
+                        .and_then(Value::as_array)
+                        .filter(|items| !items.is_empty())
+                    else {
+                        continue;
+                    };
                     let scope_attrs =
                         extract_attributes(ss_obj.get("scope").and_then(|s| s.get("attributes")));
                     let base_attrs = BaseAttributes::new(&res_attrs, &scope_attrs)?;
-                    if let Some(spans) = ss_obj.get("spans").and_then(Value::as_array) {
-                        for sp in spans {
-                            let sp_obj = expect_object(sp, "spans entry")?;
-                            check_row_limit(rows.len())?;
-                            let timestamp_ns = parse_ts_ns(sp_obj.get("startTimeUnixNano"))?;
-                            let end_val = sp_obj.get("endTimeUnixNano");
-                            let end_timestamp_ns = parse_ts_ns(end_val)?;
-                            if end_val.is_some_and(|v| !v.is_null())
-                                && end_timestamp_ns < timestamp_ns
-                            {
-                                return Err(Status::invalid_argument(
-                                    "OTLP span endTimeUnixNano precedes startTimeUnixNano",
-                                ));
-                            }
-                            let duration_ns = end_timestamp_ns.saturating_sub(timestamp_ns).max(0);
-                            let trace_id = sp_obj
-                                .get("traceId")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned();
-                            let span_id = sp_obj
-                                .get("spanId")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned();
-                            let parent_span_id = non_empty_str(sp_obj.get("parentSpanId"));
-                            let name = sp_obj
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned();
-                            add_output_budget(
-                                &mut total_output_bytes,
-                                service_name.len().saturating_add(name.len()),
-                            )?;
-                            let kind = parse_span_kind(sp_obj.get("kind"))?;
-                            let status = sp_obj.get("status");
-                            let status_code =
-                                parse_status_code(status.and_then(|s| s.get("code")))?;
-                            let status_message =
-                                non_empty_str(status.and_then(|s| s.get("message")));
-                            let item_attrs = extract_attributes(sp_obj.get("attributes"));
-                            let attributes_json = base_attrs
-                                .merge_with_budget(&item_attrs, &mut total_output_bytes)?;
-                            rows.push(SpanRow {
-                                timestamp_ns,
-                                end_timestamp_ns,
-                                duration_ns,
-                                committed_at_ms,
-                                service_name: service_name.clone(),
-                                trace_id,
-                                span_id,
-                                parent_span_id,
-                                name,
-                                kind,
-                                status_code,
-                                status_message,
-                                attributes_json,
-                            });
+                    for sp in spans {
+                        let sp_obj = expect_object(sp, "spans entry")?;
+                        check_row_limit(rows.len())?;
+                        let timestamp_ns = parse_ts_ns(sp_obj.get("startTimeUnixNano"))?;
+                        let end_val = sp_obj.get("endTimeUnixNano");
+                        let end_timestamp_ns = parse_ts_ns(end_val)?;
+                        if end_val.is_some_and(|v| !v.is_null()) && end_timestamp_ns < timestamp_ns
+                        {
+                            return Err(Status::invalid_argument(
+                                "OTLP span endTimeUnixNano precedes startTimeUnixNano",
+                            ));
                         }
+                        let duration_ns = end_timestamp_ns.saturating_sub(timestamp_ns).max(0);
+                        let trace_id = sp_obj
+                            .get("traceId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let span_id = sp_obj
+                            .get("spanId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let parent_span_id = non_empty_str(sp_obj.get("parentSpanId"));
+                        let name = sp_obj
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let kind = parse_span_kind(sp_obj.get("kind"))?;
+                        let status = sp_obj.get("status");
+                        let status_code = parse_status_code(status.and_then(|s| s.get("code")))?;
+                        let status_message = non_empty_str(status.and_then(|s| s.get("message")));
+                        let row_fixed_bytes = service_name
+                            .len()
+                            .saturating_add(trace_id.len())
+                            .saturating_add(span_id.len())
+                            .saturating_add(parent_span_id.as_deref().map_or(0, str::len))
+                            .saturating_add(name.len())
+                            .saturating_add(status_message.as_deref().map_or(0, str::len));
+                        add_output_budget(&mut total_output_bytes, row_fixed_bytes)?;
+                        let item_attrs = extract_attributes(sp_obj.get("attributes"));
+                        let attributes_json =
+                            base_attrs.merge_with_budget(&item_attrs, &mut total_output_bytes)?;
+                        rows.push(SpanRow {
+                            timestamp_ns,
+                            end_timestamp_ns,
+                            duration_ns,
+                            committed_at_ms,
+                            service_name: service_name.clone(),
+                            trace_id,
+                            span_id,
+                            parent_span_id,
+                            name,
+                            kind,
+                            status_code,
+                            status_message,
+                            attributes_json,
+                        });
                     }
                 }
             }
@@ -1181,55 +1233,60 @@ pub fn parse_otlp_metrics(body: &[u8], committed_at_ms: i64) -> Result<RowBatch,
             if let Some(scope_metrics) = rm_obj.get("scopeMetrics").and_then(Value::as_array) {
                 for sm in scope_metrics {
                     let sm_obj = expect_object(sm, "scopeMetrics entry")?;
+                    let Some(metrics) = sm_obj
+                        .get("metrics")
+                        .and_then(Value::as_array)
+                        .filter(|items| !items.is_empty())
+                    else {
+                        continue;
+                    };
                     let scope_attrs =
                         extract_attributes(sm_obj.get("scope").and_then(|s| s.get("attributes")));
                     let base_attrs = BaseAttributes::new(&res_attrs, &scope_attrs)?;
-                    if let Some(metrics) = sm_obj.get("metrics").and_then(Value::as_array) {
-                        for m in metrics {
-                            let m_obj = expect_object(m, "metrics entry")?;
-                            let metric_name = m_obj
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned();
-                            let unit = non_empty_str(m_obj.get("unit"));
-                            for (field, metric_type) in [("gauge", 1i32), ("sum", 2i32)] {
-                                let Some(dps) = m_obj
-                                    .get(field)
-                                    .and_then(|s| s.get("dataPoints"))
-                                    .and_then(Value::as_array)
-                                else {
-                                    continue;
-                                };
-                                for dp in dps {
-                                    let dp_obj = expect_object(dp, "dataPoints entry")?;
-                                    check_row_limit(rows.len())?;
-                                    let timestamp_ns = parse_ts_ns(
-                                        dp_obj
-                                            .get("timeUnixNano")
-                                            .or_else(|| dp_obj.get("startTimeUnixNano")),
-                                    )?;
-                                    let (value_f64, value_i64) = parse_dp_value(dp)?;
-                                    let item_attrs = extract_attributes(dp_obj.get("attributes"));
-                                    let row_fixed_bytes = service_name
-                                        .len()
-                                        .saturating_add(metric_name.len())
-                                        .saturating_add(unit.as_deref().map_or(0, str::len));
-                                    add_output_budget(&mut total_output_bytes, row_fixed_bytes)?;
-                                    let attributes_json = base_attrs
-                                        .merge_with_budget(&item_attrs, &mut total_output_bytes)?;
-                                    rows.push(MetricRow {
-                                        timestamp_ns,
-                                        committed_at_ms,
-                                        service_name: service_name.clone(),
-                                        metric_name: metric_name.clone(),
-                                        metric_type,
-                                        value_f64,
-                                        value_i64,
-                                        unit: unit.clone(),
-                                        attributes_json,
-                                    });
-                                }
+                    for m in metrics {
+                        let m_obj = expect_object(m, "metrics entry")?;
+                        let metric_name = m_obj
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let unit = non_empty_str(m_obj.get("unit"));
+                        for (field, metric_type) in [("gauge", 1i32), ("sum", 2i32)] {
+                            let Some(dps) = m_obj
+                                .get(field)
+                                .and_then(|s| s.get("dataPoints"))
+                                .and_then(Value::as_array)
+                            else {
+                                continue;
+                            };
+                            for dp in dps {
+                                let dp_obj = expect_object(dp, "dataPoints entry")?;
+                                check_row_limit(rows.len())?;
+                                let timestamp_ns = parse_ts_ns(
+                                    dp_obj
+                                        .get("timeUnixNano")
+                                        .or_else(|| dp_obj.get("startTimeUnixNano")),
+                                )?;
+                                let (value_f64, value_i64) = parse_dp_value(dp)?;
+                                let item_attrs = extract_attributes(dp_obj.get("attributes"));
+                                let row_fixed_bytes = service_name
+                                    .len()
+                                    .saturating_add(metric_name.len())
+                                    .saturating_add(unit.as_deref().map_or(0, str::len));
+                                add_output_budget(&mut total_output_bytes, row_fixed_bytes)?;
+                                let attributes_json = base_attrs
+                                    .merge_with_budget(&item_attrs, &mut total_output_bytes)?;
+                                rows.push(MetricRow {
+                                    timestamp_ns,
+                                    committed_at_ms,
+                                    service_name: service_name.clone(),
+                                    metric_name: metric_name.clone(),
+                                    metric_type,
+                                    value_f64,
+                                    value_i64,
+                                    unit: unit.clone(),
+                                    attributes_json,
+                                });
                             }
                         }
                     }

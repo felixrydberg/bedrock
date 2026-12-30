@@ -465,6 +465,7 @@ async fn run_batcher(
 
     loop {
         tokio::select! {
+            biased;
             _ = &mut shutdown_rx => {
                 rx.close();
                 while let Some(item) = rx.recv().await {
@@ -480,6 +481,12 @@ async fn run_batcher(
                     .flush_all(&dataset_id, transport.as_ref(), &metrics, send_timeout)
                     .await;
                 break;
+            }
+            _ = interval.tick() => {
+                buffers
+                    .flush_all(&dataset_id, transport.as_ref(), &metrics, send_timeout)
+                    .await;
+                next_flush = crate::monotonic_now() + flush_interval;
             }
             maybe_item = rx.recv() => {
                 match maybe_item {
@@ -505,12 +512,6 @@ async fn run_batcher(
                         break;
                     }
                 }
-            }
-            _ = interval.tick() => {
-                buffers
-                    .flush_all(&dataset_id, transport.as_ref(), &metrics, send_timeout)
-                    .await;
-                next_flush = crate::monotonic_now() + flush_interval;
             }
         }
     }

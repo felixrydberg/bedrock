@@ -647,9 +647,18 @@ fn rewrite_ae_sql_rejects_dangerous_and_malformed_queries() {
         "SELECT * FROM '/etc/passwd'",
         "SELECT * FROM \"/etc/passwd\"",
         "SELECT * FROM `/etc/passwd`",
+        "SELECT * FROM ('http://example.com/x')",
+        "SELECT * FROM (\"/etc/passwd\")",
+        "SELECT * FROM (('http://example.com/x'))",
         "SELECT * FROM ds JOIN 's3://bucket/key' ON 1=1",
         "SELECT * FROM ds JOIN \"s3://bucket/key\" ON 1=1",
+        "SELECT * FROM ds JOIN ds2 ON 1=1, '/etc/passwd'",
         "SELECT * FROM ds, '/etc/passwd'",
+        "SELECT * FROM ds -- comment\rDROP TABLE ds",
+        "SELECT U&\"read\\005ftext\"('x') FROM ds",
+        "SELECT u&'abc' FROM ds",
+        "SELECT * FROM (TABLE '/etc/passwd')",
+        "SELECT * FROM (TABLE \"/etc/passwd\")",
         "/* leading */ DROP TABLE events",
         "UPDATE events SET x = 1",
         "SELECT 'unterminated",
@@ -1045,6 +1054,49 @@ fn otlp_parsers_decode_logs_traces_metrics_and_enforce_limits() {
     );
     assert_eq!(
         parse_otlp_metrics(unit_bomb.as_bytes(), 1)
+            .unwrap_err()
+            .code(),
+        Code::ResourceExhausted
+    );
+
+    // Empty scopes with oversized resource attributes are skipped without encoding BaseAttributes.
+    let empty_scope_logs = format!(
+        r#"{{"resourceLogs":[{{"resource":{{"attributes":[{{"key":"k","value":{{"stringValue":"{huge_res_attr}"}}}}]}},"scopeLogs":[{{}},{{"logRecords":[]}},{{"logRecords":[{{}}]}}]}}]}}"#
+    );
+    assert_eq!(
+        parse_otlp_logs(empty_scope_logs.as_bytes(), 1)
+            .unwrap_err()
+            .code(),
+        Code::ResourceExhausted
+    );
+    let only_empty_scopes = format!(
+        r#"{{"resourceLogs":[{{"resource":{{"attributes":[{{"key":"k","value":{{"stringValue":"{huge_res_attr}"}}}}]}},"scopeLogs":[{{}},{{"logRecords":[]}}]}}]}}"#
+    );
+    assert_eq!(
+        parse_otlp_logs(only_empty_scopes.as_bytes(), 1)
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+
+    // Remaining row strings (severity_text, trace_id, span_id, status_message) count against output budget.
+    let attr_60k = "a".repeat(60 * 1024);
+    let sev_4k = "e".repeat(4 * 1024);
+    let sev_recs = vec![format!(r#"{{"severityText":"{sev_4k}"}}"#); 260].join(",");
+    let sev_bomb = format!(
+        r#"{{"resourceLogs":[{{"resource":{{"attributes":[{{"key":"k","value":{{"stringValue":"{attr_60k}"}}}}]}},"scopeLogs":[{{"logRecords":[{sev_recs}]}}]}}]}}"#
+    );
+    assert_eq!(
+        parse_otlp_logs(sev_bomb.as_bytes(), 1).unwrap_err().code(),
+        Code::ResourceExhausted
+    );
+    let msg_4k = "m".repeat(4 * 1024);
+    let msg_spans = vec![format!(r#"{{"status":{{"message":"{msg_4k}"}}}}"#); 260].join(",");
+    let trace_msg_bomb = format!(
+        r#"{{"resourceSpans":[{{"resource":{{"attributes":[{{"key":"k","value":{{"stringValue":"{attr_60k}"}}}}]}},"scopeSpans":[{{"spans":[{msg_spans}]}}]}}]}}"#
+    );
+    assert_eq!(
+        parse_otlp_traces(trace_msg_bomb.as_bytes(), 1)
             .unwrap_err()
             .code(),
         Code::ResourceExhausted
