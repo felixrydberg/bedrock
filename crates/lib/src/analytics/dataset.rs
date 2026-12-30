@@ -19,14 +19,6 @@ pub const FORMAT_VERSION: u32 = 1;
 const PLANS: u32 = 16;
 const YEAR_10000_MS: u64 = 253_402_300_800_000;
 
-/// How a dataset shards its `analytics_catalog` SQLite actor(s).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
-#[repr(i32)]
-pub enum CatalogSharding {
-    Single = 0,
-    Monthly = 1,
-}
-
 /// Lifecycle state of an [`AnalyticsDataset`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
 #[repr(i32)]
@@ -37,7 +29,9 @@ pub enum DatasetState {
 
 /// Directory record stored at `analytics/datasets/{id}` in `quicksilver/infrastructure`.
 ///
-/// `tenant`, `home_region`, and `jurisdiction_pinned` are immutable once created.
+/// `tenant` and `home_region` are immutable once created. Every dataset (customer and `_system`)
+/// is strictly pinned to its `home_region`: WAL buffering, encryption, catalog/Parquet storage,
+/// compaction, and queries all run inside `home_region`.
 #[derive(Clone, PartialEq, Message)]
 pub struct AnalyticsDataset {
     #[prost(uint32, tag = "1")]
@@ -48,12 +42,8 @@ pub struct AnalyticsDataset {
     pub name: String,
     #[prost(string, tag = "4")]
     pub home_region: String,
-    #[prost(bool, tag = "5")]
-    pub jurisdiction_pinned: bool,
     #[prost(uint32, tag = "6")]
     pub retention_days: u32,
-    #[prost(enumeration = "CatalogSharding", tag = "7")]
-    pub catalog_sharding: i32,
     #[prost(enumeration = "DatasetState", tag = "8")]
     pub state: i32,
     #[prost(uint64, tag = "9")]
@@ -63,11 +53,6 @@ pub struct AnalyticsDataset {
 impl AnalyticsDataset {
     pub fn decode_record(bytes: &[u8]) -> Result<Self, Status> {
         records::decode(bytes)
-    }
-
-    pub fn sharding(&self) -> Result<CatalogSharding, Status> {
-        CatalogSharding::try_from(self.catalog_sharding)
-            .map_err(|_| Status::data_loss("unknown analytics catalog sharding"))
     }
 
     pub fn dataset_state(&self) -> Result<DatasetState, Status> {
@@ -103,7 +88,6 @@ impl Record for AnalyticsDataset {
             && !self.name.is_empty()
             && valid_region(&self.home_region)
             && (1..=MAX_RETENTION_DAYS).contains(&self.retention_days)
-            && CatalogSharding::try_from(self.catalog_sharding).is_ok()
             && DatasetState::try_from(self.state).is_ok()
             && self.created_at_ms < YEAR_10000_MS
     }
@@ -166,7 +150,7 @@ pub fn system_dataset_id(regions: &Regions, region: &str) -> Result<String, acto
     Ok(ActorId::from_name(regions, region, "analytics_system", SYSTEM_TENANT)?.to_string())
 }
 
-/// Idempotently creates the per-region `_system` telemetry dataset (pinned to `region`, monthly sharded).
+/// Idempotently creates the per-region `_system` telemetry dataset (pinned to `region`).
 pub async fn create_system(
     client: &Client,
     bulks: &dyn Bulks,
@@ -184,9 +168,7 @@ pub async fn create_system(
         tenant: SYSTEM_TENANT.into(),
         name: SYSTEM_TENANT.into(),
         home_region: region.into(),
-        jurisdiction_pinned: true,
         retention_days,
-        catalog_sharding: CatalogSharding::Monthly as i32,
         state: DatasetState::Active as i32,
         created_at_ms: crate::wall_ms(),
     };
@@ -251,21 +233,21 @@ pub async fn mark_deleting(
     Ok(dataset)
 }
 
-/// Deletes dataset `id`'s directory record once its catalog actor(s) and objects are purged.
+/// Deletes dataset `id`'s directory record once its catalog and objects are purged.
 pub async fn remove(bulks: &dyn Bulks, id: &str) -> Result<(), cdn::Error> {
     records::remove::<AnalyticsDataset>(bulks, id).await
 }
 
 /// Enforces regional residency before persisting any ingest WAL bytes.
 ///
-/// Jurisdiction-pinned datasets must never write to a foreign region's SSD WAL.
+/// Every analytics dataset (customer and `_system`) is strictly pinned to its `home_region`.
 pub fn check_ingest_region(dataset: &AnalyticsDataset, local_region: &str) -> Result<(), Status> {
     if dataset.dataset_state()? != DatasetState::Active {
         return Err(Status::failed_precondition("analytics dataset is deleting"));
     }
-    if dataset.jurisdiction_pinned && dataset.home_region != local_region {
+    if dataset.home_region != local_region {
         return Err(Status::permission_denied(format!(
-            "jurisdiction-pinned dataset belongs to {}, refusing ingest in {local_region}",
+            "analytics dataset belongs to {}, refusing ingest in {local_region}",
             dataset.home_region
         )));
     }

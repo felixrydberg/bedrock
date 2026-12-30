@@ -1,6 +1,8 @@
-//! Multi-region envelope encryption for Analytics WAL batches and Parquet objects (#231 / E-05, #232 / A-01).
+//! Home-region envelope encryption for Analytics WAL batches, Parquet objects, and S3 CAS catalog (#231 / E-05, #232 / A-01).
 
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(any(test, madsim, feature = "test-support"))]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -24,6 +26,7 @@ use super::{CryptoError, Dek, DerivedKey, KekRef, KeyState, KeyVersion, WrappedD
 pub const FORMAT_VERSION: u32 = 1;
 const ANALYTICS_WAL_DOMAIN: &str = "analytics-wal";
 const ANALYTICS_PARQUET_DOMAIN: &str = "analytics-parquet";
+const ANALYTICS_CATALOG_DOMAIN: &str = "analytics-catalog";
 const PLANS: u32 = 16;
 const READ_ATTEMPTS: u32 = 4;
 
@@ -38,18 +41,18 @@ pub fn dataset_key_path(dataset_id: &str) -> Result<String, CryptoError> {
 pub struct AnalyticsKeyVersion {
     #[prost(uint32, tag = "1")]
     pub key_version: u32,
-    #[prost(btree_map = "string, bytes", tag = "2")]
-    pub wrapped_deks: BTreeMap<String, Vec<u8>>,
-    #[prost(btree_map = "string, string", tag = "3")]
-    pub kek_refs: BTreeMap<String, String>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub wrapped_dek: Vec<u8>,
+    #[prost(string, tag = "3")]
+    pub kek_ref: String,
     #[prost(uint64, tag = "4")]
     pub created_at_ms: u64,
 }
 
-/// Per-dataset multi-region envelope key record stored at `analytics/keys/{dataset_id}`.
+/// Per-dataset `home_region`-only envelope key record stored at `analytics/keys/{dataset_id}`.
 ///
-/// Unpinned datasets wrap each DEK version for every region allowed to ingest or query.
-/// Jurisdiction-pinned datasets wrap only `home_region`, enforcing regional residency
+/// Every analytics dataset (customer and `_system`) is strictly pinned to its `home_region`:
+/// each DEK version is wrapped solely for `home_region`, enforcing regional residency
 /// cryptographically.
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct AnalyticsDatasetKeys {
@@ -61,8 +64,6 @@ pub struct AnalyticsDatasetKeys {
     pub dataset_id: String,
     #[prost(string, tag = "4")]
     pub home_region: String,
-    #[prost(bool, tag = "5")]
-    pub jurisdiction_pinned: bool,
     #[prost(uint32, tag = "6")]
     pub active_version: u32,
     #[prost(message, repeated, tag = "7")]
@@ -104,43 +105,12 @@ impl AnalyticsDatasetKeys {
             if entry.key_version == self.active_version {
                 found_active = true;
             }
-            if entry.wrapped_deks.is_empty() {
+            if entry.wrapped_dek.is_empty() {
                 return Err(CryptoError::InvalidInput(
-                    "wrapped_deks must not be empty".into(),
+                    "wrapped_dek must not be empty".into(),
                 ));
             }
-            if entry.wrapped_deks.len() != entry.kek_refs.len() {
-                return Err(CryptoError::InvalidInput(
-                    "wrapped_deks and kek_refs regions must match".into(),
-                ));
-            }
-            for (region, wrapped) in &entry.wrapped_deks {
-                records::validate_segment("region", region)?;
-                if wrapped.is_empty() {
-                    return Err(CryptoError::InvalidInput(format!(
-                        "wrapped_dek for region {region} must not be empty"
-                    )));
-                }
-                let kek_ref = entry.kek_refs.get(region).ok_or_else(|| {
-                    CryptoError::InvalidInput(format!("missing kek_ref for region {region}"))
-                })?;
-                KekRef::new(kek_ref.as_str())?;
-            }
-            if self.jurisdiction_pinned {
-                if entry.wrapped_deks.len() != 1
-                    || !entry.wrapped_deks.contains_key(&self.home_region)
-                {
-                    return Err(CryptoError::InvalidInput(format!(
-                        "jurisdiction_pinned dataset keys must wrap only home_region {}",
-                        self.home_region
-                    )));
-                }
-            } else if !entry.wrapped_deks.contains_key(&self.home_region) {
-                return Err(CryptoError::InvalidInput(format!(
-                    "unpinned dataset keys must include home_region {}",
-                    self.home_region
-                )));
-            }
+            KekRef::new(entry.kek_ref.as_str())?;
         }
         if !found_active {
             return Err(CryptoError::InvalidInput(
@@ -182,13 +152,12 @@ impl AnalyticsDatasetKeys {
     }
 }
 
-/// Request to provision v1 multi-region keys for an analytics dataset.
+/// Request to provision v1 `home_region` keys for an analytics dataset.
 pub struct DatasetKeyProvisionRequest<'a> {
     pub tenant_id: &'a str,
     pub dataset_id: &'a str,
     pub home_region: &'a str,
-    pub jurisdiction_pinned: bool,
-    pub region_keks: &'a BTreeMap<String, KekRef>,
+    pub kek_ref: &'a KekRef,
 }
 
 /// Manages `analytics/keys/{dataset_id}` records in `quicksilver/infrastructure`.
@@ -214,7 +183,7 @@ impl<B: Bulks> AnalyticsKeyManager<B> {
         Ok(record.map(|r| (r, rev)))
     }
 
-    /// Provisions v1 wrapped DEKs for `req.dataset_id`. Idempotent if already provisioned.
+    /// Provisions v1 wrapped DEK for `req.dataset_id` in `req.home_region`. Idempotent if already provisioned.
     pub async fn provision(
         &self,
         providers: &RegionKeyProviders,
@@ -223,18 +192,10 @@ impl<B: Bulks> AnalyticsKeyManager<B> {
         let path = dataset_key_path(req.dataset_id)?;
         records::validate_segment("tenant_id", req.tenant_id)?;
         records::validate_segment("home_region", req.home_region)?;
-        validate_region_keks(req.home_region, req.jurisdiction_pinned, req.region_keks)?;
+        ensure_tenant_not_revoked(&self.client, req.tenant_id, req.home_region).await?;
 
-        let mut regions = BTreeSet::new();
-        regions.insert(req.home_region);
-        for region in req.region_keks.keys() {
-            regions.insert(region.as_str());
-        }
-        for region in regions {
-            ensure_tenant_not_revoked(&self.client, req.tenant_id, region).await?;
-        }
-
-        let resolved = resolve_region_providers(providers, req.dataset_id, req.region_keks)?;
+        let provider =
+            resolve_region_provider(providers, req.dataset_id, req.home_region, req.kek_ref)?;
         let key = path.into_bytes();
         let mut prepared: Option<AnalyticsKeyVersion> = None;
         let mut verified_head = self
@@ -247,12 +208,9 @@ impl<B: Bulks> AnalyticsKeyManager<B> {
         for _ in 0..PLANS {
             let (existing, rev) = read_dataset_keys(&self.client, req.dataset_id, at).await?;
             if let Some(record) = existing {
-                if record.tenant_id != req.tenant_id
-                    || record.home_region != req.home_region
-                    || record.jurisdiction_pinned != req.jurisdiction_pinned
-                {
+                if record.tenant_id != req.tenant_id || record.home_region != req.home_region {
                     return Err(CryptoError::InvalidInput(format!(
-                        "analytics dataset {} already provisioned with different identity or pinning",
+                        "analytics dataset {} already provisioned with different identity or home_region",
                         req.dataset_id
                     )));
                 }
@@ -275,7 +233,7 @@ impl<B: Bulks> AnalyticsKeyManager<B> {
                 Some(entry) => entry,
                 None => {
                     let entry =
-                        wrap_new_version(KeyVersion::first(), req.region_keks, &resolved).await?;
+                        wrap_new_version(KeyVersion::first(), req.kek_ref, &*provider).await?;
                     prepared = Some(entry.clone());
                     entry
                 }
@@ -285,7 +243,6 @@ impl<B: Bulks> AnalyticsKeyManager<B> {
                 tenant_id: req.tenant_id.to_owned(),
                 dataset_id: req.dataset_id.to_owned(),
                 home_region: req.home_region.to_owned(),
-                jurisdiction_pinned: req.jurisdiction_pinned,
                 active_version: KeyVersion::first().get(),
                 versions: vec![entry],
                 updated_at_ms: crate::wall_ms(),
@@ -304,15 +261,14 @@ impl<B: Bulks> AnalyticsKeyManager<B> {
         Err(contended())
     }
 
-    /// Generates a new DEK version wrapped for `region_keks` and advances `active_version`.
+    /// Generates a new DEK version wrapped for `home_region` under `kek_ref` and advances `active_version`.
     pub async fn rotate_dek(
         &self,
         dataset_id: &str,
-        region_keks: &BTreeMap<String, KekRef>,
+        kek_ref: &KekRef,
         providers: &RegionKeyProviders,
     ) -> Result<AnalyticsDatasetKeys, CryptoError> {
         let path = dataset_key_path(dataset_id)?;
-        let resolved = resolve_region_providers(providers, dataset_id, region_keks)?;
         let key = path.clone().into_bytes();
         let mut prepared: Option<AnalyticsKeyVersion> = None;
         let mut verified_head = self
@@ -338,10 +294,9 @@ impl<B: Bulks> AnalyticsKeyManager<B> {
                     Err(CommitStepError::Crypto(err)) => return Err(err),
                 }
             };
-            validate_region_keks(&record.home_region, record.jurisdiction_pinned, region_keks)?;
-            for region in region_keks.keys() {
-                ensure_tenant_not_revoked(&self.client, &record.tenant_id, region).await?;
-            }
+            ensure_tenant_not_revoked(&self.client, &record.tenant_id, &record.home_region).await?;
+            let provider =
+                resolve_region_provider(providers, dataset_id, &record.home_region, kek_ref)?;
             if let Some(ref entry) = prepared
                 && record.versions.iter().any(|existing| existing == entry)
             {
@@ -357,7 +312,7 @@ impl<B: Bulks> AnalyticsKeyManager<B> {
             let entry = match prepared.clone() {
                 Some(entry) if entry.key_version == next_raw => entry,
                 _ => {
-                    let entry = wrap_new_version(next_version, region_keks, &resolved).await?;
+                    let entry = wrap_new_version(next_version, kek_ref, &*provider).await?;
                     prepared = Some(entry.clone());
                     entry
                 }
@@ -379,7 +334,7 @@ impl<B: Bulks> AnalyticsKeyManager<B> {
         Err(contended())
     }
 
-    /// Re-wraps every key version for `region` under `new_kek_ref` without changing `key_version`.
+    /// Re-wraps every key version for `home_region` under `new_kek_ref` without changing `key_version`.
     pub async fn rewrap_kek(
         &self,
         dataset_id: &str,
@@ -389,7 +344,7 @@ impl<B: Bulks> AnalyticsKeyManager<B> {
     ) -> Result<AnalyticsDatasetKeys, CryptoError> {
         let path = dataset_key_path(dataset_id)?;
         records::validate_segment("region", region)?;
-        let dest_provider = providers.resolve(region, new_kek_ref)?;
+        let dest_provider = resolve_region_provider(providers, dataset_id, region, new_kek_ref)?;
         let key = path.clone().into_bytes();
         let mut verified_head = self
             .bulks
@@ -414,50 +369,7 @@ impl<B: Bulks> AnalyticsKeyManager<B> {
                     Err(CommitStepError::Crypto(err)) => return Err(err),
                 }
             };
-            ensure_tenant_not_revoked(&self.client, &record.tenant_id, region).await?;
-            if record.jurisdiction_pinned && region != record.home_region {
-                return Err(CryptoError::RegionDenied {
-                    worker: dataset_id.to_owned(),
-                    region: region.to_owned(),
-                });
-            }
-            let mut matched = 0usize;
-            for entry in &mut record.versions {
-                let (raw_kek, raw_wrapped) =
-                    match (entry.kek_refs.get(region), entry.wrapped_deks.get(region)) {
-                        (None, None) => continue,
-                        (Some(raw_kek), Some(raw_wrapped)) => (raw_kek, raw_wrapped),
-                        (Some(_), None) => {
-                            return Err(CryptoError::Corruption(format!(
-                                "missing wrapped_dek for region {region} in version {}",
-                                entry.key_version
-                            )));
-                        }
-                        (None, Some(_)) => {
-                            return Err(CryptoError::Corruption(format!(
-                                "missing kek_ref for region {region} in version {}",
-                                entry.key_version
-                            )));
-                        }
-                    };
-                matched += 1;
-                let current_kek = KekRef::new(raw_kek.as_str())?;
-                let current_wrapped = WrappedDek::new(raw_wrapped.clone())?;
-                let rewrapped = if &current_kek == new_kek_ref {
-                    dest_provider.rewrap(&current_kek, &current_wrapped).await?
-                } else {
-                    let source = providers.resolve(region, &current_kek)?;
-                    let dek = source.unwrap(&current_kek, &current_wrapped).await?;
-                    dest_provider.wrap(new_kek_ref, &dek).await?
-                };
-                entry
-                    .wrapped_deks
-                    .insert(region.to_owned(), rewrapped.into_bytes());
-                entry
-                    .kek_refs
-                    .insert(region.to_owned(), new_kek_ref.as_str().to_owned());
-            }
-            if matched == 0 {
+            if region != record.home_region {
                 if verified_head.is_none() {
                     let changes = vec![(key.clone(), Some(record.encode_record()))];
                     match commit_with_retry(&self.bulks, changes, rev).await {
@@ -474,6 +386,21 @@ impl<B: Bulks> AnalyticsKeyManager<B> {
                     worker: dataset_id.to_owned(),
                     region: region.to_owned(),
                 });
+            }
+            ensure_tenant_not_revoked(&self.client, &record.tenant_id, &record.home_region).await?;
+            for entry in &mut record.versions {
+                let current_kek = KekRef::new(entry.kek_ref.as_str())?;
+                let current_wrapped = WrappedDek::new(entry.wrapped_dek.clone())?;
+                let rewrapped = if &current_kek == new_kek_ref {
+                    dest_provider.rewrap(&current_kek, &current_wrapped).await?
+                } else {
+                    let source =
+                        resolve_region_provider(providers, dataset_id, region, &current_kek)?;
+                    let dek = source.unwrap(&current_kek, &current_wrapped).await?;
+                    dest_provider.wrap(new_kek_ref, &dek).await?
+                };
+                entry.wrapped_dek = rewrapped.into_bytes();
+                entry.kek_ref = new_kek_ref.as_str().to_owned();
             }
             record.updated_at_ms = crate::wall_ms();
             record.validate()?;
@@ -633,7 +560,7 @@ impl AnalyticsKeyResolver {
         result
     }
 
-    /// Resolves `(key_version, Dek)` for `dataset_id` using only `local_region`'s KMS.
+    /// Resolves `(key_version, Dek)` for `dataset_id` using only `home_region`'s KMS.
     pub async fn resolve(
         &self,
         dataset_id: &str,
@@ -646,18 +573,16 @@ impl AnalyticsKeyResolver {
             .await?
             .ok_or_else(|| CryptoError::NotFound(path.clone()))?;
 
+        if record.home_region != self.local_region {
+            return Err(CryptoError::RegionDenied {
+                worker: dataset_id.to_owned(),
+                region: self.local_region.clone(),
+            });
+        }
+
         if let Err(err) = self
             .check_tenant_active(&record.tenant_id, &self.local_region)
             .await
-        {
-            self.cache
-                .evict_tenant_region(&record.tenant_id, &self.local_region);
-            return Err(err);
-        }
-        if record.home_region != self.local_region
-            && let Err(err) = self
-                .check_tenant_active(&record.tenant_id, &record.home_region)
-                .await
         {
             self.cache
                 .evict_tenant_region(&record.tenant_id, &self.local_region);
@@ -672,19 +597,9 @@ impl AnalyticsKeyResolver {
             .entry(target_version)
             .ok_or_else(|| CryptoError::NotFound(format!("{path} v{}", target_version.get())))?;
 
-        let raw_wrapped = entry.wrapped_deks.get(&self.local_region).ok_or_else(|| {
-            CryptoError::RegionDenied {
-                worker: dataset_id.to_owned(),
-                region: self.local_region.clone(),
-            }
-        })?;
-        let raw_kek = entry
-            .kek_refs
-            .get(&self.local_region)
-            .ok_or_else(|| CryptoError::Corruption("missing kek_ref for local region".into()))?;
-        let kek_ref = KekRef::new(raw_kek.as_str())
+        let kek_ref = KekRef::new(entry.kek_ref.as_str())
             .map_err(|err| CryptoError::Corruption(err.to_string()))?;
-        let wrapped = WrappedDek::new(raw_wrapped.clone())
+        let wrapped = WrappedDek::new(entry.wrapped_dek.clone())
             .map_err(|err| CryptoError::Corruption(err.to_string()))?;
         let provider = self
             .providers
@@ -716,27 +631,17 @@ impl AnalyticsKeyResolver {
                 || async { provider.unwrap(&kek_ref, &wrapped).await },
             )
             .await?;
-        let revoked_region = {
-            let revoked = self.observed_revoked.lock().unwrap();
-            if revoked.contains(&(record.tenant_id.clone(), self.local_region.clone())) {
-                Some(self.local_region.clone())
-            } else if record.home_region != self.local_region
-                && revoked.contains(&(record.tenant_id.clone(), record.home_region.clone()))
-            {
-                Some(record.home_region.clone())
-            } else {
-                None
-            }
-        };
-        if let Some(region) = revoked_region {
+        let is_revoked = self
+            .observed_revoked
+            .lock()
+            .unwrap()
+            .contains(&(record.tenant_id.clone(), self.local_region.clone()));
+        if is_revoked {
             self.cache
                 .evict_tenant_region(&record.tenant_id, &self.local_region);
-            if region != self.local_region {
-                self.cache.evict_tenant_region(&record.tenant_id, &region);
-            }
             return Err(CryptoError::Revoked {
                 tenant: record.tenant_id,
-                region,
+                region: self.local_region.clone(),
             });
         }
         Ok((target_version, dek))
@@ -759,6 +664,41 @@ pub fn derive_wal_key(dek: &Dek, dataset_id: &str, source_id: &str) -> DerivedKe
 pub fn derive_parquet_key(dek: &Dek, dataset_id: &str, key_version: KeyVersion) -> DerivedKey {
     let scope = format!("{dataset_id}\0v{}", key_version.get());
     aead::derive_subkey(dek, ANALYTICS_PARQUET_DOMAIN, &scope)
+}
+
+/// Derives the per-`dataset_id` catalog AEAD subkey for encrypted S3 CAS manifests.
+pub fn derive_catalog_key(dek: &Dek, dataset_id: &str) -> DerivedKey {
+    aead::derive_subkey(dek, ANALYTICS_CATALOG_DOMAIN, dataset_id)
+}
+
+/// Encrypts one S3 catalog object (root or child manifest) bound to its tenant, dataset, kind, object ID, and key version.
+pub fn encrypt_catalog_object(
+    dek: &Dek,
+    tenant_id: &str,
+    dataset_id: &str,
+    object_kind: &str,
+    object_id: &str,
+    key_version: KeyVersion,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let subkey = derive_catalog_key(dek, dataset_id);
+    let aad = Aad::analytics_catalog(tenant_id, dataset_id, object_kind, object_id, key_version);
+    aead::encrypt(&subkey, key_version, &aad, plaintext)
+}
+
+/// Decrypts and authenticates one S3 catalog object using the `key_version` recorded in its header.
+pub fn decrypt_catalog_object(
+    dek: &Dek,
+    tenant_id: &str,
+    dataset_id: &str,
+    object_kind: &str,
+    object_id: &str,
+    ciphertext: &[u8],
+) -> Result<(KeyVersion, Zeroizing<Vec<u8>>), CryptoError> {
+    let version = aead::key_version(ciphertext)?;
+    let subkey = derive_catalog_key(dek, dataset_id);
+    let aad = Aad::analytics_catalog(tenant_id, dataset_id, object_kind, object_id, version);
+    aead::decrypt(&subkey, Some(version), &aad, ciphertext)
 }
 
 /// Encrypts one analytics WAL batch payload bound to its exact tenant, dataset, source, epoch, seq, and key version.
@@ -803,74 +743,32 @@ pub fn decrypt_wal_batch(
     Ok(plaintext)
 }
 
-fn validate_region_keks(
-    home_region: &str,
-    jurisdiction_pinned: bool,
-    region_keks: &BTreeMap<String, KekRef>,
-) -> Result<(), CryptoError> {
-    if region_keks.is_empty() {
-        return Err(CryptoError::InvalidInput(
-            "region_keks must not be empty".into(),
-        ));
-    }
-    for region in region_keks.keys() {
-        records::validate_segment("region", region)?;
-    }
-    if jurisdiction_pinned {
-        if region_keks.len() != 1 || !region_keks.contains_key(home_region) {
-            return Err(CryptoError::InvalidInput(format!(
-                "jurisdiction_pinned dataset keys must wrap only home_region {home_region}"
-            )));
-        }
-    } else if !region_keks.contains_key(home_region) {
-        return Err(CryptoError::InvalidInput(format!(
-            "unpinned dataset keys must include home_region {home_region}"
-        )));
-    }
-    Ok(())
-}
-
-fn resolve_region_providers(
+fn resolve_region_provider(
     providers: &RegionKeyProviders,
     dataset_id: &str,
-    region_keks: &BTreeMap<String, KekRef>,
-) -> Result<BTreeMap<String, Arc<dyn super::KeyProvider>>, CryptoError> {
-    let mut out = BTreeMap::new();
-    for (region, kek_ref) in region_keks {
-        let provider = providers
-            .resolve(region, kek_ref)
-            .map_err(|err| match err {
-                CryptoError::RegionDenied { region, .. } => CryptoError::RegionDenied {
-                    worker: dataset_id.to_owned(),
-                    region,
-                },
-                other => other,
-            })?;
-        out.insert(region.clone(), provider);
-    }
-    Ok(out)
+    region: &str,
+    kek_ref: &KekRef,
+) -> Result<Arc<dyn super::KeyProvider>, CryptoError> {
+    providers.resolve(region, kek_ref).map_err(|err| match err {
+        CryptoError::RegionDenied { region, .. } => CryptoError::RegionDenied {
+            worker: dataset_id.to_owned(),
+            region,
+        },
+        other => other,
+    })
 }
 
 async fn wrap_new_version(
     version: KeyVersion,
-    region_keks: &BTreeMap<String, KekRef>,
-    resolved: &BTreeMap<String, Arc<dyn super::KeyProvider>>,
+    kek_ref: &KekRef,
+    provider: &dyn super::KeyProvider,
 ) -> Result<AnalyticsKeyVersion, CryptoError> {
     let dek = Dek::generate();
-    let mut wrapped_deks = BTreeMap::new();
-    let mut kek_refs = BTreeMap::new();
-    for (region, kek_ref) in region_keks {
-        let provider = resolved
-            .get(region)
-            .ok_or_else(|| CryptoError::Unavailable(format!("no provider for {region}")))?;
-        let wrapped = provider.wrap(kek_ref, &dek).await?;
-        wrapped_deks.insert(region.clone(), wrapped.into_bytes());
-        kek_refs.insert(region.clone(), kek_ref.as_str().to_owned());
-    }
+    let wrapped = provider.wrap(kek_ref, &dek).await?;
     Ok(AnalyticsKeyVersion {
         key_version: version.get(),
-        wrapped_deks,
-        kek_refs,
+        wrapped_dek: wrapped.into_bytes(),
+        kek_ref: kek_ref.as_str().to_owned(),
         created_at_ms: crate::wall_ms(),
     })
 }

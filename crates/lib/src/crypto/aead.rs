@@ -96,6 +96,25 @@ impl Aad {
         )
     }
 
+    pub fn analytics_catalog(
+        tenant_id: &str,
+        dataset_id: &str,
+        object_kind: &str,
+        object_id: &str,
+        key_version: KeyVersion,
+    ) -> Self {
+        encode_aad(
+            b"analytics_catalog",
+            &[
+                tenant_id.as_bytes(),
+                dataset_id.as_bytes(),
+                object_kind.as_bytes(),
+                object_id.as_bytes(),
+                &key_version.get().to_be_bytes(),
+            ],
+        )
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
@@ -218,6 +237,11 @@ pub fn decrypt(
         )
         .map_err(|_| CryptoError::Corruption("AEAD authentication failed".into()))?;
     Ok((version, Zeroizing::new(plaintext)))
+}
+
+/// Validates the envelope header and length and returns its [`KeyVersion`] without decrypting.
+pub fn key_version(ciphertext: &[u8]) -> Result<KeyVersion, CryptoError> {
+    parse_header(ciphertext)
 }
 
 /// Validates the envelope header and length and returns its [`KeyVersion`] without decrypting.

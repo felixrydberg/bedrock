@@ -19,7 +19,7 @@ fn main() {
             ".bedrock.analytics.WalEntry.ciphertext",
         ])
         // Ordered maps encode the same bytes on every run, which a replayed seed needs.
-        .btree_map(["."])
+        .btree_map([".", ".bedrock.analytics.CatalogRoot.watermarks"])
         .compile_protos(
             &[
                 "proto/replication.proto",
