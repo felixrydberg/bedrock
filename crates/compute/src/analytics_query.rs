@@ -56,6 +56,19 @@ const MAX_DUCKDB_STDOUT_BYTES: usize = 64 * 1024 * 1024;
 #[cfg(all(unix, not(madsim)))]
 const MAX_DUCKDB_STDERR_BYTES: usize = 64 * 1024;
 
+const FORBIDDEN_SQL_PREFIXES: &[&str] = &[
+    "READ_",
+    "PARQUET_",
+    "DUCKDB_",
+    "PRAGMA_",
+    "SQLITE_",
+    "POSTGRES_",
+    "MYSQL_",
+    "SNIFF_",
+];
+
+const FORBIDDEN_SQL_SUFFIXES: &[&str] = &["_SCAN"];
+
 const FORBIDDEN_SQL_TOKENS: &[&str] = &[
     "PRAGMA",
     "COPY",
@@ -78,19 +91,21 @@ const FORBIDDEN_SQL_TOKENS: &[&str] = &[
     "IMPORT",
     "CHECKPOINT",
     "VACUUM",
-    "READ_CSV",
-    "READ_PARQUET",
-    "READ_JSON",
-    "READ_TEXT",
-    "READ_BLOB",
     "GLOB",
-    "PARQUET_SCAN",
-    "PARQUET_METADATA",
-    "DUCKDB_SETTINGS",
-    "DUCKDB_SECRETS",
+    "QUERY",
+    "QUERY_TABLE",
     "CURRENT_SETTING",
     "GETENV",
+    "WHICH_SECRET",
+    "EXECUTE",
+    "PREPARE",
 ];
+
+fn is_forbidden_sql_token(upper: &str) -> bool {
+    FORBIDDEN_SQL_TOKENS.contains(&upper)
+        || FORBIDDEN_SQL_PREFIXES.iter().any(|p| upper.starts_with(p))
+        || FORBIDDEN_SQL_SUFFIXES.iter().any(|s| upper.ends_with(s))
+}
 
 fn default_max_concurrent_queries() -> usize {
     DEFAULT_MAX_CONCURRENT_QUERIES
@@ -412,7 +427,7 @@ impl CatalogPlanner for GatewayCatalogPlanner {
 /// Object-store seam for reading, writing, and presigning encrypted analytics Parquet objects.
 #[async_trait]
 pub trait ParquetObjectIo: Send + Sync {
-    async fn get_object(&self, s3_path: &str) -> Result<Bytes, Status>;
+    async fn get_object(&self, s3_path: &str, max_bytes: u64) -> Result<Bytes, Status>;
     async fn put_object(&self, s3_path: &str, bytes: Vec<u8>) -> Result<(), Status>;
     async fn presign_get(&self, s3_path: &str, ttl: Duration) -> Result<String, Status>;
 }
@@ -452,7 +467,7 @@ fn scrub_object_store_err(op: &str, err: object_store::Error) -> Status {
 #[cfg(not(madsim))]
 #[async_trait]
 impl ParquetObjectIo for S3ParquetIo {
-    async fn get_object(&self, s3_path: &str) -> Result<Bytes, Status> {
+    async fn get_object(&self, s3_path: &str, max_bytes: u64) -> Result<Bytes, Status> {
         use object_store::ObjectStoreExt;
         validate_s3_path(s3_path)?;
         let path = object_store::path::Path::parse(s3_path)
@@ -462,10 +477,23 @@ impl ParquetObjectIo for S3ParquetIo {
             .get(&path)
             .await
             .map_err(|e| scrub_object_store_err("get_object", e))?;
-        result
+        if result.meta.size > max_bytes {
+            return Err(Status::resource_exhausted(format!(
+                "get_object: object size {} exceeds remaining budget {max_bytes}",
+                result.meta.size
+            )));
+        }
+        let bytes = result
             .bytes()
             .await
-            .map_err(|e| scrub_object_store_err("get_object", e))
+            .map_err(|e| scrub_object_store_err("get_object", e))?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(Status::resource_exhausted(format!(
+                "get_object: object bytes {} exceeds remaining budget {max_bytes}",
+                bytes.len()
+            )));
+        }
+        Ok(bytes)
     }
 
     async fn put_object(&self, s3_path: &str, bytes: Vec<u8>) -> Result<(), Status> {
@@ -538,14 +566,22 @@ impl MemoryParquetIo {
 
 #[async_trait]
 impl ParquetObjectIo for MemoryParquetIo {
-    async fn get_object(&self, s3_path: &str) -> Result<Bytes, Status> {
+    async fn get_object(&self, s3_path: &str, max_bytes: u64) -> Result<Bytes, Status> {
         validate_s3_path(s3_path)?;
-        self.objects
+        let bytes = self
+            .objects
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(s3_path)
             .cloned()
-            .ok_or_else(|| Status::not_found("object not found"))
+            .ok_or_else(|| Status::not_found("object not found"))?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(Status::resource_exhausted(format!(
+                "get_object: object size {} exceeds remaining budget {max_bytes}",
+                bytes.len()
+            )));
+        }
+        Ok(bytes)
     }
 
     async fn put_object(&self, s3_path: &str, bytes: Vec<u8>) -> Result<(), Status> {
@@ -805,12 +841,54 @@ fn build_duckdb_script(
     // Lock DuckDB configuration BEFORE user SQL runs.
     let _ = writeln!(script, "SET lock_configuration = true;");
     let fetch_limit = u64::from(exec.max_rows).saturating_add(1);
+    // Emit a newline before `)` so a trailing `-- comment` cannot swallow `) LIMIT ...`.
     let _ = writeln!(
         script,
-        "SELECT * FROM ({}) LIMIT {fetch_limit};",
+        "SELECT * FROM ({}\n) LIMIT {fetch_limit};",
         exec.validated_sql
     );
     Ok(script)
+}
+
+/// JSON object wrapper preserving wire key order without enabling `serde_json/preserve_order`.
+struct OrderedRow(Vec<(String, Value)>);
+
+impl<'de> serde::Deserialize<'de> for OrderedRow {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OrderedRowVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for OrderedRowVisitor {
+            type Value = OrderedRow;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut fields = Vec::new();
+                while let Some((key, value)) = map.next_entry::<String, Value>()? {
+                    fields.push((key, value));
+                }
+                Ok(OrderedRow(fields))
+            }
+        }
+
+        deserializer.deserialize_map(OrderedRowVisitor)
+    }
+}
+
+impl serde::Serialize for OrderedRow {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (key, value) in &self.0 {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
 }
 
 #[cfg(all(unix, not(madsim)))]
@@ -826,28 +904,20 @@ fn parse_duckdb_json(stdout: &[u8], max_rows: u32) -> Result<QueryResult, Status
         });
     }
     // `PRAGMA add_parquet_key` emits empty `[]` JSON arrays before the final query's result array.
-    let mut last_value = None;
-    for item in serde_json::Deserializer::from_str(trimmed).into_iter::<Value>() {
-        let value =
+    let mut last_rows: Option<Vec<OrderedRow>> = None;
+    for item in serde_json::Deserializer::from_str(trimmed).into_iter::<Vec<OrderedRow>>() {
+        let rows =
             item.map_err(|e| Status::internal(format!("duckdb emitted invalid JSON: {e}")))?;
-        last_value = Some(value);
+        last_rows = Some(rows);
     }
-    let rows = match last_value {
-        None => Vec::new(),
-        Some(Value::Array(rows)) => rows,
-        Some(_) => {
-            return Err(Status::internal("duckdb emitted non-array JSON output"));
-        }
-    };
+    let rows = last_rows.unwrap_or_default();
     let limit = max_rows as usize;
     let truncated = rows.len() > limit;
     let mut columns = Vec::new();
     let mut rows_json = Vec::with_capacity(rows.len().min(limit));
     for (idx, row) in rows.into_iter().take(limit).enumerate() {
-        if idx == 0
-            && let Value::Object(ref map) = row
-        {
-            columns.extend(map.keys().cloned());
+        if idx == 0 {
+            columns.extend(row.0.iter().map(|(k, _)| k.clone()));
         }
         let encoded = serde_json::to_string(&row)
             .map_err(|e| Status::internal(format!("row serialization failed: {e}")))?;
@@ -858,6 +928,25 @@ fn parse_duckdb_json(stdout: &[u8], max_rows: u32) -> Result<QueryResult, Status
         rows_json,
         truncated,
     })
+}
+
+#[cfg(all(unix, not(madsim)))]
+#[allow(clippy::disallowed_methods)] // Resolves executable path against parent PATH before env_clear().
+fn resolve_executable(bin: &str) -> std::path::PathBuf {
+    use std::path::{Path, PathBuf};
+    let path = Path::new(bin);
+    if path.is_absolute() || bin.contains('/') {
+        return path.to_path_buf();
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(bin);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from(bin)
 }
 
 #[cfg(all(unix, not(madsim)))]
@@ -884,8 +973,12 @@ impl QueryEngine for DuckDbSubprocessEngine {
         let max_rows = exec.max_rows;
         let timeout = exec.timeout;
 
+        let duckdb_path = resolve_executable(&self.duckdb_bin);
         let run = async {
-            let mut cmd = tokio::process::Command::new(&self.duckdb_bin);
+            let mut cmd = tokio::process::Command::new(&duckdb_path);
+            // Cannot pass `-safe` here because it locks configuration at startup before
+            // `SET memory_limit`, `LOAD httpfs`, and `SET disabled_optimizers` run on stdin;
+            // we emit `SET lock_configuration = true;` explicitly before user SQL instead.
             cmd.arg(":memory:")
                 .arg("-json")
                 .arg("-bail")
@@ -989,7 +1082,7 @@ impl QueryEngine for InMemoryQueryEngine {
                     file.key_version
                 ))
             })?;
-            let raw = self.io.get_object(&file.s3_path).await?;
+            let raw = self.io.get_object(&file.s3_path, u64::MAX).await?;
             let batch = read_encrypted_parquet(raw, file.table, key, Some(&file.file_id))
                 .map_err(crypto_to_status)?;
             merge_batch(&mut tables, batch)?;
@@ -1038,7 +1131,7 @@ impl QueryEngine for InMemoryQueryEngine {
 
         let mut rows_json = Vec::with_capacity(rows.len().min(effective_limit));
         for (_, row_map) in rows.into_iter().take(effective_limit) {
-            let mut out = Map::new();
+            let mut out = Vec::with_capacity(selected_cols.len());
             for (src, alias) in &selected_cols {
                 let val = row_map.get(src).cloned().ok_or_else(|| {
                     Status::invalid_argument(format!(
@@ -1046,9 +1139,9 @@ impl QueryEngine for InMemoryQueryEngine {
                         plan.table.as_str()
                     ))
                 })?;
-                out.insert(alias.clone(), val);
+                out.push((alias.clone(), val));
             }
-            let encoded = serde_json::to_string(&Value::Object(out))
+            let encoded = serde_json::to_string(&OrderedRow(out))
                 .map_err(|e| Status::internal(format!("row serialization failed: {e}")))?;
             rows_json.push(encoded);
         }
@@ -1412,7 +1505,24 @@ pub fn validate_memory_limit(raw: &str) -> Result<(), Status> {
     Ok(())
 }
 
-/// Validates that `sql` is a single read-only `SELECT` or `WITH` query with no forbidden statements or functions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SqlToken {
+    Word(String),
+    DoubleQuoted(String),
+    StringLiteral,
+}
+
+impl SqlToken {
+    fn ident_text(&self) -> Option<&str> {
+        match self {
+            Self::Word(s) | Self::DoubleQuoted(s) => Some(s.as_str()),
+            Self::StringLiteral => None,
+        }
+    }
+}
+
+/// Validates that `sql` is a single read-only `SELECT` or `WITH` query with no forbidden statements,
+/// CLI dot-commands, dollar-quoting, replacement scans, or dangerous functions.
 pub fn validate_read_only_sql(sql: &str) -> Result<String, Status> {
     if sql.len() > MAX_SQL_BYTES {
         return Err(Status::invalid_argument(format!(
@@ -1423,8 +1533,10 @@ pub fn validate_read_only_sql(sql: &str) -> Result<String, Status> {
         return Err(Status::invalid_argument("SQL must not contain NUL bytes"));
     }
     let tokens = scan_sql_tokens(sql)?;
-    let Some(first) = tokens.first() else {
-        return Err(Status::invalid_argument("SQL must not be empty"));
+    let Some(SqlToken::Word(first)) = tokens.first() else {
+        return Err(Status::invalid_argument(
+            "SQL must start with SELECT or WITH",
+        ));
     };
     let first_upper = first.to_ascii_uppercase();
     if first_upper != "SELECT" && first_upper != "WITH" {
@@ -1432,30 +1544,58 @@ pub fn validate_read_only_sql(sql: &str) -> Result<String, Status> {
             "SQL must start with SELECT or WITH",
         ));
     }
-    for tok in &tokens {
-        let upper = tok.to_ascii_uppercase();
-        if FORBIDDEN_SQL_TOKENS.contains(&upper.as_str()) {
+    for (idx, tok) in tokens.iter().enumerate() {
+        let Some(ident) = tok.ident_text() else {
+            continue;
+        };
+        let upper = ident.to_ascii_uppercase();
+        if is_forbidden_sql_token(&upper) {
             return Err(Status::invalid_argument(format!(
                 "forbidden SQL token {upper}"
             )));
+        }
+        if matches!(tok, SqlToken::Word(_))
+            && matches!(upper.as_str(), "FROM" | "JOIN")
+            && matches!(tokens.get(idx + 1), Some(SqlToken::StringLiteral))
+        {
+            return Err(Status::invalid_argument(
+                "string literal table sources are not permitted",
+            ));
         }
     }
     Ok(sql.trim().to_owned())
 }
 
-/// Token-aware scanner extracting unquoted words and double-quoted identifiers while rejecting
-/// unterminated quotes/comments and semicolons outside single-quoted string literals.
-fn scan_sql_tokens(sql: &str) -> Result<Vec<String>, Status> {
+/// Token-aware scanner extracting unquoted words, double-quoted identifiers, and string literal
+/// markers while rejecting unterminated quotes/comments, semicolons, dollar signs, `E'...'` escape
+/// strings, and lines starting with CLI dot-commands outside single-quoted strings and comments.
+fn scan_sql_tokens(sql: &str) -> Result<Vec<SqlToken>, Status> {
     let bytes = sql.as_bytes();
     let mut i = 0usize;
+    let mut line_start = true;
     let mut tokens = Vec::new();
     while i < bytes.len() {
         let b = bytes[i];
         match b {
+            b'\n' | b'\r' => {
+                line_start = true;
+                i += 1;
+            }
             b if b.is_ascii_whitespace() => {
                 i += 1;
             }
+            b'.' if line_start => {
+                return Err(Status::invalid_argument(
+                    "CLI dot-commands are not permitted in analytics queries",
+                ));
+            }
+            b'$' => {
+                return Err(Status::invalid_argument(
+                    "dollar characters are not permitted outside string literals",
+                ));
+            }
             b'\'' => {
+                line_start = false;
                 i += 1;
                 let mut closed = false;
                 while i < bytes.len() {
@@ -1474,8 +1614,10 @@ fn scan_sql_tokens(sql: &str) -> Result<Vec<String>, Status> {
                 if !closed {
                     return Err(Status::invalid_argument("unterminated string literal"));
                 }
+                tokens.push(SqlToken::StringLiteral);
             }
             b'"' => {
+                line_start = false;
                 i += 1;
                 let mut ident = String::new();
                 let mut closed = false;
@@ -1503,7 +1645,7 @@ fn scan_sql_tokens(sql: &str) -> Result<Vec<String>, Status> {
                     return Err(Status::invalid_argument("unterminated quoted identifier"));
                 }
                 if !ident.is_empty() {
-                    tokens.push(ident);
+                    tokens.push(SqlToken::DoubleQuoted(ident));
                 }
             }
             b'-' if bytes.get(i + 1) == Some(&b'-') => {
@@ -1536,14 +1678,22 @@ fn scan_sql_tokens(sql: &str) -> Result<Vec<String>, Status> {
                 ));
             }
             b if b.is_ascii_alphabetic() || b == b'_' => {
+                line_start = false;
                 let start = i;
                 i += 1;
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
-                tokens.push(sql[start..i].to_owned());
+                let word = &sql[start..i];
+                if word.eq_ignore_ascii_case("E") && bytes.get(i) == Some(&b'\'') {
+                    return Err(Status::invalid_argument(
+                        "escape string literals (E'...') are not permitted",
+                    ));
+                }
+                tokens.push(SqlToken::Word(word.to_owned()));
             }
             _ => {
+                line_start = false;
                 let ch = sql[i..]
                     .chars()
                     .next()
@@ -1567,7 +1717,9 @@ pub fn detect_referenced_tables(sql: &str) -> Vec<TableKind> {
     };
     let mut found = BTreeSet::new();
     for tok in tokens {
-        if let Some(table) = TableKind::parse(&tok.to_ascii_lowercase()) {
+        if let Some(ident) = tok.ident_text()
+            && let Some(table) = TableKind::parse(&ident.to_ascii_lowercase())
+        {
             found.insert(table);
         }
     }
@@ -1969,14 +2121,15 @@ impl AnalyticsQueryService {
             .load_dataset_for_region(&req.dataset_id, &req.owner, 0)
             .await?;
 
-        let _permit = self.compact_sem.try_acquire().map_err(|_| {
+        let permit = self.compact_sem.clone().try_acquire_owned().map_err(|_| {
             Status::resource_exhausted("analytics compaction concurrency limit reached")
         })?;
 
         let mut input_keys: BTreeMap<u32, DerivedKey> = BTreeMap::new();
-        let mut merged: Option<RowBatch> = None;
+        let mut fetched_inputs: Vec<(String, u32, Bytes)> =
+            Vec::with_capacity(req.input_files.len());
         let mut fetched_bytes = 0u64;
-        for input in &req.input_files {
+        for input in req.input_files {
             if let std::collections::btree_map::Entry::Vacant(entry) =
                 input_keys.entry(input.key_version)
             {
@@ -1986,35 +2139,19 @@ impl AnalyticsQueryService {
                     .await?;
                 entry.insert(derived);
             }
-            let key = input_keys
-                .get(&input.key_version)
-                .ok_or_else(|| Status::internal("missing resolved compaction input key"))?;
-            let raw = self.io.get_object(&input.s3_path).await?;
+            let remaining = self
+                .config
+                .max_compaction_bytes
+                .saturating_sub(fetched_bytes);
+            let raw = self.io.get_object(&input.s3_path, remaining).await?;
             fetched_bytes = fetched_bytes.saturating_add(raw.len() as u64);
             if fetched_bytes > self.config.max_compaction_bytes {
                 return Err(Status::resource_exhausted(
                     "fetched compaction bytes exceed limit",
                 ));
             }
-            let batch =
-                read_encrypted_parquet(raw, table, key, Some(&input.file_id)).map_err(|err| {
-                    self.keys.record_aead_failure(&err);
-                    crypto_to_status(err)
-                })?;
-            match &mut merged {
-                None => merged = Some(batch),
-                Some(dst) => append_batch(dst, batch)?,
-            }
+            fetched_inputs.push((input.file_id, input.key_version, raw));
         }
-        drop(input_keys);
-
-        let Some(mut merged) = merged else {
-            return Err(Status::invalid_argument("no compaction inputs"));
-        };
-        if merged.is_empty() {
-            return Err(Status::data_loss("compaction inputs produced zero rows"));
-        }
-        merged.sort_by_timestamp();
 
         let target_ver = if req.key_version == 0 {
             None
@@ -2026,14 +2163,56 @@ impl AnalyticsQueryService {
             .await?;
 
         let new_file_id = bedrock_lib::uuidv7();
-        let (parquet_bytes, stats) =
-            write_encrypted_parquet(&merged, &out_key, &new_file_id).map_err(crypto_to_status)?;
-        let s3_path = object_path(
-            &dataset.tenant,
-            &req.dataset_id,
-            stats.min_ts_ns,
-            &new_file_id,
-        )?;
+        let tenant = dataset.tenant;
+        let dataset_id = req.dataset_id;
+        let compact_work = bedrock_lib::blocking(move || {
+            // Keep the semaphore permit alive inside the blocking pool even if the RPC future is dropped.
+            let held_permit = permit;
+            let mut merged: Option<RowBatch> = None;
+            for (file_id, key_version, raw) in fetched_inputs {
+                let key = input_keys.get(&key_version).ok_or_else(|| {
+                    (
+                        None,
+                        Status::internal("missing resolved compaction input key"),
+                    )
+                })?;
+                let batch = read_encrypted_parquet(raw, table, key, Some(&file_id))
+                    .map_err(|err| (Some(err), Status::internal("decode failed")))?;
+                match &mut merged {
+                    None => merged = Some(batch),
+                    Some(dst) => append_batch(dst, batch).map_err(|s| (None, s))?,
+                }
+            }
+            drop(input_keys);
+
+            let Some(mut merged) = merged else {
+                return Err((None, Status::invalid_argument("no compaction inputs")));
+            };
+            if merged.is_empty() {
+                return Err((
+                    None,
+                    Status::data_loss("compaction inputs produced zero rows"),
+                ));
+            }
+            merged.sort_by_timestamp();
+
+            let (parquet_bytes, stats) = write_encrypted_parquet(&merged, &out_key, &new_file_id)
+                .map_err(|err| (None, crypto_to_status(err)))?;
+            let s3_path = object_path(&tenant, &dataset_id, stats.min_ts_ns, &new_file_id)
+                .map_err(|s| (None, s))?;
+            Ok((held_permit, new_file_id, parquet_bytes, stats, s3_path))
+        })
+        .await
+        .map_err(|_| Status::internal("compaction blocking task panicked"))?;
+
+        let (_permit, new_file_id, parquet_bytes, stats, s3_path) = match compact_work {
+            Ok(out) => out,
+            Err((Some(crypto_err), _)) => {
+                self.keys.record_aead_failure(&crypto_err);
+                return Err(crypto_to_status(crypto_err));
+            }
+            Err((None, status)) => return Err(status),
+        };
         let byte_size = parquet_bytes.len() as u64;
         self.io.put_object(&s3_path, parquet_bytes).await?;
 

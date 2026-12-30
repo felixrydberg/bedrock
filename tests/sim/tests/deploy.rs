@@ -262,6 +262,7 @@ fn compute() -> NodeHandle {
                 workerd: None,
                 compiled: None,
                 crypto: bedrock_lib::crypto::CryptoConfig::from_providers(providers.clone()),
+                analytics: None,
                 tenant_resolver: None,
             },
             Arc::new(executor),

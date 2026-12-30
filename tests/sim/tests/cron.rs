@@ -229,6 +229,7 @@ fn compute(
                 workerd: None,
                 compiled: None,
                 crypto: bedrock_lib::crypto::CryptoConfig::from_providers(providers.clone()),
+                analytics: None,
                 tenant_resolver: None,
             },
             workers(log.clone()),

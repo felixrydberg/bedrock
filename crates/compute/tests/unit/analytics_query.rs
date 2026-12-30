@@ -69,6 +69,7 @@ struct TestEnv {
     datasets: Arc<FakeDatasets>,
     planner: Arc<FakePlanner>,
     io: Arc<MemoryParquetIo>,
+    keys: Arc<AnalyticsKeyResolver>,
     tenants: Arc<Mutex<BTreeMap<(String, String), TenantKeyRecord>>>,
     deks: BTreeMap<u32, Dek>,
     service: AnalyticsQueryService,
@@ -150,7 +151,7 @@ async fn setup_env(config: AnalyticsQueryConfig) -> TestEnv {
         datasets.clone(),
         planner.clone(),
         io.clone(),
-        keys,
+        keys.clone(),
         engine,
     );
 
@@ -165,6 +166,7 @@ async fn setup_env(config: AnalyticsQueryConfig) -> TestEnv {
         datasets,
         planner,
         io,
+        keys,
         tenants,
         deks,
         service,
@@ -269,19 +271,41 @@ fn sql_validator_enforces_read_only_safety() {
         "COPY events TO '/tmp/out.csv'",
         "SELECT * FROM read_parquet('/etc/passwd')",
         "SELECT * FROM read_csv('/etc/passwd')",
+        "SELECT * FROM read_csv_auto('/etc/passwd')",
         "SELECT * FROM read_json('/etc/passwd')",
         "SELECT * FROM read_text('/etc/passwd')",
         "SELECT * FROM read_blob('/etc/passwd')",
         "SELECT * FROM glob('/*')",
         "SELECT * FROM parquet_scan('a.parquet')",
         "SELECT * FROM parquet_metadata('a.parquet')",
+        "SELECT * FROM sqlite_scan('a.db', 't')",
+        "SELECT * FROM postgres_scan('dbname=x', 'public', 't')",
+        "SELECT * FROM mysql_scan('db', 't')",
+        "SELECT * FROM sniff_csv('/etc/passwd')",
+        "SELECT * FROM custom_scan('x')",
+        "SELECT * FROM query('SELECT 1')",
+        "SELECT * FROM query_table('events')",
         "SELECT * FROM duckdb_settings()",
         "SELECT * FROM duckdb_secrets()",
+        "SELECT * FROM pragma_version()",
+        "SELECT which_secret('http://x', 's3')",
         "SELECT current_setting('memory_limit')",
         "SELECT getenv('AWS_SECRET_ACCESS_KEY')",
         "SELECT /* hidden */ DROP TABLE events",
         "/* nested /* comment */ */ DELETE FROM events",
         "SELECT * FROM \"read_parquet\"('/etc/passwd')",
+        "SELECT * FROM 'http://169.254.169.254/latest/meta-data/'",
+        "SELECT * FROM ('http://169.254.169.254/latest/meta-data/')",
+        "SELECT * FROM events JOIN 'http://169.254.169.254/' ON true",
+        "SELECT $$');\n.shell id\n--$$",
+        "SELECT $tag$');\n.shell id\n--$tag$",
+        "SELECT E'\\x27); .shell id'",
+        "SELECT 1\n.shell id",
+        "SELECT 1\n  .system id",
+        "/* ok */\n.read /etc/passwd",
+        "\"SELECT\" 1",
+        "EXECUTE stmt",
+        "PREPARE stmt AS SELECT 1",
         "SELECT 'unterminated",
         "SELECT \"unterminated",
         "SELECT /* unterminated",
@@ -759,7 +783,8 @@ async fn duckdb_subprocess_decrypts_over_http_and_locks_filesystem() {
     );
 
     let exec = QueryExecution {
-        validated_sql: "SELECT event_name, value FROM events ORDER BY timestamp ASC".into(),
+        validated_sql:
+            "SELECT value, event_name FROM events ORDER BY timestamp ASC -- trailing comment".into(),
         files: vec![
             QueryFile {
                 file_id: f1.file_id.clone(),
@@ -786,11 +811,11 @@ async fn duckdb_subprocess_decrypts_over_http_and_locks_filesystem() {
 
     let result = engine.execute(exec).await.unwrap();
     assert!(!result.truncated);
-    assert_eq!(result.columns, vec!["event_name", "value"]);
+    assert_eq!(result.columns, vec!["value", "event_name"]);
     assert_eq!(result.rows_json.len(), 3);
-    assert!(result.rows_json[0].contains("alpha"));
-    assert!(result.rows_json[1].contains("beta"));
-    assert!(result.rows_json[2].contains("gamma"));
+    assert!(result.rows_json[0].starts_with("{\"value\":10.5,\"event_name\":\"alpha\""));
+    assert!(result.rows_json[1].starts_with("{\"value\":20.5,\"event_name\":\"beta\""));
+    assert!(result.rows_json[2].starts_with("{\"value\":30.5,\"event_name\":\"gamma\""));
 
     // Verify local filesystem access is blocked even when bypassing SQL validator directly.
     let escape_exec = QueryExecution {
@@ -805,9 +830,9 @@ async fn duckdb_subprocess_decrypts_over_http_and_locks_filesystem() {
     };
     assert!(engine.execute(escape_exec).await.is_err());
 
-    // Verify config tampering is blocked by `lock_configuration = true`.
+    // Verify config tampering is blocked by `lock_configuration = true` using a reversible setting.
     let tamper_exec = QueryExecution {
-        validated_sql: "SELECT 1); SET disabled_filesystems = ''; --".into(),
+        validated_sql: "SELECT 1); SET threads = 64; --".into(),
         files: Vec::new(),
         keys: BTreeMap::new(),
         max_rows: 10,
@@ -816,7 +841,129 @@ async fn duckdb_subprocess_decrypts_over_http_and_locks_filesystem() {
         memory_limit: "256MB".into(),
         threads: 1,
     };
-    assert!(engine.execute(tamper_exec).await.is_err());
+    let tamper_err = engine.execute(tamper_exec).await.unwrap_err();
+    assert!(
+        tamper_err
+            .message()
+            .to_ascii_lowercase()
+            .contains("lock_configuration")
+            || tamper_err
+                .message()
+                .to_ascii_lowercase()
+                .contains("cannot change")
+            || tamper_err.message().to_ascii_lowercase().contains("locked"),
+        "expected lock_configuration error, got: {}",
+        tamper_err.message()
+    );
 
     server.abort();
+}
+
+#[tokio::test]
+async fn query_preserves_projection_order_and_trailing_comment() {
+    let env = setup_env(AnalyticsQueryConfig::default()).await;
+    let base_ts = 1_767_225_600_000_000_000i64;
+    let f1 = write_events_file(
+        &env,
+        "proj-1",
+        1,
+        vec![event_row(base_ts + 10, 100, "alpha", 1.5)],
+    );
+    env.planner
+        .files
+        .lock()
+        .unwrap()
+        .insert(TableKind::Events, vec![f1]);
+
+    let resp = env
+        .service
+        .query(Request::new(QueryRequest {
+            dataset_id: env.dataset_id.clone(),
+            owner: env.tenant.clone(),
+            sql: "SELECT value, event_name FROM events ORDER BY timestamp ASC -- keep order".into(),
+            max_rows: 10,
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(resp.columns, vec!["value", "event_name"]);
+    assert_eq!(
+        resp.rows_json,
+        vec![r#"{"value":1.5,"event_name":"alpha"}"#]
+    );
+}
+
+#[tokio::test]
+async fn compact_passes_remaining_byte_budget_and_rejects_oversized_object() {
+    struct RecordingIo {
+        inner: Arc<MemoryParquetIo>,
+        seen_limits: Mutex<Vec<u64>>,
+    }
+
+    #[async_trait]
+    impl ParquetObjectIo for RecordingIo {
+        async fn get_object(&self, s3_path: &str, max_bytes: u64) -> Result<Bytes, Status> {
+            self.seen_limits.lock().unwrap().push(max_bytes);
+            self.inner.get_object(s3_path, max_bytes).await
+        }
+        async fn put_object(&self, s3_path: &str, bytes: Vec<u8>) -> Result<(), Status> {
+            self.inner.put_object(s3_path, bytes).await
+        }
+        async fn presign_get(&self, s3_path: &str, ttl: Duration) -> Result<String, Status> {
+            self.inner.presign_get(s3_path, ttl).await
+        }
+    }
+
+    let env = setup_env(AnalyticsQueryConfig {
+        max_compaction_bytes: 100,
+        ..Default::default()
+    })
+    .await;
+    let f1 = write_events_file(
+        &env,
+        "oversized",
+        1,
+        vec![event_row(1_767_225_600_000_000_000, 100, "big", 1.0)],
+    );
+    assert!(f1.byte_size > 100);
+
+    let rec_io = Arc::new(RecordingIo {
+        inner: env.io.clone(),
+        seen_limits: Mutex::new(Vec::new()),
+    });
+    let svc = AnalyticsQueryService::new(
+        AnalyticsQueryConfig {
+            max_compaction_bytes: 100,
+            ..Default::default()
+        },
+        &env.region,
+        env.datasets.clone(),
+        env.planner.clone(),
+        rec_io.clone(),
+        env.keys.clone(),
+        Arc::new(InMemoryQueryEngine::new(rec_io.clone())),
+    );
+
+    // Lie about byte_size in request (claim 10 bytes < 100 budget).
+    let err = svc
+        .compact(Request::new(CompactRequest {
+            dataset_id: env.dataset_id.clone(),
+            owner: env.tenant.clone(),
+            table: TableKind::Events.to_proto() as i32,
+            target_tier: 1,
+            input_files: vec![CompactFileInput {
+                file_id: f1.file_id,
+                s3_path: f1.s3_path,
+                key_version: 1,
+                byte_size: 10,
+            }],
+            output_dt: "2026-01-01".into(),
+            output_hr: 0,
+            key_version: 0,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::ResourceExhausted);
+    assert_eq!(*rec_io.seen_limits.lock().unwrap(), vec![100]);
 }
