@@ -20,12 +20,13 @@ use bedrock_lib::crypto::secrets::{
 };
 use bedrock_lib::crypto::sim::SimKeyProvider;
 use bedrock_lib::crypto::{CryptoError, Dek, KekRef, KeyProvider, KeyState, KeyVersion};
-use bedrock_lib::datasets::capabilities::QUICKSILVER;
+use bedrock_lib::datasets::capabilities::{COMPUTE, QUICKSILVER};
 use bedrock_lib::deploy::{self, Deployment, SecretMap, Settings, WorkerSecretsBundle};
 use bedrock_lib::replication::pb;
 use bedrock_lib::replication::writer::{Persistence, Writer};
 use bedrock_lib::storage::sim::MemoryFactory;
 use bedrock_lib::transport::Peers;
+use bedrock_lib::volume;
 use prost::Message;
 use sha2::{Digest, Sha256};
 use tokio_stream::Stream;
@@ -1778,4 +1779,158 @@ async fn delete_worker_batches_secret_tombstones_and_resumes_on_retry() {
         sizes.iter().all(|&size| size <= 60),
         "tombstone batch exceeded 60-byte cap: {sizes:?}"
     );
+}
+
+/// A Compute host on which every start succeeds, during which `replace` becomes the Worker's secret bundle.
+struct TestStarter {
+    bulks: TestBulks,
+    replace: Arc<Mutex<Option<WorkerSecretsBundle>>>,
+}
+
+#[tonic::async_trait]
+impl volume::workers_server::Workers for TestStarter {
+    async fn invoke(
+        &self,
+        _: Request<volume::WorkerRequest>,
+    ) -> Result<Response<volume::WorkerReply>, Status> {
+        Err(Status::unimplemented("starts only"))
+    }
+
+    async fn start(
+        &self,
+        _: Request<volume::StartRequest>,
+    ) -> Result<Response<volume::StartReply>, Status> {
+        let replace = self.replace.lock().unwrap().take();
+        if let Some(bundle) = replace {
+            commit_bundle(&self.bulks, &bundle).await;
+        }
+        Ok(Response::new(volume::StartReply::default()))
+    }
+}
+
+async fn commit_bundle(bulks: &TestBulks, bundle: &WorkerSecretsBundle) {
+    let key = deploy::secrets_key(&bundle.worker_id, bundle.version).unwrap();
+    let changes = vec![(key, Some(bundle.encode_to_vec()))];
+    bulks
+        .commit(QUICKSILVER, deploy::NAMESPACE, changes, None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn activation_refuses_secrets_replaced_since_the_start_but_not_rewrapped_ones() {
+    let cluster = setup_cluster().await;
+    let replace = Arc::new(Mutex::new(None));
+    let compute = serve(tonic::transport::Server::builder().add_service(
+        volume::workers_server::WorkersServer::new(TestStarter {
+            bulks: cluster.bulks.clone(),
+            replace: replace.clone(),
+        }),
+    ))
+    .await;
+    let holder = serve(tonic::transport::Server::builder().add_service(
+        pb::reads_server::ReadsServer::new(TestHolder {
+            state: cluster.state.clone(),
+        }),
+    ))
+    .await;
+    let mut table = routes_reply(&holder);
+    let member = pb::Member {
+        node_id: "compute-1".into(),
+        service: COMPUTE.into(),
+        cell: "c1".into(),
+        address: compute,
+        datasets: vec![COMPUTE.into()],
+        ..Default::default()
+    };
+    table.entries.push(pb::StateEntry {
+        key: b"compute-1".to_vec(),
+        value: member.encode_to_vec(),
+    });
+    let relay = serve(
+        tonic::transport::Server::builder()
+            .add_service(pb::relay_server::RelayServer::new(TestRelay { table })),
+    )
+    .await;
+    let admin = Admin::new();
+    let deployer = deploy::Deployer {
+        client: Client::new(
+            &admin,
+            Arc::new(Peers::new(&admin)),
+            vec![relay],
+            String::new(),
+        ),
+        publisher: cdn::Publisher {
+            origin: Arc::new(cdn::S3::new(
+                Arc::new(object_store::memory::InMemory::new()),
+                None,
+            )),
+            bulks: Arc::new(cluster.bulks.clone()),
+            bulk_max_bytes: 1 << 20,
+        },
+    };
+
+    let bundle = WorkerSecretsBundle {
+        tenant_id: "t1".into(),
+        worker_id: "w1".into(),
+        version: 1,
+        ciphertext: vec![1; 40],
+        wrapped_deks: BTreeMap::from([("eu".into(), vec![2])]),
+        kek_refs: BTreeMap::from([("eu".into(), "sim://eu/kek".into())]),
+        home_region: "eu".into(),
+        pinned: false,
+        created_at_ms: 1,
+    };
+    commit_bundle(&cluster.bulks, &bundle).await;
+    let deployment = Deployment {
+        worker_id: "w1".into(),
+        state: deploy::State::Live as i32,
+        owner: "t1".into(),
+        bundle: vec![7; 32],
+        settings: Settings {
+            secrets_version: 1,
+            ..Default::default()
+        }
+        .encode_to_vec(),
+        ..Default::default()
+    };
+    let record = vec![(
+        deploy::deployment_key("d1").unwrap(),
+        Some(deployment.encode_to_vec()),
+    )];
+    cluster
+        .bulks
+        .commit(QUICKSILVER, deploy::NAMESPACE, record, None)
+        .await
+        .unwrap();
+    let active = || {
+        let state = cluster.state.lock().unwrap();
+        state
+            .entries
+            .get(&deploy::active_key("w1").unwrap())
+            .cloned()
+    };
+
+    // `delete_worker` and another publish of the same version, while the Worker starts.
+    let replaced = WorkerSecretsBundle {
+        ciphertext: vec![3; 40],
+        ..bundle
+    };
+    *replace.lock().unwrap() = Some(replaced.clone());
+    let refused = deployer.activate("w1", "d1").await;
+    assert!(
+        matches!(&refused, Err(cdn::Error::Unavailable(reason)) if reason.contains("were replaced")),
+        "{refused:?}"
+    );
+    assert_eq!(active(), None);
+
+    // A KEK re-wrap keeps the ciphertext.
+    let rewrapped = WorkerSecretsBundle {
+        wrapped_deks: BTreeMap::from([("eu".into(), vec![4])]),
+        ..replaced
+    };
+    *replace.lock().unwrap() = Some(rewrapped);
+    deployer.activate("w1", "d1").await.unwrap();
+    assert!(replace.lock().unwrap().is_none());
+    assert_eq!(active(), Some(b"d1".to_vec()));
 }

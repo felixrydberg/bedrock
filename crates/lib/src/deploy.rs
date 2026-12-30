@@ -984,14 +984,16 @@ impl Deployer {
 
     /// [`Deployer::activate`]. The Worker is started, and then a cron actor armed, only once a plan confirmed at the
     /// namespace's head needs it, so a refused activation does neither. After each it plans again: the deployment may
-    /// have been deleted meanwhile, or `delete_worker` may have taken the actor, and then it arms another.
+    /// have been deleted meanwhile, or `delete_worker` may have taken the actor, and then it arms another. Secrets
+    /// replaced since the start, by `delete_worker` and a new publish of their version, fail it as unavailable.
     async fn commit_active(&self, worker_id: &str, deployment_id: &str) -> Result<u64, Error> {
         let base_keys = [
             deployment_key(deployment_id)?,
             active_key(worker_id)?,
             cron_key(worker_id)?,
         ];
-        let mut started = false;
+        // The ciphertext of the secret bundle the Worker was started with, empty without one. A re-wrap keeps it.
+        let mut started: Option<Vec<u8>> = None;
         let mut armed: Option<String> = None;
         let mut checked_cron_actor: Option<String> = None;
         let mut checked_secrets_version: Option<u64> = None;
@@ -1014,11 +1016,12 @@ impl Deployer {
                 })
                 .transpose()?;
 
-            let (mut unstarted, mut unarmed, mut actor) = (false, None, None);
+            let (mut unstarted, mut unarmed, mut actor) = (None, None, None);
             let mut expand_to: Option<(Option<String>, Option<u64>)> = None;
             let revision = self
                 .transact(&keys, |found| {
-                    (unstarted, unarmed, actor, expand_to) = (false, None, None, None);
+                    (unstarted, unarmed, actor, expand_to) = (None, None, None, None);
+                    let mut secrets = Vec::new();
                     let record = match decode(found[0].clone()).map_err(unavailable)? {
                         Some(record) if record.worker_id != worker_id => {
                             return Err(Error::Invalid(format!(
@@ -1092,6 +1095,7 @@ impl Deployer {
                                         )));
                                     }
                                 }
+                                secrets = bundle.ciphertext;
                             }
                             _ => {
                                 expand_to = Some((
@@ -1103,9 +1107,17 @@ impl Deployer {
                         }
                     }
                     let cron = cron_actor(found[2].as_deref(), &settings, armed.as_deref())?;
-                    if !started && record.bundle().is_some() {
-                        unstarted = true;
-                        return Ok(Vec::new());
+                    match &started {
+                        None if record.bundle().is_some() => {
+                            unstarted = Some(secrets);
+                            return Ok(Vec::new());
+                        }
+                        Some(tested) if *tested != secrets => {
+                            return Err(Error::Unavailable(format!(
+                                "the secrets of Worker {worker_id} were replaced while deployment {deployment_id} started"
+                            )));
+                        }
+                        _ => {}
                     }
                     let mut changes = Vec::new();
                     match cron {
@@ -1169,9 +1181,9 @@ impl Deployer {
                 expansions += 1;
                 continue;
             }
-            if unstarted {
+            if let Some(secrets) = unstarted {
                 self.start(worker_id, deployment_id, revision).await?;
-                started = true;
+                started = Some(secrets);
                 continue;
             }
             let Some((recorded, region, owner)) = unarmed else {

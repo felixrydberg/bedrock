@@ -259,14 +259,21 @@ data and do not vote. For the local stack, run `docker compose -f deploy/local/c
 
 ### Compute hosts: core dumps
 
-`bedrock-compute` starts workerd with `RLIMIT_CORE` 0, so the kernel writes no core file of a process that holds a
-tenant's memory. The kernel ignores that limit when `kernel.core_pattern` starts with `|`, and pipes the dump to that
-program (`core(5)`). On every compute host, do one of:
+This covers both processes on a compute host: `bedrock-compute`, which holds tenant keys and plaintext, and the workerd
+processes it starts. `bedrock-compute` sets `RLIMIT_CORE` to 0 for itself before it reads its configuration, or does not
+start, and sets it again for each workerd, so the kernel writes no core file of either. The kernel ignores that limit
+when `kernel.core_pattern` starts with `|`, and pipes the dump to that program (`core(5)`). On every compute host, do
+one of:
 
 - set `kernel.core_pattern` to a value that is not a pipe, such as `core`;
 - configure the collector to discard dumps without storing or forwarding them.
 
 The setting is the host kernel's, also for containers: check `/proc/sys/kernel/core_pattern` on the host.
+
+No other binary sets the limit. `bedrock-api` holds tenant keys while it creates or re-wraps them, `bedrock-kv` caches
+plaintext values, and `bedrock-gateway` handles plaintext requests: start those with a zero core limit (`LimitCORE=0` in
+a systemd unit, `ulimits: { core: 0 }` in compose) and check `Max core file size` in `/proc/<pid>/limits`. The
+`core_pattern` rule above applies to their hosts too.
 
 ### Independent per-region OpenBao Transit clusters
 
