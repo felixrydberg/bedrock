@@ -18,6 +18,8 @@ use crate::actors::storage::Storage;
 use crate::actors::volume;
 use crate::runtime::{self, Instance};
 
+mod analytics_catalog;
+pub use analytics_catalog::analytics_catalog_handler;
 mod cron;
 pub use cron::cron_handler;
 pub(crate) mod d1;

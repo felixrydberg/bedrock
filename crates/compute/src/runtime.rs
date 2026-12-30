@@ -110,7 +110,12 @@ impl ExecutionSpec {
             Self::Worker { .. } => None,
             Self::Actor { actor, .. } => match Kind::try_from(actor.kind) {
                 Ok(
-                    kind @ (Kind::D1 | Kind::Queue | Kind::Cron | Kind::Kv | Kind::WorkflowIndex),
+                    kind @ (Kind::D1
+                    | Kind::Queue
+                    | Kind::Cron
+                    | Kind::Kv
+                    | Kind::WorkflowIndex
+                    | Kind::AnalyticsCatalog),
                 ) => Some(kind),
                 _ => None,
             },

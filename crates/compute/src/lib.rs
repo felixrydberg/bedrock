@@ -370,6 +370,10 @@ async fn serve(
                 Kind::WorkflowIndex,
                 builtin::workflow_index_handler(client.clone()),
             ),
+            (
+                Kind::AnalyticsCatalog,
+                builtin::analytics_catalog_handler(client.clone()),
+            ),
         ])),
         customer.clone(),
         actor_crypto,

@@ -237,6 +237,40 @@ impl Actors {
         crate::builtin::verify_kv_actor(&directory.client, actor, &record).await
     }
 
+    async fn admit_analytics_purge(
+        &self,
+        actor: &pb::Actor,
+        owner: &str,
+        revision: u64,
+    ) -> Result<(), Status> {
+        use bedrock_lib::actors::Topology;
+        use bedrock_lib::analytics::{self, DatasetState};
+
+        let directory = self
+            .kv
+            .as_ref()
+            .ok_or_else(|| Status::unimplemented("analytics purges are not configured"))?;
+        let (record, _) =
+            analytics::dataset::read(&directory.client, &actor.namespace, revision).await?;
+        let Some(dataset) = record else {
+            return Err(Status::not_found("analytics dataset not found"));
+        };
+        if dataset.tenant != owner {
+            return Err(Status::permission_denied(
+                "analytics dataset belongs to another tenant",
+            ));
+        }
+        if dataset.dataset_state()? != DatasetState::Deleting {
+            return Err(Status::failed_precondition(
+                "analytics dataset is not deleting",
+            ));
+        }
+        let (topology, _) = Topology::read(&directory.client, &dataset.home_region, 0)
+            .await
+            .map_err(|e| Status::unavailable(e.to_string()))?;
+        verify_analytics_catalog_actor(actor, &dataset, &topology)
+    }
+
     async fn admit_record_purge<R: Record>(
         &self,
         actor: &pb::Actor,
@@ -274,6 +308,52 @@ impl Actors {
             Err(error) => failed(&self.holder, error),
         }
     }
+}
+
+/// Verifies that `actor` is a valid canonical `analytics_catalog` actor for `dataset` in `dataset.home_region`.
+fn verify_analytics_catalog_actor(
+    actor: &pb::Actor,
+    dataset: &bedrock_lib::analytics::AnalyticsDataset,
+    topology: &bedrock_lib::actors::Topology,
+) -> Result<(), Status> {
+    use bedrock_lib::actors::ActorId;
+    use bedrock_lib::analytics::CatalogSharding;
+
+    if actor.kind != Kind::AnalyticsCatalog as i32 {
+        return Err(Status::invalid_argument(
+            "actor is not an analytics catalog",
+        ));
+    }
+    let regions = BTreeMap::from([(dataset.home_region.clone(), topology.clone())]);
+    let dataset_id = ActorId::parse(&regions, &actor.namespace)
+        .map_err(|e| Status::permission_denied(format!("invalid analytics dataset actor: {e}")))?;
+    if dataset_id.region() != dataset.home_region {
+        return Err(Status::permission_denied(
+            "analytics dataset region mismatch",
+        ));
+    }
+    match dataset.sharding()? {
+        CatalogSharding::Single => {
+            if actor.id != actor.namespace {
+                return Err(Status::permission_denied(
+                    "noncanonical single-shard analytics catalog actor ID",
+                ));
+            }
+        }
+        CatalogSharding::Monthly => {
+            let shard_id = ActorId::parse(&regions, &actor.id).map_err(|e| {
+                Status::permission_denied(format!(
+                    "invalid monthly analytics catalog actor ID: {e}"
+                ))
+            })?;
+            if shard_id.region() != dataset.home_region {
+                return Err(Status::permission_denied(
+                    "monthly analytics catalog actor region mismatch",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A failure once this host took the event, carried in the reply so no Gateway re-sends it. A volume failure or lost
@@ -415,6 +495,26 @@ impl Actors {
                 bedrock_lib::workflow::index::Request::decode(request.payload.as_slice())
         {
             min_revision = idx.revision;
+        } else if actor.kind == Kind::AnalyticsCatalog as i32
+            && request.socket.is_none()
+            && request.alarm_ms.is_none()
+            && let Ok(cat) =
+                bedrock_lib::analytics::pb::CatalogRequest::decode(request.payload.as_slice())
+            && let Some(bedrock_lib::analytics::pb::catalog_request::Op::PurgeDataset(purge)) =
+                cat.op
+        {
+            let admitted = self
+                .admit_analytics_purge(&actor, &request.owner, purge.revision)
+                .await;
+            let payload = bedrock_lib::analytics::pb::CatalogResponse {
+                op: Some(
+                    bedrock_lib::analytics::pb::catalog_response::Op::PurgeDataset(
+                        bedrock_lib::analytics::pb::PurgeDatasetResponse {},
+                    ),
+                ),
+            }
+            .encode_to_vec();
+            return Ok(Response::new(self.purge(&actor, admitted, payload).await));
         }
         let operation = event.as_ref().and_then(|kv| kv.operation.as_ref());
         // Taken before the wake and event locks, and held until the event is over.

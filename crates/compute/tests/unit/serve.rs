@@ -224,3 +224,58 @@ async fn kv_directory_min_revision_reaches_tenant_resolver() {
         .unwrap();
     assert_eq!(seen.load(Ordering::SeqCst), 42);
 }
+
+#[test]
+fn verify_analytics_catalog_actor_checks_sharding_and_region() {
+    use bedrock_lib::actors::{ActorId, Topology};
+    use bedrock_lib::analytics::{AnalyticsDataset, CatalogSharding, DatasetState, catalog_actor};
+
+    let topo = Topology::default();
+    let regions = BTreeMap::from([
+        ("eu".to_owned(), topo.clone()),
+        ("us".to_owned(), topo.clone()),
+    ]);
+    let ds_id = ActorId::from_name(&regions, "eu", "analytics", "ds1")
+        .unwrap()
+        .to_string();
+    let foreign_id = ActorId::from_name(&regions, "us", "analytics", "ds2")
+        .unwrap()
+        .to_string();
+
+    let single_ds = AnalyticsDataset {
+        version: 1,
+        tenant: "tenant".into(),
+        name: "events".into(),
+        home_region: "eu".into(),
+        jurisdiction_pinned: true,
+        retention_days: 30,
+        catalog_sharding: CatalogSharding::Single as i32,
+        state: DatasetState::Deleting as i32,
+        created_at_ms: 1_000,
+    };
+    let single_actor = catalog_actor(&ds_id, CatalogSharding::Single, None, &regions).unwrap();
+    assert!(verify_analytics_catalog_actor(&single_actor, &single_ds, &topo).is_ok());
+
+    let monthly_actor =
+        catalog_actor(&ds_id, CatalogSharding::Monthly, Some("2026-01"), &regions).unwrap();
+    assert!(verify_analytics_catalog_actor(&monthly_actor, &single_ds, &topo).is_err());
+
+    let mut wrong_kind = single_actor.clone();
+    wrong_kind.kind = Kind::Kv as i32;
+    assert!(verify_analytics_catalog_actor(&wrong_kind, &single_ds, &topo).is_err());
+
+    let mut wrong_region = single_actor.clone();
+    wrong_region.namespace = foreign_id.clone();
+    wrong_region.id = foreign_id.clone();
+    assert!(verify_analytics_catalog_actor(&wrong_region, &single_ds, &topo).is_err());
+
+    let monthly_ds = AnalyticsDataset {
+        catalog_sharding: CatalogSharding::Monthly as i32,
+        ..single_ds
+    };
+    assert!(verify_analytics_catalog_actor(&monthly_actor, &monthly_ds, &topo).is_ok());
+
+    let mut bad_monthly = monthly_actor.clone();
+    bad_monthly.id = foreign_id;
+    assert!(verify_analytics_catalog_actor(&bad_monthly, &monthly_ds, &topo).is_err());
+}
