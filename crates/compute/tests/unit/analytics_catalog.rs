@@ -357,10 +357,18 @@ fn rule11_racing_compactions_and_validation() {
         run(&mut db, |tx| register_file(tx, &req)).unwrap();
     }
 
-    // Winner compacts c1 + c2 -> out1.
+    // Winner compacts c1 + c2 -> out1 (tier 1).
     let winner = CommitCompactionRequest {
         input_file_ids: vec!["c1".into(), "c2".into()],
-        output_files: vec![plain_file("out1", "2026-01-01", 0, 10, 20)],
+        output_files: vec![file_input(
+            "out1",
+            TableKind::Events,
+            "2026-01-01",
+            0,
+            1,
+            (10, 20),
+            stats_json(None, None, None),
+        )],
         now_ms: 2_000,
         grace_ms: 1_000,
     };
@@ -384,7 +392,15 @@ fn rule11_racing_compactions_and_validation() {
     // Loser tries c2 + c3 -> out2. Must fail cleanly and leave c3 ACTIVE and out2 absent.
     let loser = CommitCompactionRequest {
         input_file_ids: vec!["c2".into(), "c3".into()],
-        output_files: vec![plain_file("out2", "2026-01-01", 0, 10, 20)],
+        output_files: vec![file_input(
+            "out2",
+            TableKind::Events,
+            "2026-01-01",
+            0,
+            1,
+            (10, 20),
+            stats_json(None, None, None),
+        )],
         now_ms: 2_500,
         grace_ms: 1_000,
     };
@@ -400,7 +416,15 @@ fn rule11_racing_compactions_and_validation() {
     // Missing input returns committed = false.
     let missing = CommitCompactionRequest {
         input_file_ids: vec!["nope".into()],
-        output_files: vec![plain_file("out3", "2026-01-01", 0, 10, 20)],
+        output_files: vec![file_input(
+            "out3",
+            TableKind::Events,
+            "2026-01-01",
+            0,
+            1,
+            (10, 20),
+            stats_json(None, None, None),
+        )],
         now_ms: 2_500,
         grace_ms: 1_000,
     };
@@ -414,7 +438,15 @@ fn rule11_racing_compactions_and_validation() {
     // Output ID colliding with an existing DB row rolls back c3 update.
     let collide = CommitCompactionRequest {
         input_file_ids: vec!["c3".into()],
-        output_files: vec![plain_file("out1", "2026-01-01", 0, 10, 20)],
+        output_files: vec![file_input(
+            "out1",
+            TableKind::Events,
+            "2026-01-01",
+            0,
+            1,
+            (10, 20),
+            stats_json(None, None, None),
+        )],
         now_ms: 2_500,
         grace_ms: 1_000,
     };
@@ -439,16 +471,180 @@ fn rule11_racing_compactions_and_validation() {
     bad.output_files.clear();
     assert!(validate_commit_compaction_request(&bad).is_err());
 
+    // Output tier 0 rejected on validation.
+    let mut bad = winner.clone();
+    bad.output_files = vec![plain_file("t0out", "2026-01-01", 0, 10, 20)];
+    assert!(validate_commit_compaction_request(&bad).is_err());
+
     let mut bad = winner.clone();
     bad.output_files = vec![
-        plain_file("dup", "2026-01-01", 0, 10, 20),
-        plain_file("dup", "2026-01-01", 0, 10, 20),
+        file_input(
+            "dup",
+            TableKind::Events,
+            "2026-01-01",
+            0,
+            1,
+            (10, 20),
+            stats_json(None, None, None),
+        ),
+        file_input(
+            "dup",
+            TableKind::Events,
+            "2026-01-01",
+            0,
+            1,
+            (10, 20),
+            stats_json(None, None, None),
+        ),
     ];
     assert!(validate_commit_compaction_request(&bad).is_err());
 
     let mut bad = winner.clone();
-    bad.output_files = vec![plain_file("c1", "2026-01-01", 0, 10, 20)];
+    bad.output_files = vec![file_input(
+        "c1",
+        TableKind::Events,
+        "2026-01-01",
+        0,
+        1,
+        (10, 20),
+        stats_json(None, None, None),
+    )];
     assert!(validate_commit_compaction_request(&bad).is_err());
+}
+
+#[test]
+fn commit_compaction_enforces_table_kind_and_tier_progression() {
+    let mut db = open_db();
+    let reg = RegisterFileRequest {
+        source_id: "eu:0".into(),
+        start_seq: 1,
+        end_seq: 1,
+        epoch: 1,
+        files: vec![
+            file_input(
+                "ev1",
+                TableKind::Events,
+                "2026-01-01",
+                0,
+                0,
+                (10, 20),
+                stats_json(None, None, None),
+            ),
+            file_input(
+                "lg1",
+                TableKind::Logs,
+                "2026-01-01",
+                0,
+                0,
+                (10, 20),
+                stats_json(None, None, None),
+            ),
+        ],
+    };
+    run(&mut db, |tx| register_file(tx, &reg)).unwrap();
+
+    // Mixed table_kind inputs rejected and rolled back.
+    let mixed = CommitCompactionRequest {
+        input_file_ids: vec!["ev1".into(), "lg1".into()],
+        output_files: vec![file_input(
+            "mixout",
+            TableKind::Events,
+            "2026-01-01",
+            0,
+            1,
+            (10, 20),
+            stats_json(None, None, None),
+        )],
+        now_ms: 1_000,
+        grace_ms: 500,
+    };
+    let gc = validate_commit_compaction_request(&mixed).unwrap();
+    assert!(run(&mut db, |tx| commit_compaction(tx, &mixed, gc)).is_err());
+    assert_eq!(row_state(&db, "ev1"), Some((STATE_ACTIVE, None, None)));
+    assert_eq!(row_state(&db, "lg1"), Some((STATE_ACTIVE, None, None)));
+
+    // Output table_kind mismatch rejected and rolled back.
+    let wrong_table = CommitCompactionRequest {
+        input_file_ids: vec!["ev1".into()],
+        output_files: vec![file_input(
+            "wrongout",
+            TableKind::Logs,
+            "2026-01-01",
+            0,
+            1,
+            (10, 20),
+            stats_json(None, None, None),
+        )],
+        now_ms: 1_000,
+        grace_ms: 500,
+    };
+    let gc = validate_commit_compaction_request(&wrong_table).unwrap();
+    assert!(run(&mut db, |tx| commit_compaction(tx, &wrong_table, gc)).is_err());
+    assert_eq!(row_state(&db, "ev1"), Some((STATE_ACTIVE, None, None)));
+
+    // Valid tier 0 -> tier 1 succeeds.
+    let t1 = CommitCompactionRequest {
+        input_file_ids: vec!["ev1".into()],
+        output_files: vec![file_input(
+            "ev-t1",
+            TableKind::Events,
+            "2026-01-01",
+            0,
+            1,
+            (10, 20),
+            stats_json(None, None, None),
+        )],
+        now_ms: 1_000,
+        grace_ms: 500,
+    };
+    let gc = validate_commit_compaction_request(&t1).unwrap();
+    assert!(
+        run(&mut db, |tx| commit_compaction(tx, &t1, gc))
+            .unwrap()
+            .committed
+    );
+
+    // Compacting tier 1 -> tier 1 rejected because output tier must exceed input tier.
+    let flat_tier = CommitCompactionRequest {
+        input_file_ids: vec!["ev-t1".into()],
+        output_files: vec![file_input(
+            "ev-t1b",
+            TableKind::Events,
+            "2026-01-01",
+            0,
+            1,
+            (10, 20),
+            stats_json(None, None, None),
+        )],
+        now_ms: 2_000,
+        grace_ms: 500,
+    };
+    let gc = validate_commit_compaction_request(&flat_tier).unwrap();
+    assert!(run(&mut db, |tx| commit_compaction(tx, &flat_tier, gc)).is_err());
+    assert_eq!(row_state(&db, "ev-t1"), Some((STATE_ACTIVE, None, None)));
+
+    // Compacting tier 1 -> tier 2 succeeds.
+    let t2 = CommitCompactionRequest {
+        input_file_ids: vec!["ev-t1".into()],
+        output_files: vec![file_input(
+            "ev-t2",
+            TableKind::Events,
+            "2026-01-01",
+            0,
+            2,
+            (10, 20),
+            stats_json(None, None, None),
+        )],
+        now_ms: 2_000,
+        grace_ms: 500,
+    };
+    let gc = validate_commit_compaction_request(&t2).unwrap();
+    assert!(
+        run(&mut db, |tx| commit_compaction(tx, &t2, gc))
+            .unwrap()
+            .committed
+    );
+    assert_eq!(row_state(&db, "ev-t2"), Some((STATE_ACTIVE, None, None)));
 }
 
 #[test]
@@ -645,6 +841,44 @@ fn compaction_packing_caps_count_and_bytes() {
     assert_eq!(batches.len(), 2);
     assert_eq!(batches[0].len(), 4);
     assert_eq!(batches[1].len(), 4);
+
+    // Oversized file is skipped without discarding smaller accumulated files.
+    let mixed = vec![
+        CompactFileInput {
+            file_id: "s0".into(),
+            s3_path: "p/s0.parquet".into(),
+            key_version: 1,
+            byte_size: 1024,
+        },
+        CompactFileInput {
+            file_id: "s1".into(),
+            s3_path: "p/s1.parquet".into(),
+            key_version: 1,
+            byte_size: 1024,
+        },
+        CompactFileInput {
+            file_id: "huge".into(),
+            s3_path: "p/huge.parquet".into(),
+            key_version: 1,
+            byte_size: MAX_COMPACTION_BYTES + 1,
+        },
+        CompactFileInput {
+            file_id: "s2".into(),
+            s3_path: "p/s2.parquet".into(),
+            key_version: 1,
+            byte_size: 1024,
+        },
+        CompactFileInput {
+            file_id: "s3".into(),
+            s3_path: "p/s3.parquet".into(),
+            key_version: 1,
+            byte_size: 1024,
+        },
+    ];
+    let batches = pack_compaction_batches(mixed);
+    assert_eq!(batches.len(), 1);
+    let ids: Vec<_> = batches[0].iter().map(|f| f.file_id.as_str()).collect();
+    assert_eq!(ids, vec!["s0", "s1", "s2", "s3"]);
 }
 
 #[test]
@@ -826,4 +1060,245 @@ fn plan_query_time_range_and_stats_pruning() {
         ),
         vec!["l1c", "l2", "l3"]
     );
+
+    // Partial bounds: start-only and end-only act independently.
+    assert_eq!(
+        ids(
+            &mut db,
+            PlanQueryRequest {
+                table: TableKind::Logs.to_proto() as i32,
+                start_ts_ns: 250,
+                end_ts_ns: 0,
+                ..Default::default()
+            }
+        ),
+        vec!["l2", "l3"]
+    );
+    assert_eq!(
+        ids(
+            &mut db,
+            PlanQueryRequest {
+                table: TableKind::Logs.to_proto() as i32,
+                start_ts_ns: 0,
+                end_ts_ns: 200,
+                ..Default::default()
+            }
+        ),
+        vec!["l1c", "l2"]
+    );
+
+    // Inverted non-zero time range is rejected explicitly.
+    assert!(
+        validate_plan_query_request(&PlanQueryRequest {
+            table: TableKind::Logs.to_proto() as i32,
+            start_ts_ns: 300,
+            end_ts_ns: 200,
+            ..Default::default()
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn prepare_request_and_response_encoding_edge_cases() {
+    let mut db = open_db();
+
+    // Decode failure.
+    assert!(matches!(
+        prepare_request(b"not-proto"),
+        Err(Error::Handler(_))
+    ));
+
+    // Empty op.
+    let empty = CatalogRequest { op: None }.encode_to_vec();
+    assert!(matches!(prepare_request(&empty), Err(Error::Handler(_))));
+
+    // Empty and control-char GetWatermark source_id.
+    for bad in ["", "eu:0\0bad", "eu:\n0"] {
+        let req = CatalogRequest {
+            op: Some(ReqOp::GetWatermark(GetWatermarkRequest {
+                source_id: bad.into(),
+            })),
+        }
+        .encode_to_vec();
+        assert!(matches!(prepare_request(&req), Err(Error::Handler(_))));
+    }
+
+    // PurgeDataset is refused inside invoke.
+    let purge = CatalogRequest {
+        op: Some(ReqOp::PurgeDataset(
+            bedrock_lib::analytics::pb::PurgeDatasetRequest { revision: 1 },
+        )),
+    }
+    .encode_to_vec();
+    assert!(matches!(
+        prepare_request(&purge),
+        Err(Error::Unsupported(_))
+    ));
+
+    // Unknown TableKind in PlanQuery.
+    let bad_table = CatalogRequest {
+        op: Some(ReqOp::PlanQuery(PlanQueryRequest {
+            table: 99,
+            ..Default::default()
+        })),
+    }
+    .encode_to_vec();
+    assert!(matches!(
+        prepare_request(&bad_table),
+        Err(Error::Handler(_))
+    ));
+
+    // Valid round-trip for RegisterFile and GetWatermark.
+    let reg_bytes = CatalogRequest {
+        op: Some(ReqOp::RegisterFile(RegisterFileRequest {
+            source_id: "eu:0".into(),
+            start_seq: 1,
+            end_seq: 2,
+            epoch: 1,
+            files: vec![plain_file("rt1", "2024-02-29", 0, 10, 20)],
+        })),
+    }
+    .encode_to_vec();
+    let op = prepare_request(&reg_bytes).unwrap();
+    let resp_bytes = CatalogResponse {
+        op: Some(run(&mut db, |tx| op.apply(tx)).unwrap()),
+    }
+    .encode_to_vec();
+    let decoded = CatalogResponse::decode(resp_bytes.as_slice()).unwrap();
+    assert_eq!(
+        decoded.op,
+        Some(RespOp::RegisterFile(RegisterFileResponse {
+            status: RegStatus::Registered as i32,
+            watermark: 2,
+        }))
+    );
+
+    let wm_bytes = CatalogRequest {
+        op: Some(ReqOp::GetWatermark(GetWatermarkRequest {
+            source_id: "eu:0".into(),
+        })),
+    }
+    .encode_to_vec();
+    let op = prepare_request(&wm_bytes).unwrap();
+    let resp_bytes = CatalogResponse {
+        op: Some(run(&mut db, |tx| op.apply(tx)).unwrap()),
+    }
+    .encode_to_vec();
+    let decoded = CatalogResponse::decode(resp_bytes.as_slice()).unwrap();
+    assert_eq!(
+        decoded.op,
+        Some(RespOp::GetWatermark(GetWatermarkResponse { watermark: 2 }))
+    );
+}
+
+#[test]
+fn validation_edge_cases_dates_paths_stats_and_caps() {
+    // Real calendar dates.
+    assert!(validate_dt("2024-02-29").is_ok());
+    assert!(validate_dt("2000-02-29").is_ok());
+    for bad in [
+        "0000-01-01",
+        "2026-02-29",
+        "2026-02-31",
+        "2026-04-31",
+        "1900-02-29",
+        "2026-13-01",
+        "2026-00-10",
+    ] {
+        assert!(validate_dt(bad).is_err(), "expected {bad} to fail");
+    }
+
+    // s3_path validation.
+    assert!(validate_s3_path("t/ds/dt=2026-01-01/hr=00/f1.parquet").is_ok());
+    for bad in [
+        "",
+        "/abs/f.parquet",
+        "a/../f.parquet",
+        "a/./f.parquet",
+        "a//f.parquet",
+        "a\\f.parquet",
+        "a/f.json",
+        "a/.parquet",
+        "a/f\0.parquet",
+        "a/f\n.parquet",
+    ] {
+        assert!(validate_s3_path(bad).is_err(), "expected {bad:?} to fail");
+    }
+
+    // Register requires tier 0.
+    let mut bad_tier = plain_file("t1", "2026-01-01", 0, 10, 20);
+    bad_tier.tier = 1;
+    assert!(
+        validate_register_request(&RegisterFileRequest {
+            source_id: "eu:0".into(),
+            start_seq: 1,
+            end_seq: 1,
+            epoch: 1,
+            files: vec![bad_tier],
+        })
+        .is_err()
+    );
+
+    // Control characters rejected in IDs.
+    assert!(validate_id("file_id", "bad\0id").is_err());
+    assert!(validate_id("source_id", "bad\nid").is_err());
+
+    // Inverted FileStats rejected on validation; stats_json cap enforced.
+    let mut inverted = plain_file("inv", "2026-01-01", 0, 10, 20);
+    inverted.stats_json = stats_json(Some(("zeta", "alpha")), None, None);
+    assert!(validate_file_input(&inverted).is_err());
+
+    let mut huge_stats = plain_file("big", "2026-01-01", 0, 10, 20);
+    huge_stats.stats_json = "x".repeat(MAX_STATS_JSON_BYTES + 1);
+    assert!(validate_file_input(&huge_stats).is_err());
+
+    // Partial stats, empty strings, Unicode, and defensive inverted range handling.
+    assert!(matches_stat_range(Some("b"), Some("a"), None));
+    assert!(matches_stat_range(Some("b"), None, Some("c")));
+    assert!(matches_stat_range(Some("b"), Some("zeta"), Some("alpha")));
+    assert!(matches_stat_range(Some(""), Some(""), Some("z")));
+    assert!(!matches_stat_range(Some("é"), Some("a"), Some("z")));
+    assert!(matches_stat_range(Some("é"), Some("a"), Some("ü")));
+
+    // Batch size cap.
+    let too_many: Vec<_> = (0..=MAX_BATCH_FILES).map(|i| format!("f{i}")).collect();
+    assert!(validate_confirm_gc_request(&ConfirmGcRequest { file_ids: too_many }).is_err());
+}
+
+#[test]
+fn retention_boundary_keeps_overlapping_and_equal_cutoff_active() {
+    let mut db = open_db();
+    let day10_ms: i64 = 1_768_003_200_000; // 2026-01-10 00:00:00 UTC
+    let retention_days = 5u32;
+    let cutoff_ns = (day10_ms - i64::from(retention_days) * MS_PER_DAY) * NS_PER_MS;
+
+    let files = vec![
+        plain_file("before", "2026-01-04", 0, cutoff_ns - 10, cutoff_ns - 1),
+        plain_file("equal", "2026-01-05", 0, cutoff_ns - 10, cutoff_ns),
+        plain_file("spans", "2026-01-05", 0, cutoff_ns - 10, cutoff_ns + 10),
+    ];
+    let reg = RegisterFileRequest {
+        source_id: "eu:0".into(),
+        start_seq: 1,
+        end_seq: 1,
+        epoch: 1,
+        files,
+    };
+    run(&mut db, |tx| register_file(tx, &reg)).unwrap();
+
+    let maint = PlanMaintenanceRequest {
+        now_ms: day10_ms,
+        grace_ms: 1_000,
+        retention_days,
+    };
+    let params = validate_maintenance_request(&maint).unwrap();
+    run(&mut db, |tx| plan_maintenance(tx, &maint, &params)).unwrap();
+
+    assert_eq!(
+        row_state(&db, "before"),
+        Some((STATE_REPLACED, Some(day10_ms), Some(day10_ms + 1_000)))
+    );
+    assert_eq!(row_state(&db, "equal"), Some((STATE_ACTIVE, None, None)));
+    assert_eq!(row_state(&db, "spans"), Some((STATE_ACTIVE, None, None)));
 }

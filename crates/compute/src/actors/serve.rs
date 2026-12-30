@@ -244,31 +244,19 @@ impl Actors {
         revision: u64,
     ) -> Result<(), Status> {
         use bedrock_lib::actors::Topology;
-        use bedrock_lib::analytics::{self, DatasetState};
+        use bedrock_lib::analytics;
 
         let directory = self
             .kv
             .as_ref()
             .ok_or_else(|| Status::unimplemented("analytics purges are not configured"))?;
-        let (record, _) =
+        let (record, found_rev) =
             analytics::dataset::read(&directory.client, &actor.namespace, revision).await?;
-        let Some(dataset) = record else {
-            return Err(Status::not_found("analytics dataset not found"));
-        };
-        if dataset.tenant != owner {
-            return Err(Status::permission_denied(
-                "analytics dataset belongs to another tenant",
-            ));
-        }
-        if dataset.dataset_state()? != DatasetState::Deleting {
-            return Err(Status::failed_precondition(
-                "analytics dataset is not deleting",
-            ));
-        }
+        let dataset = check_analytics_purge_record(owner, revision, found_rev, record.as_ref())?;
         let (topology, _) = Topology::read(&directory.client, &dataset.home_region, 0)
             .await
             .map_err(|e| Status::unavailable(e.to_string()))?;
-        verify_analytics_catalog_actor(actor, &dataset, &topology)
+        verify_analytics_catalog_actor(actor, dataset, &topology)
     }
 
     async fn admit_record_purge<R: Record>(
@@ -310,7 +298,39 @@ impl Actors {
     }
 }
 
+fn check_analytics_purge_record<'a>(
+    owner: &str,
+    revision: u64,
+    found_rev: u64,
+    record: Option<&'a bedrock_lib::analytics::AnalyticsDataset>,
+) -> Result<&'a bedrock_lib::analytics::AnalyticsDataset, Status> {
+    use bedrock_lib::analytics::DatasetState;
+
+    if found_rev < revision {
+        return Err(Status::failed_precondition(
+            "analytics dataset record is behind requested revision",
+        ));
+    }
+    let Some(dataset) = record else {
+        return Err(Status::not_found("analytics dataset not found"));
+    };
+    if dataset.tenant != owner {
+        return Err(Status::permission_denied(
+            "analytics dataset belongs to another tenant",
+        ));
+    }
+    if dataset.dataset_state()? != DatasetState::Deleting {
+        return Err(Status::failed_precondition(
+            "analytics dataset is not deleting",
+        ));
+    }
+    Ok(dataset)
+}
+
 /// Verifies that `actor` is a valid canonical `analytics_catalog` actor for `dataset` in `dataset.home_region`.
+///
+/// For `CatalogSharding::Monthly`, this checks region, actor ID format, and that `actor.id != actor.namespace`;
+/// exact monthly hash-name verification awaits adding `optional string month` to `PurgeDatasetRequest`.
 fn verify_analytics_catalog_actor(
     actor: &pb::Actor,
     dataset: &bedrock_lib::analytics::AnalyticsDataset,
@@ -341,6 +361,11 @@ fn verify_analytics_catalog_actor(
             }
         }
         CatalogSharding::Monthly => {
+            if actor.id == actor.namespace {
+                return Err(Status::permission_denied(
+                    "monthly analytics catalog actor ID must not equal dataset ID",
+                ));
+            }
             let shard_id = ActorId::parse(&regions, &actor.id).map_err(|e| {
                 Status::permission_denied(format!(
                     "invalid monthly analytics catalog actor ID: {e}"
@@ -559,6 +584,14 @@ impl Actors {
             }
             Err(Error::Volume(volume::Error::Deleted)) if actor.kind == Kind::Queue as i32 => {
                 refused(&self.holder, Status::not_found("queue not found"))
+            }
+            Err(Error::Volume(volume::Error::Deleted))
+                if actor.kind == Kind::AnalyticsCatalog as i32 =>
+            {
+                refused(
+                    &self.holder,
+                    Status::not_found("analytics dataset not found"),
+                )
             }
             Err(Error::Volume(volume::Error::Deleted)) if actor.kind == Kind::D1 as i32 => {
                 pb::InvokeReply {

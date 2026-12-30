@@ -26,9 +26,12 @@ use crate::runtime::{self, Error, Instance};
 
 const STATE_ACTIVE: u32 = 0;
 const STATE_REPLACED: u32 = 1;
+const MAX_TIER: u32 = 2;
 const MIN_COMPACTION_FILES: usize = 4;
 const MAX_COMPACTION_INPUTS: usize = 64;
 const MAX_COMPACTION_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_BATCH_FILES: usize = 4096;
+const MAX_STATS_JSON_BYTES: usize = 64 * 1024;
 const MS_PER_DAY: i64 = 86_400_000;
 const NS_PER_MS: i64 = 1_000_000;
 
@@ -95,49 +98,71 @@ impl Catalog {
     }
 }
 
+enum PreparedOp {
+    RegisterFile(RegisterFileRequest),
+    GetWatermark(GetWatermarkRequest),
+    PlanQuery(PlanQueryRequest),
+    PlanMaintenance(PlanMaintenanceRequest, MaintenanceParams),
+    CommitCompaction(CommitCompactionRequest, i64),
+    ConfirmGc(Vec<String>),
+}
+
+impl PreparedOp {
+    fn apply(&self, tx: &Transaction<'_>) -> rusqlite::Result<RespOp> {
+        Ok(match self {
+            Self::RegisterFile(r) => RespOp::RegisterFile(register_file(tx, r)?),
+            Self::GetWatermark(r) => RespOp::GetWatermark(get_watermark_response(tx, r)?),
+            Self::PlanQuery(r) => RespOp::PlanQuery(plan_query(tx, r)?),
+            Self::PlanMaintenance(r, p) => RespOp::PlanMaintenance(plan_maintenance(tx, r, p)?),
+            Self::CommitCompaction(r, gc_after_ms) => {
+                RespOp::CommitCompaction(commit_compaction(tx, r, *gc_after_ms)?)
+            }
+            Self::ConfirmGc(ids) => RespOp::ConfirmGc(confirm_gc(tx, ids)?),
+        })
+    }
+}
+
+fn prepare_request(request: &[u8]) -> Result<PreparedOp, Error> {
+    let req = CatalogRequest::decode(request)
+        .map_err(|e| Error::Handler(format!("not an analytics catalog request: {e}")))?;
+    match req.op {
+        Some(ReqOp::RegisterFile(r)) => {
+            validate_register_request(&r).map_err(Error::Handler)?;
+            Ok(PreparedOp::RegisterFile(r))
+        }
+        Some(ReqOp::GetWatermark(r)) => {
+            validate_id("source_id", &r.source_id).map_err(Error::Handler)?;
+            Ok(PreparedOp::GetWatermark(r))
+        }
+        Some(ReqOp::PlanQuery(r)) => {
+            validate_plan_query_request(&r).map_err(Error::Handler)?;
+            Ok(PreparedOp::PlanQuery(r))
+        }
+        Some(ReqOp::PlanMaintenance(r)) => {
+            let params = validate_maintenance_request(&r).map_err(Error::Handler)?;
+            Ok(PreparedOp::PlanMaintenance(r, params))
+        }
+        Some(ReqOp::CommitCompaction(r)) => {
+            let gc_after_ms = validate_commit_compaction_request(&r).map_err(Error::Handler)?;
+            Ok(PreparedOp::CommitCompaction(r, gc_after_ms))
+        }
+        Some(ReqOp::ConfirmGc(r)) => {
+            let ids = validate_confirm_gc_request(&r).map_err(Error::Handler)?;
+            Ok(PreparedOp::ConfirmGc(ids))
+        }
+        Some(ReqOp::PurgeDataset(_)) => Err(Error::Unsupported(
+            "purge is handled by Compute admission".into(),
+        )),
+        None => Err(Error::Handler("empty analytics catalog request".into())),
+    }
+}
+
 #[async_trait]
 impl Instance for Catalog {
     async fn invoke(&mut self, request: Vec<u8>) -> Result<Vec<u8>, Error> {
-        let req = CatalogRequest::decode(request.as_slice())
-            .map_err(|e| Error::Handler(format!("not an analytics catalog request: {e}")))?;
-        let op = match req.op {
-            Some(ReqOp::RegisterFile(r)) => {
-                validate_register_request(&r).map_err(Error::Handler)?;
-                RespOp::RegisterFile(self.run(|tx| register_file(tx, &r)).await?)
-            }
-            Some(ReqOp::GetWatermark(r)) => {
-                if r.source_id.is_empty() {
-                    return Err(Error::Handler("source_id must not be empty".into()));
-                }
-                RespOp::GetWatermark(self.run(|tx| get_watermark_response(tx, &r)).await?)
-            }
-            Some(ReqOp::PlanQuery(r)) => {
-                validate_plan_query_request(&r).map_err(Error::Handler)?;
-                RespOp::PlanQuery(self.run(|tx| plan_query(tx, &r)).await?)
-            }
-            Some(ReqOp::PlanMaintenance(r)) => {
-                let params = validate_maintenance_request(&r).map_err(Error::Handler)?;
-                RespOp::PlanMaintenance(self.run(|tx| plan_maintenance(tx, &r, &params)).await?)
-            }
-            Some(ReqOp::CommitCompaction(r)) => {
-                let gc_after_ms = validate_commit_compaction_request(&r).map_err(Error::Handler)?;
-                RespOp::CommitCompaction(
-                    self.run(|tx| commit_compaction(tx, &r, gc_after_ms))
-                        .await?,
-                )
-            }
-            Some(ReqOp::ConfirmGc(r)) => {
-                let ids = validate_confirm_gc_request(&r).map_err(Error::Handler)?;
-                RespOp::ConfirmGc(self.run(|tx| confirm_gc(tx, &ids)).await?)
-            }
-            Some(ReqOp::PurgeDataset(_)) => {
-                return Err(Error::Unsupported(
-                    "purge is handled by Compute admission".into(),
-                ));
-            }
-            None => return Err(Error::Handler("empty analytics catalog request".into())),
-        };
-        Ok(CatalogResponse { op: Some(op) }.encode_to_vec())
+        let op = prepare_request(&request)?;
+        let resp = self.run(|tx| op.apply(tx)).await?;
+        Ok(CatalogResponse { op: Some(resp) }.encode_to_vec())
     }
 
     async fn alarm(&mut self, _at_ms: u64) -> Result<(), Error> {
@@ -151,6 +176,50 @@ fn check_i64(value: u64, label: &str) -> Result<(), String> {
         .map_err(|_| format!("{label} exceeds SQLite signed 64-bit integer range"))
 }
 
+fn validate_id(label: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() || value.contains('\0') || value.chars().any(char::is_control) {
+        return Err(format!("invalid {label}"));
+    }
+    Ok(())
+}
+
+fn validate_s3_path(path: &str) -> Result<(), String> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains('\\')
+        || path.contains('\0')
+        || path.chars().any(char::is_control)
+        || !path.ends_with(".parquet")
+    {
+        return Err(format!("invalid s3_path {path:?}"));
+    }
+    let mut segments = path.split('/').peekable();
+    while let Some(seg) = segments.next() {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!("invalid s3_path segment {seg:?}"));
+        }
+        if segments.peek().is_none() && seg == ".parquet" {
+            return Err(format!("invalid s3_path filename {seg:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn is_leap_year(year: u32) -> bool {
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+}
+
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
 fn validate_dt(dt: &str) -> Result<(), String> {
     let bytes = dt.as_bytes();
     let valid = bytes.len() == 10
@@ -159,43 +228,73 @@ fn validate_dt(dt: &str) -> Result<(), String> {
         && bytes[0..4].iter().all(u8::is_ascii_digit)
         && bytes[5..7].iter().all(u8::is_ascii_digit)
         && bytes[8..10].iter().all(u8::is_ascii_digit)
-        && dt[5..7].parse::<u32>().is_ok_and(|m| (1..=12).contains(&m))
-        && dt[8..10]
-            .parse::<u32>()
-            .is_ok_and(|d| (1..=31).contains(&d));
+        && {
+            let year = dt[0..4].parse::<u32>().unwrap_or(0);
+            let month = dt[5..7].parse::<u32>().unwrap_or(0);
+            let day = dt[8..10].parse::<u32>().unwrap_or(0);
+            year >= 1
+                && (1..=12).contains(&month)
+                && (1..=days_in_month(year, month)).contains(&day)
+        };
     if !valid {
         return Err(format!(
-            "invalid partition date {dt:?}, expected YYYY-MM-DD"
+            "invalid partition date {dt:?}, expected valid YYYY-MM-DD"
         ));
     }
     Ok(())
 }
 
-fn validate_file_input(file: &ManifestFileInput) -> Result<TableKind, String> {
-    if file.file_id.is_empty() {
-        return Err("file_id must not be empty".into());
+fn validate_stat_range(label: &str, min: Option<&str>, max: Option<&str>) -> Result<(), String> {
+    if let (Some(min), Some(max)) = (min, max)
+        && min > max
+    {
+        return Err(format!("inverted {label} stat range: {min:?} > {max:?}"));
     }
+    Ok(())
+}
+
+fn validate_file_input(file: &ManifestFileInput) -> Result<TableKind, String> {
+    validate_id("file_id", &file.file_id)?;
     let table = TableKind::from_proto(file.table).map_err(|e| e.message().to_owned())?;
     validate_dt(&file.dt)?;
     if file.hr > 23 {
         return Err(format!("hr {} out of range 0..=23", file.hr));
     }
-    if file.s3_path.is_empty() {
-        return Err("s3_path must not be empty".into());
+    if file.tier > MAX_TIER {
+        return Err(format!("tier {} out of range 0..={MAX_TIER}", file.tier));
     }
+    validate_s3_path(&file.s3_path)?;
     check_i64(file.row_count, "row_count")?;
     check_i64(file.byte_size, "byte_size")?;
     if file.max_ts_ns < file.min_ts_ns {
         return Err("max_ts_ns must be >= min_ts_ns".into());
     }
-    FileStats::from_json(&file.stats_json).map_err(|e| e.message().to_owned())?;
+    if file.stats_json.len() > MAX_STATS_JSON_BYTES {
+        return Err(format!(
+            "stats_json exceeds maximum size of {MAX_STATS_JSON_BYTES} bytes"
+        ));
+    }
+    let stats = FileStats::from_json(&file.stats_json).map_err(|e| e.message().to_owned())?;
+    validate_stat_range(
+        "service",
+        stats.min_service.as_deref(),
+        stats.max_service.as_deref(),
+    )?;
+    validate_stat_range(
+        "index_key",
+        stats.min_index_key.as_deref(),
+        stats.max_index_key.as_deref(),
+    )?;
+    validate_stat_range(
+        "trace_id",
+        stats.min_trace_id.as_deref(),
+        stats.max_trace_id.as_deref(),
+    )?;
     Ok(table)
 }
 
 fn validate_register_request(req: &RegisterFileRequest) -> Result<(), String> {
-    if req.source_id.is_empty() {
-        return Err("source_id must not be empty".into());
-    }
+    validate_id("source_id", &req.source_id)?;
     if req.start_seq == 0 {
         return Err("start_seq must be >= 1".into());
     }
@@ -207,9 +306,20 @@ fn validate_register_request(req: &RegisterFileRequest) -> Result<(), String> {
     if req.files.is_empty() {
         return Err("register batch must contain at least one file".into());
     }
+    if req.files.len() > MAX_BATCH_FILES {
+        return Err(format!(
+            "register batch exceeds maximum of {MAX_BATCH_FILES} files"
+        ));
+    }
     let mut seen = BTreeSet::new();
     for file in &req.files {
         validate_file_input(file)?;
+        if file.tier != 0 {
+            return Err(format!(
+                "register batch file {:?} must enter tier 0, got {}",
+                file.file_id, file.tier
+            ));
+        }
         if !seen.insert(file.file_id.as_str()) {
             return Err(format!(
                 "duplicate file_id {:?} in register batch",
@@ -223,7 +333,11 @@ fn validate_register_request(req: &RegisterFileRequest) -> Result<(), String> {
 fn validate_plan_query_request(req: &PlanQueryRequest) -> Result<(), String> {
     TableKind::from_proto(req.table)
         .map(drop)
-        .map_err(|e| e.message().to_owned())
+        .map_err(|e| e.message().to_owned())?;
+    if req.start_ts_ns != 0 && req.end_ts_ns != 0 && req.start_ts_ns > req.end_ts_ns {
+        return Err("start_ts_ns must be <= end_ts_ns".into());
+    }
+    Ok(())
 }
 
 struct MaintenanceParams {
@@ -280,11 +394,14 @@ fn validate_commit_compaction_request(req: &CommitCompactionRequest) -> Result<i
     if req.input_file_ids.is_empty() {
         return Err("input_file_ids must not be empty".into());
     }
+    if req.input_file_ids.len() > MAX_BATCH_FILES {
+        return Err(format!(
+            "input_file_ids exceeds maximum of {MAX_BATCH_FILES} files"
+        ));
+    }
     let mut input_ids = BTreeSet::new();
     for id in &req.input_file_ids {
-        if id.is_empty() {
-            return Err("input file_id must not be empty".into());
-        }
+        validate_id("input file_id", id)?;
         if !input_ids.insert(id.as_str()) {
             return Err(format!("duplicate input file_id {id:?}"));
         }
@@ -292,9 +409,20 @@ fn validate_commit_compaction_request(req: &CommitCompactionRequest) -> Result<i
     if req.output_files.is_empty() {
         return Err("output_files must not be empty".into());
     }
+    if req.output_files.len() > MAX_BATCH_FILES {
+        return Err(format!(
+            "output_files exceeds maximum of {MAX_BATCH_FILES} files"
+        ));
+    }
     let mut output_ids = BTreeSet::new();
     for file in &req.output_files {
         validate_file_input(file)?;
+        if !(1..=MAX_TIER).contains(&file.tier) {
+            return Err(format!(
+                "compaction output file {:?} tier must be in 1..={MAX_TIER}, got {}",
+                file.file_id, file.tier
+            ));
+        }
         if !output_ids.insert(file.file_id.as_str()) {
             return Err(format!("duplicate output file_id {:?}", file.file_id));
         }
@@ -309,11 +437,14 @@ fn validate_commit_compaction_request(req: &CommitCompactionRequest) -> Result<i
 }
 
 fn validate_confirm_gc_request(req: &ConfirmGcRequest) -> Result<Vec<String>, String> {
+    if req.file_ids.len() > MAX_BATCH_FILES {
+        return Err(format!(
+            "confirm_gc file_ids exceeds maximum of {MAX_BATCH_FILES} files"
+        ));
+    }
     let mut unique = BTreeSet::new();
     for id in &req.file_ids {
-        if id.is_empty() {
-            return Err("gc file_id must not be empty".into());
-        }
+        validate_id("gc file_id", id)?;
         unique.insert(id.clone());
     }
     Ok(unique.into_iter().collect())
@@ -418,23 +549,52 @@ fn register_file(
     })
 }
 
-/// Rule 11: replace inputs only if every input exists and is ACTIVE; insert outputs atomically.
+/// Rule 11: replace inputs only if every input exists, is ACTIVE, shares one table_kind,
+/// and every output matches that table_kind with tier strictly greater than each input's tier.
 fn commit_compaction(
     tx: &Transaction<'_>,
     req: &CommitCompactionRequest,
     gc_after_ms: i64,
 ) -> rusqlite::Result<CommitCompactionResponse> {
+    let mut input_table: Option<i32> = None;
+    let mut max_input_tier: u32 = 0;
     for id in &req.input_file_ids {
-        let state: Option<u32> = tx
-            .query_row("SELECT state FROM files WHERE file_id = ?1", [id], |row| {
-                row.get(0)
-            })
+        let row: Option<(u32, i32, u32)> = tx
+            .query_row(
+                "SELECT state, table_kind, tier FROM files WHERE file_id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
             .optional()?;
-        if state != Some(STATE_ACTIVE) {
+        let Some((STATE_ACTIVE, table_kind, tier)) = row else {
             return Ok(CommitCompactionResponse { committed: false });
+        };
+        match input_table {
+            None => input_table = Some(table_kind),
+            Some(expected) if expected != table_kind => {
+                return Err(sql_err(format!(
+                    "compaction input {id:?} table_kind {table_kind} does not match {expected}"
+                )));
+            }
+            Some(_) => {}
         }
+        max_input_tier = max_input_tier.max(tier);
     }
+    let expected_table =
+        input_table.ok_or_else(|| sql_err("compaction has no input files".into()))?;
     for file in &req.output_files {
+        if file.table != expected_table {
+            return Err(sql_err(format!(
+                "compaction output {:?} table_kind {} does not match input table_kind {expected_table}",
+                file.file_id, file.table
+            )));
+        }
+        if file.tier <= max_input_tier {
+            return Err(sql_err(format!(
+                "compaction output {:?} tier {} must exceed max input tier {max_input_tier}",
+                file.file_id, file.tier
+            )));
+        }
         let exists: Option<i64> = tx
             .query_row(
                 "SELECT 1 FROM files WHERE file_id = ?1",
@@ -472,9 +632,11 @@ fn pack_compaction_batches(files: Vec<CompactFileInput>) -> Vec<Vec<CompactFileI
     let mut current = Vec::new();
     let mut current_bytes = 0u64;
     for file in files {
+        if file.byte_size > MAX_COMPACTION_BYTES {
+            continue;
+        }
         let fits_count = current.len() < MAX_COMPACTION_INPUTS;
-        let fits_bytes = current.is_empty()
-            || current_bytes.saturating_add(file.byte_size) <= MAX_COMPACTION_BYTES;
+        let fits_bytes = current_bytes.saturating_add(file.byte_size) <= MAX_COMPACTION_BYTES;
         if !fits_count || !fits_bytes {
             if current.len() >= MIN_COMPACTION_FILES {
                 jobs.push(std::mem::take(&mut current));
@@ -657,7 +819,7 @@ fn matches_stat_range(filter: Option<&str>, min: Option<&str>, max: Option<&str>
         return true;
     };
     match (min, max) {
-        (Some(min), Some(max)) => !(value < min || value > max),
+        (Some(min), Some(max)) if min <= max => !(value < min || value > max),
         _ => true,
     }
 }
@@ -704,27 +866,56 @@ fn row_to_manifest(row: &rusqlite::Row<'_>) -> rusqlite::Result<ManifestFile> {
 }
 
 fn plan_query(tx: &Transaction<'_>, req: &PlanQueryRequest) -> rusqlite::Result<PlanQueryResponse> {
-    let rows = if req.start_ts_ns == 0 && req.end_ts_ns == 0 {
-        let sql = format!(
-            "SELECT {SELECT_FILE_COLS} FROM files
-             WHERE table_kind = ?1 AND state = ?2
-             ORDER BY min_ts_ns ASC, file_id ASC"
-        );
-        tx.prepare(&sql)?
-            .query_map(params![req.table, STATE_ACTIVE], row_to_manifest)?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    } else {
-        let sql = format!(
-            "SELECT {SELECT_FILE_COLS} FROM files
-             WHERE table_kind = ?1 AND state = ?2 AND max_ts_ns >= ?3 AND min_ts_ns <= ?4
-             ORDER BY min_ts_ns ASC, file_id ASC"
-        );
-        tx.prepare(&sql)?
-            .query_map(
-                params![req.table, STATE_ACTIVE, req.start_ts_ns, req.end_ts_ns],
-                row_to_manifest,
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?
+    let rows = match (req.start_ts_ns != 0, req.end_ts_ns != 0) {
+        (false, false) => {
+            let sql = format!(
+                "SELECT {SELECT_FILE_COLS} FROM files
+                 WHERE table_kind = ?1 AND state = ?2
+                 ORDER BY min_ts_ns ASC, file_id ASC"
+            );
+            tx.prepare(&sql)?
+                .query_map(params![req.table, STATE_ACTIVE], row_to_manifest)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        }
+        (true, false) => {
+            let sql = format!(
+                "SELECT {SELECT_FILE_COLS} FROM files
+                 WHERE table_kind = ?1 AND state = ?2 AND max_ts_ns >= ?3
+                 ORDER BY min_ts_ns ASC, file_id ASC"
+            );
+            tx.prepare(&sql)?
+                .query_map(
+                    params![req.table, STATE_ACTIVE, req.start_ts_ns],
+                    row_to_manifest,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        }
+        (false, true) => {
+            let sql = format!(
+                "SELECT {SELECT_FILE_COLS} FROM files
+                 WHERE table_kind = ?1 AND state = ?2 AND min_ts_ns <= ?3
+                 ORDER BY min_ts_ns ASC, file_id ASC"
+            );
+            tx.prepare(&sql)?
+                .query_map(
+                    params![req.table, STATE_ACTIVE, req.end_ts_ns],
+                    row_to_manifest,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        }
+        (true, true) => {
+            let sql = format!(
+                "SELECT {SELECT_FILE_COLS} FROM files
+                 WHERE table_kind = ?1 AND state = ?2 AND max_ts_ns >= ?3 AND min_ts_ns <= ?4
+                 ORDER BY min_ts_ns ASC, file_id ASC"
+            );
+            tx.prepare(&sql)?
+                .query_map(
+                    params![req.table, STATE_ACTIVE, req.start_ts_ns, req.end_ts_ns],
+                    row_to_manifest,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        }
     };
 
     let mut files = Vec::with_capacity(rows.len());

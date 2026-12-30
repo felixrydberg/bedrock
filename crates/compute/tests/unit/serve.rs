@@ -278,4 +278,57 @@ fn verify_analytics_catalog_actor_checks_sharding_and_region() {
     let mut bad_monthly = monthly_actor.clone();
     bad_monthly.id = foreign_id;
     assert!(verify_analytics_catalog_actor(&bad_monthly, &monthly_ds, &topo).is_err());
+
+    // Monthly shard must not reuse the dataset ID itself as actor.id.
+    let mut same_as_ns = monthly_actor;
+    same_as_ns.id = ds_id;
+    assert!(verify_analytics_catalog_actor(&same_as_ns, &monthly_ds, &topo).is_err());
+}
+
+#[test]
+fn check_analytics_purge_record_enforces_revision_owner_and_state() {
+    use bedrock_lib::analytics::{AnalyticsDataset, CatalogSharding, DatasetState};
+
+    let deleting = AnalyticsDataset {
+        version: 1,
+        tenant: "owner-a".into(),
+        name: "events".into(),
+        home_region: "eu".into(),
+        jurisdiction_pinned: true,
+        retention_days: 30,
+        catalog_sharding: CatalogSharding::Single as i32,
+        state: DatasetState::Deleting as i32,
+        created_at_ms: 1_000,
+    };
+    let active = AnalyticsDataset {
+        state: DatasetState::Active as i32,
+        ..deleting.clone()
+    };
+
+    assert!(check_analytics_purge_record("owner-a", 5, 5, Some(&deleting)).is_ok());
+    assert!(check_analytics_purge_record("owner-a", 5, 6, Some(&deleting)).is_ok());
+    assert_eq!(
+        check_analytics_purge_record("owner-a", 5, 4, Some(&deleting))
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert_eq!(
+        check_analytics_purge_record("owner-a", 5, 5, None)
+            .unwrap_err()
+            .code(),
+        tonic::Code::NotFound
+    );
+    assert_eq!(
+        check_analytics_purge_record("owner-b", 5, 5, Some(&deleting))
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    assert_eq!(
+        check_analytics_purge_record("owner-a", 5, 5, Some(&active))
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
 }
