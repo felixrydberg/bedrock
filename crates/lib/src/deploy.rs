@@ -765,15 +765,20 @@ pub struct Deployer {
 
 impl Deployer {
     /// The Worker ID that `owner` deploys `name` to, with its claim: the one it holds already, or else `name` when that is
-    /// free, or else [`unique`]. A Worker from before claims is its active deployment's owner's.
+    /// free, or else [`unique`]. A Worker from before claims is its active deployment's owner's, under either name.
     pub async fn claim(&self, owner: &str, name: &str) -> Result<(String, Claim), Error> {
         if owner.is_empty() {
             return Err(Error::Invalid("a Worker needs an owner".into()));
         }
         let ids = [name.to_owned(), unique(owner, name)];
-        let keys = [claim_key(&ids[0])?, claim_key(&ids[1])?, active_key(name)?];
-        // The active deployment of a Worker without a claim, and that deployment's owner.
-        let mut old: Option<(Vec<u8>, String)> = None;
+        let keys = [
+            claim_key(&ids[0])?,
+            claim_key(&ids[1])?,
+            active_key(&ids[0])?,
+            active_key(&ids[1])?,
+        ];
+        // For each ID, the active deployment of a Worker without a claim, and that deployment's owner.
+        let mut old: [Option<(Vec<u8>, String)>; 2] = [None, None];
         loop {
             let (mut unread, mut held) = (None, None);
             let revision = self
@@ -781,15 +786,18 @@ impl Deployer {
                     (unread, held) = (None, None);
                     let mut claims = [claimed(&found[0])?, claimed(&found[1])?];
                     let mut holders = claims.each_ref().map(|c| c.as_ref().map(|c| &c.owner));
-                    if let (None, Some(active)) = (holders[0], &found[2]) {
-                        match &old {
-                            // Without an owner it is nobody's.
-                            Some((id, owner)) if id == active => {
-                                holders[0] = Some(owner).filter(|owner| !owner.is_empty());
-                            }
-                            _ => {
-                                unread = Some(active.clone());
-                                return Ok(Vec::new());
+                    for (at, holder) in holders.iter_mut().enumerate() {
+                        if holder.is_none()
+ && let Some(active) = &found[2 + at] {
+                            match &old[at] {
+                                // Without an owner it is nobody's.
+                                Some((id, owner)) if id == active => {
+                                    *holder = Some(owner).filter(|owner| !owner.is_empty());
+                                }
+                                _ => {
+                                    unread = Some((at, active.clone()));
+                                    return Ok(Vec::new());
+                                }
                             }
                         }
                     }
@@ -820,7 +828,7 @@ impl Deployer {
             if let Some(held) = held {
                 return Ok(held);
             }
-            let Some(active) = unread else {
+            let Some((at, active)) = unread else {
                 return Err(Error::Unavailable("the claim was not decided".into()));
             };
             let id =
@@ -833,28 +841,36 @@ impl Deployer {
             })
             .await?;
             let record = decode(found.value).map_err(unavailable)?;
-            old = Some((active, record.unwrap_or_default().owner));
+            old[at] = Some((active, record.unwrap_or_default().owner));
         }
     }
 
     /// Gives up `worker_id`, so that any tenant can claim the name. The last step of deleting a Worker, after
-    /// [`Deployer::delete_worker`], its hostnames and its deployments: what is left would be the next holder's.
-    pub async fn free(&self, worker_id: &str, owner: &str) -> Result<u64, Error> {
+    /// [`Deployer::delete_worker`], its hostnames and its deployments: what is left would be the next holder's. So the
+    /// caller lists them at `revision`, and this is [`Error::Conflict`] once the namespace has moved on: list again.
+    pub async fn free(&self, worker_id: &str, owner: &str, revision: u64) -> Result<u64, Error> {
         let keys = [
             claim_key(worker_id)?,
             active_key(worker_id)?,
             cron_key(worker_id)?,
         ];
-        self.transact(&keys, |found| {
-            if own(&found[0], worker_id, owner)?.is_none() {
-                return Ok(Vec::new());
-            }
-            if found[1].is_some() || found[2].is_some() {
-                return Err(Error::Invalid(format!(
-                    "Worker {worker_id} is not deleted: it has an active deployment or a cron actor"
-                )));
-            }
-            Ok(vec![(keys[0].clone(), None)])
+        let (at, found) = self.snapshot(&keys, revision).await?;
+        if own(&found[0], worker_id, owner)?.is_none() {
+            return Ok(at);
+        }
+        if at != revision {
+            return Err(Error::Conflict(at));
+        }
+        if found[1].is_some() || found[2].is_some() {
+            return Err(Error::Invalid(format!(
+                "Worker {worker_id} is not deleted: it has an active deployment or a cron actor"
+            )));
+        }
+        let freed: Changes = vec![(keys[0].clone(), None)];
+        // After a lost acknowledgment this conflicts with its own write, and the caller's next call finds no claim.
+        retry(|| {
+            let bulks = &self.publisher.bulks;
+            bulks.commit(QUICKSILVER, NAMESPACE, freed.clone(), Some(revision))
         })
         .await
     }
@@ -1066,6 +1082,31 @@ impl Deployer {
             cron_key(worker_id)?,
             claim_key(worker_id)?,
         ];
+        // The record, the claim, and whether the deployment is active already.
+        let check = |found: &[Option<Vec<u8>>]| -> Result<(Deployment, Claim, bool), Error> {
+            let record = match decode(found[0].clone()).map_err(unavailable)? {
+                Some(record) if record.worker_id != worker_id => {
+                    return Err(Error::Invalid(format!(
+                        "deployment {deployment_id} belongs to another Worker"
+                    )));
+                }
+                Some(record) if record.is(State::Live) => record,
+                _ => {
+                    return Err(Error::Invalid(format!(
+                        "no live deployment {deployment_id}"
+                    )));
+                }
+            };
+            let claim =
+                own(&found[3], worker_id, &record.owner)?.ok_or_else(|| unclaimed(worker_id))?;
+            let active = found[1].as_deref() == Some(deployment_id.as_bytes());
+            if !active && claim.activation != expected {
+                return Err(Error::Invalid(format!(
+                    "deployment {deployment_id} is live but not active: Worker {worker_id}'s active deployment changed since"
+                )));
+            }
+            Ok((record, claim, active))
+        };
         let mut started = false;
         let mut armed: Option<String> = None;
         let mut arms = 0;
@@ -1074,27 +1115,7 @@ impl Deployer {
             let revision = self
                 .transact(&keys, |found| {
                     (unstarted, unarmed, actor) = (false, None, None);
-                    let record = match decode(found[0].clone()).map_err(unavailable)? {
-                        Some(record) if record.worker_id != worker_id => {
-                            return Err(Error::Invalid(format!(
-                                "deployment {deployment_id} belongs to another Worker"
-                            )));
-                        }
-                        Some(record) if record.is(State::Live) => record,
-                        _ => {
-                            return Err(Error::Invalid(format!(
-                                "no live deployment {deployment_id}"
-                            )));
-                        }
-                    };
-                    let claim = own(&found[3], worker_id, &record.owner)?
-                        .ok_or_else(|| unclaimed(worker_id))?;
-                    let active = found[1].as_deref() == Some(deployment_id.as_bytes());
-                    if !active && claim.activation != expected {
-                        return Err(Error::Invalid(format!(
-                            "deployment {deployment_id} is live but not active: Worker {worker_id}'s active deployment changed since"
-                        )));
-                    }
+                    let (record, claim, active) = check(found)?;
                     // A record from before its settings were checked could not start.
                     let settings = record.settings().map_err(|e| {
                         Error::Invalid(format!(
@@ -1146,8 +1167,9 @@ impl Deployer {
                 )));
             }
             arms += 1;
+            let check = |found: &[Option<Vec<u8>>]| check(found).map(drop);
             armed = self
-                .arm_cron_actor(worker_id, &region, recorded, revision)
+                .arm_cron_actor(&keys, check, worker_id, &region, recorded, revision)
                 .await?;
         }
     }
@@ -1279,9 +1301,13 @@ impl Deployer {
     }
 
     /// Before the first activation with schedules: waits until the Worker's cron actor has set its alarm. That is
-    /// `recorded`, seen `arming` at `revision`, or else a new one in `region`. `None` when another was recorded meanwhile.
+    /// `recorded`, seen `arming` at `revision`, or else a new one in `region`, recorded only while `check` still allows the
+    /// activation: its name may have passed to another tenant. `None` when another was recorded meanwhile. `keys` are
+    /// [`Deployer::commit_active`]'s.
     async fn arm_cron_actor(
         &self,
+        keys: &[Vec<u8>],
+        check: impl Fn(&[Option<Vec<u8>>]) -> Result<(), Error>,
         worker: &str,
         region: &str,
         recorded: Option<String>,
@@ -1291,16 +1317,16 @@ impl Deployer {
             Some(id) => (id, revision),
             None => {
                 let id = self.new_cron_actor(region).await?;
-                let key = cron_key(worker)?;
                 let arming = format!("{ARMING}{id}").into_bytes();
                 let mut taken = false;
                 let revision = self
-                    .transact(std::slice::from_ref(&key), |found| {
+                    .transact(keys, |found| {
+                        check(found)?;
                         // Its own write, when an acknowledgment was lost, is not another's.
-                        taken = found[0].as_ref().is_some_and(|m| *m != arming);
-                        Ok(match &found[0] {
+                        taken = found[2].as_ref().is_some_and(|m| *m != arming);
+                        Ok(match &found[2] {
                             Some(_) => Vec::new(),
-                            None => vec![(key.clone(), Some(arming.clone()))],
+                            None => vec![(keys[2].clone(), Some(arming.clone()))],
                         })
                     })
                     .await?;

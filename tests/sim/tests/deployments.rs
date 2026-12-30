@@ -518,8 +518,8 @@ async fn check(
         owner: "other".into(),
         ..record(Missing::Worker, false)
     };
-    deploy(&deployer, D, foreign, &c[..2]).await;
-    deployer.free(WORKER, "other").await.unwrap();
+    let at = deploy(&deployer, D, foreign, &c[..2]).await;
+    deployer.free(WORKER, "other", at).await.unwrap();
 
     // Assets by subdomain and by a host record, without compute.
     let revision_a = deploy(&deployer, A, record(Missing::Worker, false), &a).await;

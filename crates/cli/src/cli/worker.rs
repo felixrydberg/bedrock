@@ -34,8 +34,8 @@ pub enum Worker {
     /// another tenant has that name, the Worker gets a unique one, `{worker}-{6 characters}`, and keeps it. With the ID of
     /// an earlier deployment, serves that one again: a rollback, which leaves the queues it consumes as they are
     Deploy(Box<Upload>),
-    /// Deletes a Worker: its hostnames, cron actor and every deployment, except one made meanwhile, listed as `left`. Repeat
-    /// it if it fails or is interrupted. Its Durable Objects stay, and so do the queues it consumes, listed as
+    /// Deletes a Worker: its hostnames, cron actor and every deployment, except what was added meanwhile, listed as `left`.
+    /// Repeat it if it fails or is interrupted. Its Durable Objects stay, and so do the queues it consumes, listed as
     /// `still_consumer_of`: they keep naming it as their consumer
     Delete { worker: String },
     /// Also serves a deployed Worker at another hostname, such as your own domain; uploads nothing
@@ -147,7 +147,7 @@ pub async fn workers(
         }
         Worker::Get { worker } => {
             let mut workers = summaries(&records(cluster).await?);
-            let id = meant(&workers, &worker, tenant.as_ref().unwrap_or(&acting));
+            let id = meant(&workers, &worker, &acting);
             let mut found = workers
                 .remove(&id)
                 .ok_or_else(|| format!("no Worker {worker}"))?;
@@ -158,18 +158,13 @@ pub async fn workers(
             let Some(id) = &upload.deployment else {
                 return deploy(cluster, *upload, acting).await;
             };
-            let (worker, _) = owned(cluster, &upload.worker, tenant.as_deref(), &acting).await?;
-            if let Some(tenant) = tenant {
-                check_deployment_owner(cluster, id, &tenant).await?;
-            }
+            let worker = owned(cluster, &upload.worker, &acting).await?;
+            check_deployment_owner(cluster, id, &acting).await?;
             let deployer = cluster.deployer()?;
             let claim = match claim(cluster, &worker).await? {
                 Some(claim) => claim,
                 // From before names were claimed.
-                None => {
-                    let (_, record) = stored(cluster, id).await?;
-                    deployer.claim(&record.owner, &worker).await?.1
-                }
+                None => deployer.claim(&acting, &worker).await?.1,
             };
             let revision = deployer.activate(&worker, id, &claim.activation).await?;
             Ok(json!({
@@ -181,17 +176,17 @@ pub async fn workers(
             })
             .into())
         }
-        Worker::Delete { worker } => delete(cluster, &worker, tenant, acting).await,
+        Worker::Delete { worker } => delete(cluster, &worker, &acting).await,
         Worker::Route { worker, hostname } => {
-            let (worker, owner) = owned(cluster, &worker, tenant.as_deref(), &acting).await?;
+            let worker = owned(cluster, &worker, &acting).await?;
             let deployer = cluster.deployer()?;
-            let revision = deployer.route(&hostname, &worker, &owner).await?;
+            let revision = deployer.route(&hostname, &worker, &acting).await?;
             Ok(json!({ "worker": worker, "hostname": hostname, "revision": revision }).into())
         }
         Worker::Unroute { worker, hostname } => {
-            let (worker, owner) = owned(cluster, &worker, tenant.as_deref(), &acting).await?;
+            let worker = owned(cluster, &worker, &acting).await?;
             let deployer = cluster.deployer()?;
-            let revision = deployer.unroute(&hostname, &worker, &owner).await?;
+            let revision = deployer.unroute(&hostname, &worker, &acting).await?;
             Ok(json!({ "unrouted": hostname, "revision": revision }).into())
         }
     }
@@ -212,23 +207,13 @@ pub(super) fn meant(workers: &BTreeMap<String, Value>, name: &str, tenant: &str)
     }
 }
 
-/// The ID of the Worker meant by `name` and its tenant, refused when that is not `tenant`, the `--tenant` given. The
-/// deployer checks the tenant again when it commits.
-async fn owned(
-    cluster: &Cluster,
-    name: &str,
-    tenant: Option<&str>,
-    acting: &str,
-) -> Result<(String, String)> {
+/// The ID of the Worker that `tenant` means by `name`, refused when that is another tenant's. The deployer checks the
+/// tenant again when it commits.
+async fn owned(cluster: &Cluster, name: &str, tenant: &str) -> Result<String> {
     let workers = summaries(&records(cluster).await?);
-    let id = meant(&workers, name, tenant.unwrap_or(acting));
-    let found = workers.get(&id);
-    if let Some(tenant) = tenant {
-        belongs(&id, found, tenant)?;
-    }
-    let owner = found.and_then(|worker| worker["tenant"].as_str());
-    let owner = owner.or(tenant).unwrap_or(acting).to_owned();
-    Ok((id, owner))
+    let id = meant(&workers, name, tenant);
+    belongs(&id, workers.get(&id), tenant)?;
+    Ok(id)
 }
 
 /// Who holds the Worker ID `worker`, and its latest activation.
@@ -984,15 +969,10 @@ fn content_type(path: &Path) -> &'static str {
 /// The active deployment first, so nothing reaches the Worker while the rest goes. A hostname is added only while there
 /// is one, so none is missed after that. The name goes last, so what an interrupted delete leaves passes to nobody. A
 /// repeat deletes what is left.
-async fn delete(
-    cluster: &Cluster,
-    name: &str,
-    tenant: Option<String>,
-    acting: String,
-) -> Result<Answer> {
+async fn delete(cluster: &Cluster, name: &str, tenant: &str) -> Result<Answer> {
     let rows = records(cluster).await?;
     let mut workers = summaries(&rows);
-    let worker = &meant(&workers, name, tenant.as_ref().unwrap_or(&acting));
+    let worker = &meant(&workers, name, tenant);
     let found = workers.remove(worker);
     let (_, kept) = cluster.rows(CDN, ASSETS, "").await?;
     let listed = listed(worker, &rows, &kept);
@@ -1000,39 +980,47 @@ async fn delete(
         return Err(format!("no Worker {worker}").into());
     }
     // What is deleted below is what this read found, so its owner counts, not that of another read.
-    if let Some(tenant) = &tenant {
-        belongs(worker, found.as_ref(), tenant)?;
-    }
-    let owner = found.as_ref().and_then(|found| found["tenant"].as_str());
-    let owner = owner.or(tenant.as_deref()).unwrap_or(&acting);
+    belongs(worker, found.as_ref(), tenant)?;
     let deployer = cluster.deployer()?;
-    let revision = deployer.delete_worker(worker, owner).await?;
+    let mut revision = deployer.delete_worker(worker, tenant).await?;
     let (_, hosts) = (cluster.list(QUICKSILVER, NAMESPACE, "host/", revision)).await?;
     for (key, _) in hosts.iter().filter(|(_, of)| of == worker.as_bytes()) {
         let hostname = std::str::from_utf8(&key["host/".len()..])?;
-        deployer.unroute(hostname, worker, owner).await?;
+        revision = deployer.unroute(hostname, worker, tenant).await?;
     }
     for id in &listed {
         (release(cluster, id).await)
             .map_err(|e| format!("deployment {id}: {e}; repeat this to finish"))?;
     }
-    // From that revision on, the read shows every deployment that it took offline.
-    let (_, entries) = (cluster.list(QUICKSILVER, NAMESPACE, "deployment/", revision)).await?;
-    let rows: Vec<_> = (entries.iter())
-        .map(|(key, value)| decode::row(QUICKSILVER, NAMESPACE, key, value))
-        .collect();
-    let left = unlisted(&rows, worker, &listed);
-    if left.is_empty() {
-        deployer.free(worker, owner).await?;
-    } else {
-        eprintln!("error: {worker} was deployed again meanwhile; repeat this to delete that too");
-    }
+    let mut tries = 1;
+    let left = loop {
+        // The name is given up only while nothing has changed since this read.
+        let (at, entries) = (cluster.list(QUICKSILVER, NAMESPACE, "", revision)).await?;
+        let rows: Vec<_> = (entries.iter())
+            .map(|(key, value)| decode::row(QUICKSILVER, NAMESPACE, key, value))
+            .collect();
+        let left = unlisted(&rows, worker, &listed);
+        if !left.is_empty() {
+            eprintln!(
+                "error: {worker} was deployed again meanwhile; repeat this to delete that too"
+            );
+            break left;
+        }
+        match deployer.free(worker, tenant, at).await {
+            Ok(_) => break left,
+            Err(cdn::Error::Conflict(head)) if tries < TRIES => {
+                tries += 1;
+                revision = head;
+            }
+            Err(e) => return Err(format!("{e}; repeat this to finish").into()),
+        }
+    };
     let (_, rows) = cluster.rows(QUICKSILVER, actors::NAMESPACE, "").await?;
     let queues = (rows.iter())
-        .filter(|row| row.kind == "queue" && row.tenant.as_deref() == Some(owner))
+        .filter(|row| row.kind == "queue" && row.tenant.as_deref() == Some(tenant))
         .filter(|row| {
             let consumer = row.value["consumer"]["worker"].as_str();
-            consumer.is_some_and(|name| name == worker || deploy::unique(owner, name) == *worker)
+            consumer.is_some_and(|name| name == worker || deploy::unique(tenant, name) == *worker)
         })
         .map(|row| &row.value["name"]);
     let queues: Vec<_> = queues.collect();
@@ -1058,12 +1046,16 @@ pub(super) fn listed(worker: &str, deployments: &[Row], kept: &[Row]) -> Vec<Str
         .collect()
 }
 
-/// The Worker's deployments that are not among `listed`.
-pub(super) fn unlisted<'a>(rows: &'a [Row], worker: &str, listed: &[String]) -> Vec<&'a str> {
+/// The Worker's hostnames, and its deployments that are not among `listed`.
+pub(super) fn unlisted(rows: &[Row], worker: &str, listed: &[String]) -> Vec<String> {
     (rows.iter())
-        .filter(|row| row.kind == "deployment" && !row.deleted() && row.value["worker"] == worker)
-        .map(Row::id)
-        .filter(|id| listed.iter().all(|listed| listed != id))
+        .filter(|row| match row.kind {
+            "deployment" => !row.deleted() && row.value["worker"] == worker,
+            "host" => row.value == worker,
+            _ => false,
+        })
+        .map(|row| row.id().to_owned())
+        .filter(|id| !listed.contains(id))
         .collect()
 }
 
@@ -1071,10 +1063,12 @@ pub async fn deployments(
     cluster: &Cluster,
     command: Deployment,
     tenant: Option<String>,
+    acting: String,
 ) -> Result<Answer> {
     match command {
         Deployment::List { worker } => {
             let mut rows = records(cluster).await?;
+            let worker = worker.map(|name| meant(&summaries(&rows), &name, &acting));
             rows.retain(|row| {
                 let wanted = worker.as_ref();
                 row.kind == "deployment" && wanted.is_none_or(|w| row.value["worker"] == w.as_str())
@@ -1168,12 +1162,14 @@ async fn artifacts(cluster: &Cluster, id: &str, record: &deploy::Deployment) -> 
     Ok(files)
 }
 
-pub async fn cdn(cluster: &Cluster, command: Cdn) -> Result<Answer> {
+pub async fn cdn(cluster: &Cluster, command: Cdn, acting: String) -> Result<Answer> {
     let sha256 = match command {
         Cdn::Get { sha256 } => sha256,
         Cdn::List { worker } => {
             let (revision, kept) = cluster.rows(CDN, ASSETS, "").await?;
-            let mut files = files(&kept, &records(cluster).await?);
+            let deployments = records(cluster).await?;
+            let worker = worker.map(|name| meant(&summaries(&deployments), &name, &acting));
+            let mut files = files(&kept, &deployments);
             files.retain(|file| {
                 (worker.as_ref()).is_none_or(|worker| file["worker"] == worker.as_str())
             });

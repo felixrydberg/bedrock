@@ -941,14 +941,25 @@ async fn names(client: &Client, full: &Deployer) -> String {
         refused(full.route("x.example.com", worker, owner).await, theirs);
         refused(full.unroute("x.example.com", worker, owner).await, theirs);
         refused(full.delete_worker(worker, owner).await, theirs);
-        refused(full.free(worker, owner).await, theirs);
+        refused(full.free(worker, owner, revision).await, theirs);
         serves(worker, revision, active).await;
     }
 
     // The name passes on only once its Worker is deleted, and not to a tenant that has an address already.
-    refused(full.free("shop", first.0).await, "is not deleted");
-    full.delete_worker("shop", first.0).await.unwrap();
-    full.free("shop", first.0).await.unwrap();
+    let at = full.activate("shop", first.2, "").await.unwrap();
+    refused(full.free("shop", first.0, at).await, "is not deleted");
+    // Nor over a deployment made since its caller looked for them.
+    let at = full.delete_worker("shop", first.0).await.unwrap();
+    full.deploy(of("s-late", first.0, "shop", false))
+        .await
+        .unwrap();
+    assert!(matches!(
+        full.free("shop", first.0, at).await,
+        Err(Error::Conflict(_))
+    ));
+    full.delete("shop", "s-late", &site).await.unwrap();
+    let at = full.delete_worker("shop", first.0).await.unwrap();
+    full.free("shop", first.0, at).await.unwrap();
     assert_eq!(full.claim(second.0, "shop").await.unwrap().0, second.1);
     let (worker, claim) = full.claim("three", "shop").await.unwrap();
     assert_eq!(worker, "shop");
@@ -973,7 +984,8 @@ async fn names(client: &Client, full: &Deployer) -> String {
     serves("shop", revision, "v1").await;
     full.delete_worker("shop", "three").await.unwrap();
     refused(later("v1", true).await, "changed since");
-    full.free("shop", "three").await.unwrap();
+    let at = full.delete_worker("shop", "three").await.unwrap();
+    full.free("shop", "three", at).await.unwrap();
     full.claim("three", "shop").await.unwrap();
     refused(later("v3", true).await, "changed since");
     // Without one in between, the rerun activates.
@@ -983,20 +995,28 @@ async fn names(client: &Client, full: &Deployer) -> String {
     assert_eq!(later("v5", true).await.map(|_| ()), Ok(()));
 
     // A Worker from before names were claimed is still its tenant's.
-    let key = deploy::claim_key("shop").unwrap();
-    (full.publisher.bulks)
-        .commit(
-            QUICKSILVER_DATASET,
-            deploy::NAMESPACE,
-            vec![(key, None)],
-            None,
-        )
-        .await
-        .unwrap();
+    let unclaim = async |worker: &str| {
+        let change = vec![(deploy::claim_key(worker).unwrap(), None)];
+        let bulks = &full.publisher.bulks;
+        bulks
+            .commit(QUICKSILVER_DATASET, deploy::NAMESPACE, change, None)
+            .await
+            .unwrap();
+    };
+    unclaim("shop").await;
     let four = full.claim("four", "shop").await.unwrap().0;
     assert_eq!(four, deploy::unique("four", "shop"));
     assert_eq!(full.claim("three", "shop").await.unwrap().0, "shop");
     serves("shop", revision, "v5").await;
+    // Also when its name is the one that another tenant would get as its unique one.
+    let taken = deploy::unique("six", "shop");
+    assert_eq!(full.claim("five", &taken).await.unwrap().0, taken);
+    full.deploy(of("s-five", "five", &taken, true))
+        .await
+        .unwrap();
+    unclaim(&taken).await;
+    refused(full.claim("six", "shop").await.map(|_| 0), "both taken");
+    assert_eq!(full.claim("five", &taken).await.unwrap().0, taken);
     "names are held by one tenant, and reruns replace nothing later".into()
 }
 

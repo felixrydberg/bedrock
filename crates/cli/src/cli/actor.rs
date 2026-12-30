@@ -37,7 +37,8 @@ pub enum Actor {
     /// Every record that names actors: Durable Object and workflow namespaces, D1 databases, KV namespaces and queues.
     /// The objects inside a Durable Object namespace are not listed anywhere
     List,
-    /// Creates the actor namespace of a Worker's class; `worker deploy` does it for the classes it binds
+    /// Creates the actor namespace of a Worker's class, and claims the Worker's name if it is new; `worker deploy` does it
+    /// for the classes it binds
     Create {
         worker: String,
         class: String,
@@ -123,6 +124,8 @@ pub async fn actors(
             kind,
         } => {
             let kind = Kind::parse(&kind).expect("one of the values clap accepts");
+            // As a deploy does, so that both name the same Worker.
+            let (worker, _) = cluster.deployer()?.claim(&acting, &worker).await?;
             let (id, _) = namespace(cluster, &acting, &worker, &class, kind).await?;
             Ok(json!({ "namespace": id, "worker": worker, "class": class }).into())
         }

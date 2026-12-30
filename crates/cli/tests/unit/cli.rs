@@ -233,13 +233,15 @@ fn a_repeated_delete_finds_what_was_not_released() {
 }
 
 #[test]
-fn a_deployment_made_during_a_delete_is_left() {
+fn what_was_added_during_a_delete_is_left() {
     let rows = [
         quicksilver("deployments", "deployment/d1", &deployment(State::Live)),
         quicksilver("deployments", "deployment/d2", &deployment(State::Deleted)),
         quicksilver("deployments", "deployment/d3", &deployment(State::Live)),
+        quicksilver("deployments", "host/www.example.com", b"site"),
     ];
-    assert_eq!(worker::unlisted(&rows, "site", &["d1".into()]), ["d3"]);
+    let left = worker::unlisted(&rows, "site", &["d1".into()]);
+    assert_eq!(left, ["d3", "www.example.com"]);
     assert!(worker::unlisted(&rows, "other", &[]).is_empty());
 }
 

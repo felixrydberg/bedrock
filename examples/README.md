@@ -101,7 +101,7 @@ bedrock-cli worker route site www.localhost
 bedrock-cli worker unroute site www.localhost
 bedrock-cli tenant create acme
 bedrock-cli --tenant acme worker deploy acme-site --assets /examples/site/public
-bedrock-cli worker delete acme-site
+bedrock-cli --tenant acme worker delete acme-site
 bedrock-cli tenant delete acme
 ```
 
