@@ -5,11 +5,12 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use axum::body::Bytes;
+use bedrock_lib::analytics::catalog::MemoryCatalogStore;
 use bedrock_lib::analytics::dataset::FORMAT_VERSION;
-use bedrock_lib::analytics::pb::register_file_response::Status as RegisterStatus;
 use bedrock_lib::analytics::pb::{self, SlotRefusal};
 use bedrock_lib::analytics::{
-    AnalyticsDataset, CatalogSharding, DatasetState, EventRow, RowBatch, TableKind,
+    AnalyticsDataset, CatalogError, CatalogGet, CatalogObjectStore, CatalogPutMode, DatasetState,
+    EventRow, RegisterOutcome, RowBatch, S3Catalog, S3CatalogConfig, TableKind,
     read_encrypted_parquet,
 };
 use bedrock_lib::crypto::analytics::{
@@ -25,9 +26,12 @@ use bedrock_lib::storage::memory::MemoryEngine;
 use bedrock_lib::transport::Caller;
 use tonic::{Code, Request, Status};
 
-use bedrock_analytics::flusher::{CatalogClient, Flusher, MemoryParquetStore};
+use bedrock_analytics::flusher::{CatalogClient, Flusher, MemoryParquetStore, S3CatalogClient};
 use bedrock_analytics::ingest::{
     DatasetReader, IngestOutcome, IngestRouter, IngestService, check_ingest_caller,
+};
+use bedrock_analytics::maintainer::{
+    CompactionDispatcher, DatasetDirectory, DatasetOwnerCheck, Maintainer, MaintainerConfig,
 };
 use bedrock_analytics::quorum::{QuorumWriter, SlotClient, SlotEndpoint};
 use bedrock_analytics::repair::{HOLD, Repair, RepairPeers, Source};
@@ -39,15 +43,13 @@ const DATASET: &str = "eu_ds0000000000000000000001";
 const REGION: &str = "eu";
 const SOURCE: &str = "eu:0";
 
-fn sample_dataset(home_region: &str, pinned: bool, state: DatasetState) -> AnalyticsDataset {
+fn sample_dataset(home_region: &str, state: DatasetState) -> AnalyticsDataset {
     AnalyticsDataset {
         version: FORMAT_VERSION,
         tenant: TENANT.into(),
         name: "events".into(),
         home_region: home_region.into(),
-        jurisdiction_pinned: pinned,
         retention_days: 30,
-        catalog_sharding: CatalogSharding::Single as i32,
         state: state as i32,
         created_at_ms: 1_700_000_000_000,
     }
@@ -59,21 +61,16 @@ async fn make_resolver(region: &str) -> Arc<AnalyticsKeyResolver> {
     let dek = Dek::generate();
     let wrapped = kms.wrap(&kek, &dek).await.unwrap();
     let providers = Arc::new(RegionKeyProviders::new().with_region(region, kms));
-    let mut wrapped_deks = BTreeMap::new();
-    let mut kek_refs = BTreeMap::new();
-    wrapped_deks.insert(region.to_owned(), wrapped.into_bytes());
-    kek_refs.insert(region.to_owned(), kek.as_str().to_owned());
     let record = AnalyticsDatasetKeys {
         format_version: KEY_FORMAT_VERSION,
         tenant_id: TENANT.into(),
         dataset_id: DATASET.into(),
         home_region: region.into(),
-        jurisdiction_pinned: true,
         active_version: 1,
         versions: vec![AnalyticsKeyVersion {
             key_version: 1,
-            wrapped_deks,
-            kek_refs,
+            wrapped_dek: wrapped.into_bytes(),
+            kek_ref: kek.as_str().to_owned(),
             created_at_ms: 1_700_000_000_000,
         }],
         updated_at_ms: 1_700_000_000_000,
@@ -260,70 +257,103 @@ impl SlotClient for InMemoryCluster {
     }
 }
 
+#[derive(Clone, Debug)]
+struct RecordedRegister {
+    start_seq: u64,
+    end_seq: u64,
+    files: Vec<pb::ManifestFileInput>,
+}
+
 struct StubCatalog {
     watermark: Mutex<u64>,
-    status: Mutex<RegisterStatus>,
+    mode: Mutex<StubOutcome>,
     response_watermark: Mutex<Option<u64>>,
-    calls: Mutex<Vec<pb::RegisterFileRequest>>,
+    calls: Mutex<Vec<RecordedRegister>>,
     events: Mutex<Vec<String>>,
+}
+
+#[derive(Clone, Copy)]
+enum StubOutcome {
+    Registered,
+    AlreadyRegistered,
+    Gap,
 }
 
 impl StubCatalog {
     fn new(watermark: u64) -> Self {
         Self {
             watermark: Mutex::new(watermark),
-            status: Mutex::new(RegisterStatus::Registered),
+            mode: Mutex::new(StubOutcome::Registered),
             response_watermark: Mutex::new(None),
             calls: Mutex::new(Vec::new()),
             events: Mutex::new(Vec::new()),
         }
     }
 
-    fn set_response(&self, status: RegisterStatus, wm: u64) {
-        *self.status.lock().unwrap() = status;
+    fn set_response(&self, mode: StubOutcome, wm: u64) {
+        *self.mode.lock().unwrap() = mode;
         *self.response_watermark.lock().unwrap() = Some(wm);
     }
 
-    fn register_calls(&self) -> Vec<pb::RegisterFileRequest> {
+    fn register_calls(&self) -> Vec<RecordedRegister> {
         self.calls.lock().unwrap().clone()
     }
 }
 
 #[async_trait]
 impl CatalogClient for StubCatalog {
-    async fn get_watermark(&self, _source_id: &str) -> Result<u64, Status> {
+    async fn get_watermark(
+        &self,
+        _tenant_id: &str,
+        _dataset_id: &str,
+        _source_id: &str,
+    ) -> Result<u64, Status> {
         Ok(*self.watermark.lock().unwrap())
     }
 
     async fn register_file(
         &self,
-        req: pb::RegisterFileRequest,
-    ) -> Result<pb::RegisterFileResponse, Status> {
+        _tenant_id: &str,
+        _dataset_id: &str,
+        _source_id: &str,
+        start_seq: u64,
+        end_seq: u64,
+        files: Vec<pb::ManifestFileInput>,
+    ) -> Result<(RegisterOutcome, u64), Status> {
         self.events
             .lock()
             .unwrap()
-            .push(format!("register:{}-{}", req.start_seq, req.end_seq));
-        let status = *self.status.lock().unwrap();
+            .push(format!("register:{start_seq}-{end_seq}"));
+        let mode = *self.mode.lock().unwrap();
         let wm = match *self.response_watermark.lock().unwrap() {
             Some(explicit) => explicit,
             None => {
                 if matches!(
-                    status,
-                    RegisterStatus::Registered | RegisterStatus::AlreadyRegistered
+                    mode,
+                    StubOutcome::Registered | StubOutcome::AlreadyRegistered
                 ) {
                     let mut cur = self.watermark.lock().unwrap();
-                    *cur = (*cur).max(req.end_seq);
+                    *cur = (*cur).max(end_seq);
                     *cur
                 } else {
                     *self.watermark.lock().unwrap()
                 }
             }
         };
-        self.calls.lock().unwrap().push(req);
-        Ok(pb::RegisterFileResponse {
-            status: status as i32,
-            watermark: wm,
-        })
+        let outcome = match mode {
+            StubOutcome::Registered => RegisterOutcome::Registered {
+                watermark: wm,
+                manifest_ids: Vec::new(),
+            },
+            StubOutcome::AlreadyRegistered => RegisterOutcome::AlreadyRegistered { watermark: wm },
+            StubOutcome::Gap => RegisterOutcome::Gap { watermark: wm },
+        };
+        self.calls.lock().unwrap().push(RecordedRegister {
+            start_seq,
+            end_seq,
+            files,
+        });
+        Ok((outcome, wm))
     }
 }
 
@@ -736,7 +766,7 @@ async fn rules_5_6_10_and_e05_encrypted_wal_and_parquet_flusher() {
     assert_eq!(snap_entries.len(), 3, "slot-0 holds seq 1..=3");
 
     // First test GAP response: must NOT truncate!
-    catalog.set_response(RegisterStatus::Gap, 0);
+    catalog.set_response(StubOutcome::Gap, 0);
     let parquet_store = Arc::new(MemoryParquetStore::new());
     let flusher = Flusher::new(
         parquet_store.clone(),
@@ -745,7 +775,7 @@ async fn rules_5_6_10_and_e05_encrypted_wal_and_parquet_flusher() {
         None,
         0,
     );
-    let dataset = sample_dataset(REGION, true, DatasetState::Active);
+    let dataset = sample_dataset(REGION, DatasetState::Active);
     let gap_out = flusher
         .flush_entries(
             DATASET,
@@ -760,12 +790,12 @@ async fn rules_5_6_10_and_e05_encrypted_wal_and_parquet_flusher() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(gap_out.status, RegisterStatus::Gap);
+    assert_eq!(gap_out.status, RegisterOutcome::Gap { watermark: 0 });
     assert_eq!(gap_out.truncated_to, None);
     assert_eq!(s0.read_slot(&key).unwrap().flushed, 0);
 
     // Now test Registered with watermark capped at 1 -> Rule 10 truncates ONLY through min(2, 1) = 1.
-    catalog.set_response(RegisterStatus::Registered, 1);
+    catalog.set_response(StubOutcome::Registered, 1);
     let parquet_store2 = Arc::new(MemoryParquetStore::new());
     let flusher2 = Flusher::new(
         parquet_store2.clone(),
@@ -806,15 +836,16 @@ async fn rules_5_6_10_and_e05_encrypted_wal_and_parquet_flusher() {
     );
 
     // Rule 6: RegisterFile called ONCE per flush with ALL hour-partition files.
+    // `S3Catalog::register_file` uses half-open `(cur_flushed, end_seq]`.
     let reg_calls = catalog.register_calls();
     let last_reg = reg_calls.last().unwrap();
     assert_eq!(last_reg.files.len(), 2);
-    assert_eq!(last_reg.start_seq, 1);
+    assert_eq!(last_reg.start_seq, 0);
     assert_eq!(last_reg.end_seq, 2);
     assert_ne!(last_reg.files[0].hr, last_reg.files[1].hr);
 
     // AlreadyRegistered also allows truncating through min(end_seq, watermark).
-    catalog.set_response(RegisterStatus::AlreadyRegistered, 2);
+    catalog.set_response(StubOutcome::AlreadyRegistered, 2);
     let already_out = flusher2
         .flush_entries(
             DATASET,
@@ -829,7 +860,10 @@ async fn rules_5_6_10_and_e05_encrypted_wal_and_parquet_flusher() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(already_out.status, RegisterStatus::AlreadyRegistered);
+    assert_eq!(
+        already_out.status,
+        RegisterOutcome::AlreadyRegistered { watermark: 2 }
+    );
     assert_eq!(already_out.truncated_to, Some(2));
     assert_eq!(s0.read_slot(&key).unwrap().flushed, 2);
 
@@ -919,7 +953,7 @@ async fn residency_rejects_foreign_pinned_and_deleting_before_wal() {
     let svc_foreign = IngestService::new(
         "us",
         Arc::new(StubDatasetReader {
-            dataset: Some(sample_dataset("eu", true, DatasetState::Active)),
+            dataset: Some(sample_dataset("eu", DatasetState::Active)),
         }),
         router.clone(),
         None,
@@ -940,7 +974,7 @@ async fn residency_rejects_foreign_pinned_and_deleting_before_wal() {
     let svc_deleting = IngestService::new(
         "eu",
         Arc::new(StubDatasetReader {
-            dataset: Some(sample_dataset("eu", true, DatasetState::Deleting)),
+            dataset: Some(sample_dataset("eu", DatasetState::Deleting)),
         }),
         router.clone(),
         None,
@@ -1392,19 +1426,18 @@ async fn flusher_overwrites_client_committed_at_handles_key_rotation_noop_only_a
         tenant_id: TENANT.into(),
         dataset_id: DATASET.into(),
         home_region: REGION.into(),
-        jurisdiction_pinned: true,
         active_version: 2,
         versions: vec![
             AnalyticsKeyVersion {
                 key_version: 1,
-                wrapped_deks: BTreeMap::from([(REGION.to_owned(), w1.into_bytes())]),
-                kek_refs: BTreeMap::from([(REGION.to_owned(), kek.as_str().to_owned())]),
+                wrapped_dek: w1.into_bytes(),
+                kek_ref: kek.as_str().to_owned(),
                 created_at_ms: 100,
             },
             AnalyticsKeyVersion {
                 key_version: 2,
-                wrapped_deks: BTreeMap::from([(REGION.to_owned(), w2.into_bytes())]),
-                kek_refs: BTreeMap::from([(REGION.to_owned(), kek.as_str().to_owned())]),
+                wrapped_dek: w2.into_bytes(),
+                kek_ref: kek.as_str().to_owned(),
                 created_at_ms: 200,
             },
         ],
@@ -1466,7 +1499,7 @@ async fn flusher_overwrites_client_committed_at_handles_key_rotation_noop_only_a
         None,
         0,
     );
-    let dataset = sample_dataset(REGION, true, DatasetState::Active);
+    let dataset = sample_dataset(REGION, DatasetState::Active);
 
     // Take all slots offline so truncate fails -> `truncated_to` must be None.
     cluster.set_offline("slot-0", true);
@@ -1526,7 +1559,8 @@ async fn flusher_overwrites_client_committed_at_handles_key_rotation_noop_only_a
         }
     }
 
-    // NOOP-only flush registers 0 files and advances watermark.
+    // NOOP-only flush skips S3Catalog::register_file (which rejects empty file lists) and leaves
+    // the NOOP buffered to coalesce with the next DATA batch.
     cluster.set_offline("slot-0", false);
     cluster.set_offline("slot-1", false);
     cluster.set_offline("slot-2", false);
@@ -1550,10 +1584,8 @@ async fn flusher_overwrites_client_committed_at_handles_key_rotation_noop_only_a
             &slot_endpoints(),
         )
         .await
-        .unwrap()
         .unwrap();
-    assert_eq!(noop_out.files_written, 0);
-    assert_eq!(noop_out.status, RegisterStatus::Registered);
+    assert!(noop_out.is_none());
 }
 
 #[test]
@@ -1649,7 +1681,7 @@ async fn ingest_table_mismatch_and_redirect() {
     let svc = IngestService::new(
         "eu",
         Arc::new(StubDatasetReader {
-            dataset: Some(sample_dataset("eu", true, DatasetState::Active)),
+            dataset: Some(sample_dataset("eu", DatasetState::Active)),
         }),
         Arc::new(RedirectRouter),
         None,
@@ -1765,80 +1797,6 @@ async fn repair_waits_for_hold_and_keeps_repaired_when_peer_meta_repaired() {
     assert!(
         local.repaired().contains(key.hash),
         "clean must be false when copied slot record is repaired == true"
-    );
-}
-
-#[tokio::test]
-async fn flusher_rejects_multi_month_monthly_dataset_before_put_object() {
-    let s0 = make_store();
-    let s1 = make_store();
-    let s2 = make_store();
-    let cluster = Arc::new(InMemoryCluster::new([s0.clone(), s1, s2]));
-    let catalog = Arc::new(StubCatalog::new(0));
-    let keys = make_resolver(REGION).await;
-    let writer = QuorumWriter::new(
-        DATASET,
-        TENANT,
-        SOURCE,
-        leader("slot-0"),
-        slot_endpoints(),
-        cluster.clone(),
-        catalog.clone(),
-        keys.clone(),
-        0,
-    );
-    writer.claim_leadership().await.unwrap(); // NOOP at seq=1
-
-    // 2023-11-30T23:59:59Z and 2023-12-01T00:00:01Z (two calendar months).
-    let nov_ns = 1_701_388_799_000_000_000i64;
-    let dec_ns = 1_701_388_801_000_000_000i64;
-    let spanning = RowBatch::Events(vec![
-        EventRow {
-            timestamp_ns: nov_ns,
-            committed_at_ms: 1,
-            event_name: "nov".into(),
-            index_key: None,
-            value: None,
-            attributes_json: None,
-        },
-        EventRow {
-            timestamp_ns: dec_ns,
-            committed_at_ms: 1,
-            event_name: "dec".into(),
-            index_key: None,
-            value: None,
-            attributes_json: None,
-        },
-    ]);
-    writer
-        .append_batch(&spanning, 1_701_388_800_000)
-        .await
-        .unwrap();
-
-    let key = SlotKey::new(DATASET, SOURCE).unwrap();
-    let entries = s0.committed_entries(&key, 100).unwrap().1;
-    let parquet_store = Arc::new(MemoryParquetStore::new());
-    let flusher = Flusher::new(parquet_store.clone(), keys, cluster, None, 0);
-    let mut monthly = sample_dataset(REGION, true, DatasetState::Active);
-    monthly.catalog_sharding = CatalogSharding::Monthly as i32;
-
-    let err = flusher
-        .flush_entries(
-            DATASET,
-            &monthly,
-            SOURCE,
-            0,
-            2,
-            &entries,
-            catalog.as_ref(),
-            &slot_endpoints(),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), Code::FailedPrecondition);
-    assert!(
-        parquet_store.list().is_empty(),
-        "put_object must not be called when monthly flush spans multiple months"
     );
 }
 
@@ -2029,26 +1987,36 @@ async fn flusher_reconciles_overlap_by_truncating_and_retrying_suffix() {
     }
     #[async_trait]
     impl CatalogClient for OverlapOnceCatalog {
-        async fn get_watermark(&self, _source_id: &str) -> Result<u64, Status> {
+        async fn get_watermark(
+            &self,
+            _tenant_id: &str,
+            _dataset_id: &str,
+            _source_id: &str,
+        ) -> Result<u64, Status> {
             Ok(0)
         }
         async fn register_file(
             &self,
-            req: pb::RegisterFileRequest,
-        ) -> Result<pb::RegisterFileResponse, Status> {
+            _tenant_id: &str,
+            _dataset_id: &str,
+            _source_id: &str,
+            start_seq: u64,
+            end_seq: u64,
+            _files: Vec<pb::ManifestFileInput>,
+        ) -> Result<(RegisterOutcome, u64), Status> {
             let mut calls = self.calls.lock().unwrap();
-            calls.push((req.start_seq, req.end_seq));
+            calls.push((start_seq, end_seq));
             if calls.len() == 1 {
                 // Simulate lost reply for seq 1..=2: catalog reports Overlap with watermark=2.
-                Ok(pb::RegisterFileResponse {
-                    status: RegisterStatus::Overlap as i32,
-                    watermark: 2,
-                })
+                Ok((RegisterOutcome::Overlap { watermark: 2 }, 2))
             } else {
-                Ok(pb::RegisterFileResponse {
-                    status: RegisterStatus::Registered as i32,
-                    watermark: req.end_seq,
-                })
+                Ok((
+                    RegisterOutcome::Registered {
+                        watermark: end_seq,
+                        manifest_ids: Vec::new(),
+                    },
+                    end_seq,
+                ))
             }
         }
     }
@@ -2080,7 +2048,7 @@ async fn flusher_reconciles_overlap_by_truncating_and_retrying_suffix() {
     let key = SlotKey::new(DATASET, SOURCE).unwrap();
     let entries = s0.committed_entries(&key, 100).unwrap().1;
     let flusher = Flusher::new(Arc::new(MemoryParquetStore::new()), keys, cluster, None, 0);
-    let dataset = sample_dataset(REGION, true, DatasetState::Active);
+    let dataset = sample_dataset(REGION, DatasetState::Active);
 
     let out = flusher
         .flush_entries(
@@ -2096,130 +2064,18 @@ async fn flusher_reconciles_overlap_by_truncating_and_retrying_suffix() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(out.status, RegisterStatus::Registered);
+    assert_eq!(
+        out.status,
+        RegisterOutcome::Registered {
+            watermark: 3,
+            manifest_ids: Vec::new(),
+        }
+    );
     assert_eq!(out.start_seq, 3);
     assert_eq!(out.end_seq, 3);
     assert_eq!(out.truncated_to, Some(3));
     assert_eq!(s0.read_slot(&key).unwrap().flushed, 3);
-    assert_eq!(*catalog.calls.lock().unwrap(), vec![(1, 3), (3, 3)]);
-}
-
-#[tokio::test]
-async fn monthly_rejects_multi_month_ingest_and_splits_combined_batches_on_flush() {
-    use pb::analytics_ingest_server::AnalyticsIngest;
-
-    let nov_ns = 1_701_388_799_000_000_000i64; // 2023-11-30T23:59:59Z
-    let dec_ns = 1_701_388_801_000_000_000i64; // 2023-12-01T00:00:01Z
-    let mut monthly = sample_dataset(REGION, true, DatasetState::Active);
-    monthly.catalog_sharding = CatalogSharding::Monthly as i32;
-
-    // 1. Ingest rejects a single batch spanning Nov and Dec before touching WAL.
-    let router = Arc::new(CountingRouter {
-        calls: Mutex::new(0),
-    });
-    let svc = IngestService::new(
-        REGION,
-        Arc::new(StubDatasetReader {
-            dataset: Some(monthly.clone()),
-        }),
-        router.clone(),
-        None,
-    );
-    let spanning = RowBatch::Events(vec![
-        EventRow {
-            timestamp_ns: nov_ns,
-            committed_at_ms: 0,
-            event_name: "nov".into(),
-            index_key: None,
-            value: None,
-            attributes_json: None,
-        },
-        EventRow {
-            timestamp_ns: dec_ns,
-            committed_at_ms: 0,
-            event_name: "dec".into(),
-            index_key: None,
-            value: None,
-            attributes_json: None,
-        },
-    ]);
-    let err = svc
-        .ingest(Request::new(pb::IngestRequest {
-            dataset_id: DATASET.into(),
-            table: pb::TableKind::Events as i32,
-            rows: Some(spanning.to_proto()),
-            min_revision: 0,
-        }))
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), Code::InvalidArgument);
-    assert_eq!(*router.calls.lock().unwrap(), 0, "WAL must not be touched");
-
-    // 2. Flusher splits separate single-month batches (Nov then Dec) cleanly at month boundary.
-    let s0 = make_store();
-    let s1 = make_store();
-    let s2 = make_store();
-    let cluster = Arc::new(InMemoryCluster::new([s0.clone(), s1, s2]));
-    let catalog = Arc::new(StubCatalog::new(0));
-    let keys = make_resolver(REGION).await;
-    let writer = QuorumWriter::new(
-        DATASET,
-        TENANT,
-        SOURCE,
-        leader("slot-0"),
-        slot_endpoints(),
-        cluster.clone(),
-        catalog.clone(),
-        keys.clone(),
-        0,
-    );
-    writer.claim_leadership().await.unwrap(); // seq=1 NOOP
-    writer
-        .append_batch(&event_batch(nov_ns, "nov-only", 100), 100)
-        .await
-        .unwrap(); // seq=2
-    writer
-        .append_batch(&event_batch(dec_ns, "dec-only", 200), 200)
-        .await
-        .unwrap(); // seq=3
-
-    let key = SlotKey::new(DATASET, SOURCE).unwrap();
-    let entries = s0.committed_entries(&key, 100).unwrap().1;
-    let flusher = Flusher::new(Arc::new(MemoryParquetStore::new()), keys, cluster, None, 0);
-
-    let out1 = flusher
-        .flush_entries(
-            DATASET,
-            &monthly,
-            SOURCE,
-            0,
-            3,
-            &entries,
-            catalog.as_ref(),
-            &slot_endpoints(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!((out1.start_seq, out1.end_seq), (1, 2));
-    assert_eq!(out1.truncated_to, Some(2));
-
-    let out2 = flusher
-        .flush_entries(
-            DATASET,
-            &monthly,
-            SOURCE,
-            2,
-            3,
-            &entries,
-            catalog.as_ref(),
-            &slot_endpoints(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!((out2.start_seq, out2.end_seq), (3, 3));
-    assert_eq!(out2.truncated_to, Some(3));
+    assert_eq!(*catalog.calls.lock().unwrap(), vec![(0, 3), (2, 3)]);
 }
 
 #[test]
@@ -2475,4 +2331,506 @@ async fn quorum_skips_oversized_catchup_beyond_max_history_entries() {
     writer.claim_leadership().await.unwrap();
     // s2 is > MAX_HISTORY_ENTRIES behind; bounded catchup_entries returns None instead of OOMing.
     assert_eq!(s2.read_slot(&key).unwrap().end_seq, 0);
+}
+
+// --- Stage 2: S3Catalog, single-region pinning, and Maintainer tests ---
+
+struct StubDirectory {
+    datasets: Vec<(String, AnalyticsDataset)>,
+    removed: Mutex<Vec<String>>,
+    events: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl DatasetDirectory for StubDirectory {
+    async fn list_all_datasets(&self) -> Result<Vec<(String, AnalyticsDataset)>, Status> {
+        Ok(self.datasets.clone())
+    }
+
+    async fn remove_dataset(&self, dataset_id: &str) -> Result<(), Status> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("remove_dir:{dataset_id}"));
+        self.removed.lock().unwrap().push(dataset_id.to_owned());
+        Ok(())
+    }
+}
+
+struct StubCompactor {
+    calls: Mutex<Vec<pb::CompactRequest>>,
+    tenant: String,
+    dataset_id: String,
+}
+
+#[async_trait]
+impl CompactionDispatcher for StubCompactor {
+    async fn compact(&self, req: pb::CompactRequest) -> Result<pb::CompactReply, Status> {
+        let out_id = format!("compacted-{}", self.calls.lock().unwrap().len());
+        let ts_ns = 1_700_000_000_000_000_000i64;
+        let path =
+            bedrock_lib::analytics::object_path(&self.tenant, &self.dataset_id, ts_ns, &out_id)?;
+        let stats_json = bedrock_lib::analytics::FileStats {
+            row_count: req.input_files.len() as u64,
+            min_ts_ns: ts_ns,
+            max_ts_ns: ts_ns + 1000,
+            committed_at_min_ms: 1_700_000_000_000,
+            min_service: None,
+            max_service: None,
+            min_index_key: None,
+            max_index_key: None,
+            min_trace_id: None,
+            max_trace_id: None,
+        }
+        .to_json();
+        let out = pb::ManifestFileInput {
+            file_id: out_id,
+            table: req.table,
+            dt: req.output_dt.clone(),
+            hr: req.output_hr,
+            s3_path: path,
+            tier: req.target_tier,
+            key_version: req.key_version.max(1),
+            row_count: req.input_files.len() as u64,
+            byte_size: req.input_files.iter().map(|f| f.byte_size).sum(),
+            min_ts_ns: ts_ns,
+            max_ts_ns: ts_ns + 1000,
+            stats_json,
+            committed_at_min_ms: 1_700_000_000_000,
+            created_at_ms: 1_700_000_000_000,
+        };
+        self.calls.lock().unwrap().push(req);
+        Ok(pb::CompactReply {
+            output_files: vec![out],
+        })
+    }
+}
+
+struct StubOwner {
+    owned: bool,
+    calls: Mutex<usize>,
+}
+
+#[async_trait]
+impl DatasetOwnerCheck for StubOwner {
+    async fn owns_dataset(&self, _dataset_id: &str) -> Result<bool, Status> {
+        *self.calls.lock().unwrap() += 1;
+        Ok(self.owned)
+    }
+}
+
+fn manifest_file_input(file_id: &str, ts_ns: i64, tier: u32) -> pb::ManifestFileInput {
+    let (dt, hr) = bedrock_lib::analytics::hour_partition(ts_ns);
+    let s3_path = bedrock_lib::analytics::object_path(TENANT, DATASET, ts_ns, file_id).unwrap();
+    let stats_json = bedrock_lib::analytics::FileStats {
+        row_count: 1,
+        min_ts_ns: ts_ns,
+        max_ts_ns: ts_ns,
+        committed_at_min_ms: ts_ns / 1_000_000,
+        min_service: None,
+        max_service: None,
+        min_index_key: None,
+        max_index_key: None,
+        min_trace_id: None,
+        max_trace_id: None,
+    }
+    .to_json();
+    pb::ManifestFileInput {
+        file_id: file_id.to_owned(),
+        table: pb::TableKind::Events as i32,
+        dt,
+        hr,
+        s3_path,
+        tier,
+        key_version: 1,
+        row_count: 1,
+        byte_size: 1024,
+        min_ts_ns: ts_ns,
+        max_ts_ns: ts_ns,
+        stats_json,
+        committed_at_min_ms: ts_ns / 1_000_000,
+        created_at_ms: ts_ns / 1_000_000,
+    }
+}
+
+#[tokio::test]
+async fn maintainer_active_cycle_retention_compaction_manifest_merge_and_delayed_gc() {
+    let keys = make_resolver(REGION).await;
+    let mem_store = Arc::new(MemoryCatalogStore::new());
+    let catalog = Arc::new(S3Catalog::new(
+        mem_store.clone(),
+        keys,
+        S3CatalogConfig::default(),
+    ));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let dir = Arc::new(StubDirectory {
+        datasets: Vec::new(),
+        removed: Mutex::new(Vec::new()),
+        events,
+    });
+    let compactor = Arc::new(StubCompactor {
+        calls: Mutex::new(Vec::new()),
+        tenant: TENANT.into(),
+        dataset_id: DATASET.into(),
+    });
+    let owner = Arc::new(StubOwner {
+        owned: true,
+        calls: Mutex::new(0),
+    });
+    let cfg = MaintainerConfig::default();
+    let maintainer = Maintainer::new(
+        REGION,
+        catalog.clone(),
+        dir,
+        compactor.clone(),
+        owner,
+        cfg.clone(),
+        None,
+    );
+
+    let now_ms: u64 = 1_710_000_000_000;
+    let expired_ts_ns: i64 = ((now_ms - 40 * 86_400_000) as i64) * 1_000_000;
+    let closed_ts_ns: i64 = ((now_ms - 3_600_000) as i64) * 1_000_000;
+    let open_ts_ns: i64 = ((now_ms - 60_000) as i64) * 1_000_000;
+
+    // Seed 1 expired Parquet object + manifest (seq 0..1).
+    let expired_input = manifest_file_input("expired-0", expired_ts_ns, 0);
+    mem_store.put_raw(&expired_input.s3_path, Bytes::from_static(b"old-parquet"));
+    catalog
+        .register_file(
+            TENANT,
+            DATASET,
+            "eu:arn1:0",
+            0,
+            1,
+            vec![expired_input.clone()],
+        )
+        .await
+        .unwrap();
+
+    // Seed 2 closed-hour manifests (eligible for tier 0 -> 1 compaction).
+    let mut closed_paths = Vec::new();
+    for i in 0..2u64 {
+        let f = manifest_file_input(&format!("closed-{i:02}"), closed_ts_ns + i as i64, 0);
+        mem_store.put_raw(&f.s3_path, Bytes::from_static(b"closed-parquet"));
+        closed_paths.push(f.s3_path.clone());
+        catalog
+            .register_file(TENANT, DATASET, "eu:arn1:0", 1 + i, 2 + i, vec![f])
+            .await
+            .unwrap();
+    }
+
+    // Seed 33 small live manifests in an open hour (exceeds threshold 32, untouched by compaction).
+    let mut live_paths = Vec::new();
+    for i in 0..33u64 {
+        let f = manifest_file_input(&format!("live-{i:02}"), open_ts_ns + i as i64, 0);
+        mem_store.put_raw(&f.s3_path, Bytes::from_static(b"live-parquet"));
+        live_paths.push(f.s3_path.clone());
+        catalog
+            .register_file(TENANT, DATASET, "eu:arn1:0", 3 + i, 4 + i, vec![f])
+            .await
+            .unwrap();
+    }
+
+    let dataset = sample_dataset(REGION, DatasetState::Active);
+    let report = maintainer
+        .maintain_dataset(DATASET, &dataset, now_ms)
+        .await
+        .unwrap();
+    assert!(!report.skipped);
+    assert_eq!(report.expired_manifests, 1);
+    assert_eq!(report.compactions_committed, 1);
+    assert_eq!(report.manifests_compacted, 1);
+    assert_eq!(
+        report.gc_deleted_objects, 0,
+        "Rule 12: objects must not be deleted before grace_ms elapses"
+    );
+    assert!(
+        mem_store.contains(&expired_input.s3_path),
+        "expired object must survive until grace_ms passes"
+    );
+    assert_eq!(compactor.calls.lock().unwrap().len(), 1);
+    assert_eq!(compactor.calls.lock().unwrap()[0].input_files.len(), 2);
+
+    // Advance past grace_ms -> delayed GC deletes expired Parquet/manifest, replaced closed-hour
+    // Parquet files, and superseded manifests.
+    let after_grace = now_ms + cfg.grace_ms as u64 + 1;
+    let gc_report = maintainer
+        .maintain_dataset(DATASET, &dataset, after_grace)
+        .await
+        .unwrap();
+    assert!(gc_report.gc_deleted_objects > 0);
+    assert!(
+        !mem_store.contains(&expired_input.s3_path),
+        "expired Parquet object must be deleted after grace_ms"
+    );
+    for path in &closed_paths {
+        assert!(
+            !mem_store.contains(path),
+            "replaced closed-hour Parquet object must be deleted after grace_ms"
+        );
+    }
+    for (i, path) in live_paths.iter().enumerate() {
+        assert!(
+            mem_store.contains(path),
+            "live Parquet object live-{i:02} must not be deleted by manifest merge GC"
+        );
+    }
+}
+
+#[tokio::test]
+async fn maintainer_deleting_purges_s3_first_and_keeps_directory_on_purge_failure() {
+    struct RecordingStore {
+        inner: Arc<MemoryCatalogStore>,
+        fail_delete: Arc<std::sync::atomic::AtomicBool>,
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl CatalogObjectStore for RecordingStore {
+        async fn put_if(
+            &self,
+            path: &str,
+            body: Bytes,
+            mode: CatalogPutMode,
+        ) -> Result<String, CatalogError> {
+            self.inner.put_if(path, body, mode).await
+        }
+        async fn get_if_none_match(
+            &self,
+            path: &str,
+            if_none_match: Option<&str>,
+        ) -> Result<CatalogGet, CatalogError> {
+            self.inner.get_if_none_match(path, if_none_match).await
+        }
+        async fn delete(&self, path: &str) -> Result<(), CatalogError> {
+            if self.fail_delete.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(CatalogError::Unavailable(
+                    "injected s3 delete failure".into(),
+                ));
+            }
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("s3_delete:{path}"));
+            self.inner.delete(path).await
+        }
+        async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, CatalogError> {
+            self.inner.list_prefix(prefix).await
+        }
+    }
+
+    let keys = make_resolver(REGION).await;
+    let mem = Arc::new(MemoryCatalogStore::new());
+    let fail_delete = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let recording = Arc::new(RecordingStore {
+        inner: mem.clone(),
+        fail_delete: fail_delete.clone(),
+        events: events.clone(),
+    });
+    let catalog = Arc::new(S3Catalog::new(recording, keys, S3CatalogConfig::default()));
+    let dir = Arc::new(StubDirectory {
+        datasets: Vec::new(),
+        removed: Mutex::new(Vec::new()),
+        events: events.clone(),
+    });
+    let compactor = Arc::new(StubCompactor {
+        calls: Mutex::new(Vec::new()),
+        tenant: TENANT.into(),
+        dataset_id: DATASET.into(),
+    });
+    let owner = Arc::new(StubOwner {
+        owned: true,
+        calls: Mutex::new(0),
+    });
+    let maintainer = Maintainer::new(
+        REGION,
+        catalog.clone(),
+        dir.clone(),
+        compactor,
+        owner,
+        MaintainerConfig::default(),
+        None,
+    );
+
+    let f = manifest_file_input("del-0", 1_700_000_000_000_000_000, 0);
+    mem.put_raw(&f.s3_path, Bytes::from_static(b"data"));
+    catalog
+        .register_file(TENANT, DATASET, "eu:arn1:0", 0, 1, vec![f.clone()])
+        .await
+        .unwrap();
+
+    let deleting = sample_dataset(REGION, DatasetState::Deleting);
+
+    // 1. Purge fails -> directory record MUST NOT be removed!
+    let err = maintainer
+        .maintain_dataset(DATASET, &deleting, 1_710_000_000_000)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::Unavailable);
+    assert!(
+        dir.removed.lock().unwrap().is_empty(),
+        "directory record must stay when S3 purge fails"
+    );
+
+    // 2. Purge succeeds -> S3 objects deleted FIRST, THEN directory record removed.
+    fail_delete.store(false, std::sync::atomic::Ordering::SeqCst);
+    let report = maintainer
+        .maintain_dataset(DATASET, &deleting, 1_710_000_000_000)
+        .await
+        .unwrap();
+    assert!(report.directory_removed);
+    assert!(report.purged_objects >= 3);
+    assert_eq!(*dir.removed.lock().unwrap(), vec![DATASET.to_owned()]);
+    let recorded = events.lock().unwrap().clone();
+    assert_eq!(
+        recorded.last().map(String::as_str),
+        Some(&*format!("remove_dir:{DATASET}"))
+    );
+    assert!(
+        recorded[..recorded.len() - 1]
+            .iter()
+            .all(|e| e.starts_with("s3_delete:"))
+    );
+    assert!(
+        mem.list_prefix(&format!("{TENANT}/{DATASET}/"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn maintainer_skips_foreign_region_and_non_owner() {
+    let keys = make_resolver(REGION).await;
+    let mem = Arc::new(MemoryCatalogStore::new());
+    let catalog = Arc::new(S3Catalog::new(mem, keys, S3CatalogConfig::default()));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let dir = Arc::new(StubDirectory {
+        datasets: Vec::new(),
+        removed: Mutex::new(Vec::new()),
+        events,
+    });
+    let compactor = Arc::new(StubCompactor {
+        calls: Mutex::new(Vec::new()),
+        tenant: TENANT.into(),
+        dataset_id: DATASET.into(),
+    });
+    let owner = Arc::new(StubOwner {
+        owned: false,
+        calls: Mutex::new(0),
+    });
+    let maintainer = Maintainer::new(
+        REGION,
+        catalog,
+        dir.clone(),
+        compactor,
+        owner.clone(),
+        MaintainerConfig::default(),
+        None,
+    );
+
+    let foreign = sample_dataset("us", DatasetState::Deleting);
+    let r1 = maintainer
+        .maintain_dataset(DATASET, &foreign, 1_710_000_000_000)
+        .await
+        .unwrap();
+    assert!(r1.skipped);
+    assert_eq!(
+        *owner.calls.lock().unwrap(),
+        0,
+        "foreign region skips before owner check"
+    );
+    assert!(dir.removed.lock().unwrap().is_empty());
+
+    let local = sample_dataset(REGION, DatasetState::Deleting);
+    let r2 = maintainer
+        .maintain_dataset(DATASET, &local, 1_710_000_000_000)
+        .await
+        .unwrap();
+    assert!(r2.skipped);
+    assert_eq!(*owner.calls.lock().unwrap(), 1);
+    assert!(dir.removed.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn flusher_rejects_foreign_home_region_and_s3_catalog_isolates_dc_source_ids() {
+    let keys = make_resolver(REGION).await;
+    let mem = Arc::new(MemoryCatalogStore::new());
+    let s3_catalog = Arc::new(S3Catalog::new(
+        mem,
+        keys.clone(),
+        S3CatalogConfig::default(),
+    ));
+    let catalog = Arc::new(S3CatalogClient::new(s3_catalog));
+
+    // 1. Flusher rejects foreign home_region before touching ParquetStore or catalog.
+    let cluster = Arc::new(InMemoryCluster::new([
+        make_store(),
+        make_store(),
+        make_store(),
+    ]));
+    let parquet_store = Arc::new(MemoryParquetStore::new());
+    let flusher = Flusher::new(parquet_store.clone(), keys.clone(), cluster, None, 0);
+    let foreign_ds = sample_dataset("us", DatasetState::Active);
+    let err = flusher
+        .flush_entries(
+            DATASET,
+            &foreign_ds,
+            "eu:arn1:0",
+            0,
+            1,
+            &[],
+            catalog.as_ref(),
+            &slot_endpoints(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied);
+    assert!(parquet_store.list().is_empty());
+
+    // 2. End-to-end S3CatalogClient isolates per-DC source_ids (`eu:arn1:0` vs `eu:fra1:0`).
+    let f_arn = manifest_file_input("arn-0", 1_700_000_000_000_000_000, 0);
+    let f_fra = manifest_file_input("fra-0", 1_700_000_000_000_000_000, 0);
+    let (out_arn, wm_arn) = catalog
+        .register_file(TENANT, DATASET, "eu:arn1:0", 0, 5, vec![f_arn])
+        .await
+        .unwrap();
+    assert!(matches!(
+        out_arn,
+        RegisterOutcome::Registered { watermark: 5, .. }
+    ));
+    assert_eq!(wm_arn, 5);
+    assert_eq!(
+        catalog
+            .get_watermark(TENANT, DATASET, "eu:fra1:0")
+            .await
+            .unwrap(),
+        0
+    );
+
+    let (out_fra, wm_fra) = catalog
+        .register_file(TENANT, DATASET, "eu:fra1:0", 0, 2, vec![f_fra])
+        .await
+        .unwrap();
+    assert!(matches!(
+        out_fra,
+        RegisterOutcome::Registered { watermark: 2, .. }
+    ));
+    assert_eq!(wm_fra, 2);
+    assert_eq!(
+        catalog
+            .get_watermark(TENANT, DATASET, "eu:arn1:0")
+            .await
+            .unwrap(),
+        5
+    );
+    assert_eq!(
+        catalog
+            .get_watermark(TENANT, DATASET, "eu:fra1:0")
+            .await
+            .unwrap(),
+        2
+    );
 }

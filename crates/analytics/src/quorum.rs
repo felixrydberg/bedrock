@@ -271,7 +271,10 @@ impl QuorumWriter {
 
     /// Like [`Self::claim_leadership`], allowing tests to inspect state before appending a `NOOP`.
     pub async fn claim_with_options(&self, write_noop: bool) -> Result<u64, Status> {
-        let catalog_watermark = self.catalog.get_watermark(&self.source_id).await?;
+        let catalog_watermark = self
+            .catalog
+            .get_watermark(&self.tenant_id, &self.dataset_id, &self.source_id)
+            .await?;
         let mut state = self.state.lock().await;
         // Never leave `claimed == true` if a re-claim fails partway through.
         state.claimed = false;

@@ -3,6 +3,7 @@
 
 pub mod flusher;
 pub mod ingest;
+pub mod maintainer;
 pub mod quorum;
 pub mod repair;
 pub mod serve;
@@ -14,8 +15,11 @@ use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bedrock_lib::actors::{Regions, Topology};
-use bedrock_lib::analytics::{AnalyticsDataset, AnalyticsMetrics, RowBatch, pb};
+use bedrock_lib::analytics::{
+    AnalyticsDataset, AnalyticsMetrics, CatalogObjectStore, RegisterOutcome, RowBatch, S3Catalog,
+    S3CatalogConfig, pb,
+};
+use bedrock_lib::cdn::{Bulks, WriteApi};
 use bedrock_lib::client::Client;
 use bedrock_lib::crypto::CryptoConfig;
 use bedrock_lib::crypto::analytics::AnalyticsKeyResolver;
@@ -31,30 +35,70 @@ use serde::Deserialize;
 use tokio::sync::Mutex;
 use tonic::Status;
 
-use crate::flusher::{ActorCatalogClient, FlushPolicy, Flusher, ParquetStore};
+use crate::flusher::{CatalogClient, FlushPolicy, Flusher, ParquetStore, S3CatalogClient};
 use crate::ingest::{IngestOutcome, IngestRouter, IngestService, QuicksilverDatasetReader};
+use crate::maintainer::{
+    ComputeCompactionDispatcher, Maintainer, MaintainerConfig, QuicksilverDatasetDirectory,
+    SlotOwnerCheck,
+};
 use crate::quorum::{GrpcSlotClient, QuorumWriter, SlotClient, SlotEndpoint};
 use crate::store::SlotKey;
 
 const CONFIRM: Duration = Duration::from_secs(5);
 const FLUSH_TICK: Duration = Duration::from_secs(5);
 
+/// Optional write-API credentials allowing the dataset maintainer to delete
+/// `quicksilver/infrastructure` directory records after S3 purge completes.
+#[derive(Clone, Deserialize)]
+pub struct WriteApiConfig {
+    /// `bedrock-api` addresses, tried in turn.
+    pub addresses: Vec<String>,
+    /// Bearer token for the write API.
+    pub token: String,
+}
+
+impl fmt::Debug for WriteApiConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WriteApiConfig")
+            .field("addresses", &self.addresses)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+impl WriteApiConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.addresses.is_empty() || self.token.is_empty() {
+            return Err(ConfigError(
+                "write_api needs non-empty addresses and token".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Deserialize)]
 pub struct AnalyticsConfig {
     #[serde(flatten)]
     pub service: ServiceConfig,
-    /// Object storage settings for encrypted Parquet output. Required outside simulation.
+    /// Object storage settings for encrypted Parquet output and S3 CAS catalog. Required outside simulation.
     #[serde(default)]
     pub s3: Option<S3Config>,
     /// Relays of sibling cells in this DC, by cell name.
     #[serde(default)]
     pub sibling_relays: BTreeMap<String, Vec<String>>,
-    /// Regional KMS configuration for E-05 WAL and Parquet envelope encryption.
+    /// Regional KMS configuration for E-05 WAL, Parquet, and catalog envelope encryption.
     #[serde(default)]
     pub crypto: CryptoConfig,
-    /// WAL source shard index for this node's region (`{region}:{shard_index}`).
+    /// WAL source shard index for this node's region/DC (`{region}:{dc}:{shard_index}`).
     #[serde(default)]
     pub shard_index: u32,
+    /// Optional `bedrock-api` credentials for deleting `Deleting` dataset directory records.
+    #[serde(default)]
+    pub write_api: Option<WriteApiConfig>,
+    /// Background dataset maintainer settings (retention, compaction, manifest merge, GC).
+    #[serde(default)]
+    pub maintenance: MaintainerConfig,
 }
 
 impl From<ServiceConfig> for AnalyticsConfig {
@@ -65,6 +109,8 @@ impl From<ServiceConfig> for AnalyticsConfig {
             sibling_relays: BTreeMap::new(),
             crypto: CryptoConfig::default(),
             shard_index: 0,
+            write_api: None,
+            maintenance: MaintainerConfig::default(),
         }
     }
 }
@@ -83,6 +129,8 @@ impl fmt::Debug for AnalyticsConfig {
             .field("sibling_relays", &self.sibling_relays)
             .field("crypto", &self.crypto)
             .field("shard_index", &self.shard_index)
+            .field("write_api", &self.write_api)
+            .field("maintenance", &self.maintenance)
             .finish()
     }
 }
@@ -111,8 +159,14 @@ pub async fn run(config: impl Into<AnalyticsConfig>) -> Result<(), ConfigError> 
         sibling_relays,
         crypto,
         shard_index,
+        write_api,
+        maintenance,
     } = config.into();
     config.validate()?;
+    if let Some(ref wa) = write_api {
+        wa.validate()?;
+    }
+    maintenance.validate().map_err(ConfigError)?;
     if !config.roles.contains(&Role::L2) || !config.datasets.is_empty() {
         return Err(ConfigError(
             "bedrock-analytics takes ranges as role l2 and hosts no relay-fed datasets".into(),
@@ -191,7 +245,13 @@ pub async fn run(config: impl Into<AnalyticsConfig>) -> Result<(), ConfigError> 
         providers,
         &node.location.region,
     ));
-    let parquet = parquet_store(s3.as_ref())?;
+    let (parquet, catalog_store) = regional_stores(&node.location.region, s3.as_ref())?;
+    let catalog = Arc::new(S3Catalog::new(
+        catalog_store,
+        keys.clone(),
+        S3CatalogConfig::default(),
+    ));
+    let catalog_client: Arc<dyn CatalogClient> = Arc::new(S3CatalogClient::new(catalog.clone()));
     let slot_client: Arc<dyn SlotClient> = Arc::new(GrpcSlotClient::new(peers.clone()));
     let repair_cells = Arc::new(repair::Cells::new(
         client.clone(),
@@ -216,9 +276,9 @@ pub async fn run(config: impl Into<AnalyticsConfig>) -> Result<(), ConfigError> 
 
     let local_source = dc_source_id(&node.location.region, &node.location.dc, shard_index)?;
     let router = Arc::new(RuntimeIngestRouter {
-        client: client.clone(),
         repair_cells: repair_cells.clone(),
         slot_client: slot_client.clone(),
+        catalog: catalog_client.clone(),
         keys,
         leader: pb::SlotLeader {
             cell: node.location.cell.clone(),
@@ -230,7 +290,46 @@ pub async fn run(config: impl Into<AnalyticsConfig>) -> Result<(), ConfigError> 
         writers: std::sync::Mutex::default(),
     });
     let datasets = Arc::new(QuicksilverDatasetReader::new(client.clone()));
-    let ingest_service = IngestService::new(&node.location.region, datasets, router, Some(metrics));
+    let ingest_service = IngestService::new(
+        &node.location.region,
+        datasets,
+        router,
+        Some(metrics.clone()),
+    );
+
+    let bulks: Option<Arc<dyn Bulks>> = write_api.map(|wa| {
+        Arc::new(WriteApi {
+            addresses: wa.addresses,
+            token: wa.token,
+            tls: tls.clone(),
+        }) as Arc<dyn Bulks>
+    });
+    let dataset_directory = Arc::new(QuicksilverDatasetDirectory::new(
+        client.clone(),
+        &node.location.region,
+        bulks,
+    ));
+    let dispatcher = Arc::new(ComputeCompactionDispatcher::new(
+        client.clone(),
+        peers.clone(),
+        &node.location.region,
+    ));
+    let owner_check = Arc::new(SlotOwnerCheck::new(
+        repair_cells.clone(),
+        &node.location.region,
+        &node.location.dc,
+        &node.location.cell,
+        &node.node_id,
+    ));
+    let maintainer = Arc::new(Maintainer::new(
+        &node.location.region,
+        catalog,
+        dataset_directory,
+        dispatcher,
+        owner_check,
+        maintenance,
+        Some(metrics),
+    ));
 
     let mut member = membership::member(&config, ANALYTICS);
     member.datasets = vec![ANALYTICS.into()];
@@ -272,6 +371,7 @@ pub async fn run(config: impl Into<AnalyticsConfig>) -> Result<(), ConfigError> 
     let mut flushing = std::pin::pin!(flush_loop(
         store.clone(),
         flusher,
+        catalog_client,
         client,
         repair_cells,
         node.location.region.clone(),
@@ -279,6 +379,7 @@ pub async fn run(config: impl Into<AnalyticsConfig>) -> Result<(), ConfigError> 
         node.location.cell.clone(),
         node.node_id.clone(),
     ));
+    let mut maintaining = std::pin::pin!(maintain_loop(maintainer));
     let mut shutdown = std::pin::pin!(node::shutdown_signal());
 
     loop {
@@ -287,6 +388,7 @@ pub async fn run(config: impl Into<AnalyticsConfig>) -> Result<(), ConfigError> 
             () = &mut confirming => unreachable!("confirmation loop runs until shutdown"),
             () = &mut repairing => unreachable!("repair loop runs until shutdown"),
             () = &mut flushing => unreachable!("flush loop runs until shutdown"),
+            () = &mut maintaining => unreachable!("maintainer loop runs until shutdown"),
             Some(()) = held_rx.recv() => session.report(),
             served = &mut serving => {
                 served.map_err(|e| ConfigError(format!("listen {}: {e}", node.listen)))?;
@@ -324,18 +426,50 @@ fn open(node: &NodeConfig) -> Result<Arc<dyn StorageEngine>, ConfigError> {
         .map_err(|e| ConfigError(format!("opening analytics store: {e}")))
 }
 
-fn parquet_store(s3: Option<&S3Config>) -> Result<Arc<dyn ParquetStore>, ConfigError> {
+type RegionalStores = (Arc<dyn ParquetStore>, Arc<dyn CatalogObjectStore>);
+
+fn regional_stores(region: &str, s3: Option<&S3Config>) -> Result<RegionalStores, ConfigError> {
+    let expected_bucket = bedrock_lib::analytics::bucket_name(region)
+        .map_err(|e| ConfigError(e.message().to_owned()))?;
     #[cfg(not(madsim))]
     {
         let s3 = s3.ok_or_else(|| {
-            ConfigError("bedrock-analytics needs [s3] for Parquet object storage".into())
+            ConfigError("bedrock-analytics needs [s3] for Parquet and catalog storage".into())
         })?;
-        Ok(Arc::new(flusher::S3ParquetStore::new(s3.clone())))
+        if s3.bucket != expected_bucket {
+            return Err(ConfigError(format!(
+                "bedrock-analytics s3.bucket must be {expected_bucket} for region {region}"
+            )));
+        }
+        let store =
+            bedrock_lib::s3::object_store(s3).map_err(|e| ConfigError(format!("open s3: {e}")))?;
+        let parquet = Arc::new(flusher::S3ParquetStore::new(
+            expected_bucket,
+            Arc::clone(&store),
+        )) as Arc<dyn ParquetStore>;
+        let catalog = Arc::new(bedrock_lib::analytics::catalog::ObjectStoreCatalog::new(
+            store,
+        )) as Arc<dyn CatalogObjectStore>;
+        Ok((parquet, catalog))
     }
     #[cfg(madsim)]
     {
-        let _ = s3;
-        Ok(Arc::new(flusher::MemoryParquetStore::new()))
+        let _ = (s3, expected_bucket);
+        let parquet = Arc::new(flusher::MemoryParquetStore::new()) as Arc<dyn ParquetStore>;
+        let catalog = Arc::new(bedrock_lib::analytics::catalog::MemoryCatalogStore::new())
+            as Arc<dyn CatalogObjectStore>;
+        Ok((parquet, catalog))
+    }
+}
+
+async fn maintain_loop(maintainer: Arc<Maintainer>) {
+    let mut interval =
+        tokio::time::interval(Duration::from_secs(maintainer.config().tick_interval_secs));
+    loop {
+        interval.tick().await;
+        if let Err(error) = maintainer.tick(bedrock_lib::wall_ms()).await {
+            tracing::warn!(%error, "analytics maintenance sweep failed");
+        }
     }
 }
 
@@ -483,6 +617,7 @@ pub async fn resolve_slots(
 async fn flush_loop(
     store: Arc<store::Store>,
     flusher: Arc<Flusher>,
+    catalog: Arc<dyn CatalogClient>,
     client: Arc<Client>,
     cells: Arc<repair::Cells>,
     region: String,
@@ -490,7 +625,6 @@ async fn flush_loop(
     cell: String,
     node: String,
 ) {
-    use bedrock_lib::analytics::pb::register_file_response::Status as RegisterStatus;
     use prost::Message as _;
 
     let policy = FlushPolicy::default();
@@ -547,30 +681,15 @@ async fn flush_loop(
                 else {
                     break;
                 };
-                let Ok(sharding) = dataset.sharding() else {
-                    break;
-                };
-                let Ok(topology) = cells.lookup().topology(&region, 0).await else {
-                    break;
-                };
-                let regions: Regions = [(region.clone(), (*topology).clone())].into();
                 match flusher
-                    .flush_entries_with_catalog(
+                    .flush_entries(
                         &dataset_id,
                         &dataset,
                         &src_id,
                         record.flushed,
                         record.committed,
                         &entries,
-                        |month| {
-                            Arc::new(ActorCatalogClient::new(
-                                client.clone(),
-                                &dataset_id,
-                                sharding,
-                                month.map(str::to_owned),
-                                regions,
-                            )) as Arc<dyn flusher::CatalogClient>
-                        },
+                        catalog.as_ref(),
                         &slots,
                     )
                     .await
@@ -578,18 +697,17 @@ async fn flush_loop(
                     Ok(Some(out))
                         if matches!(
                             out.status,
-                            RegisterStatus::Registered | RegisterStatus::AlreadyRegistered
+                            RegisterOutcome::Registered { .. }
+                                | RegisterOutcome::AlreadyRegistered { .. }
                         ) =>
                     {
                         last_flush.insert(
                             (dataset_id.clone(), src_id.clone()),
                             bedrock_lib::monotonic_now(),
                         );
-                        // Keep draining immediately while more committed pages or later-month
-                        // entries remain and this flush actually advanced slot truncation.
-                        let split_prefix =
-                            entries.last().is_some_and(|last| out.end_seq < last.seq);
-                        if (more || split_prefix) && out.truncated_to.is_some() {
+                        // Keep draining immediately while more committed pages remain and this
+                        // flush actually advanced slot truncation.
+                        if more && out.truncated_to.is_some() {
                             draining = true;
                             tokio::task::yield_now().await;
                             continue;
@@ -612,16 +730,15 @@ const WRITER_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
 struct CachedWriter {
     writer: Arc<QuorumWriter>,
     slot_addrs: [(String, String, String); 3],
-    month: Option<String>,
     last_used: tokio::time::Instant,
 }
 
 type WriterSlot = Arc<Mutex<Option<CachedWriter>>>;
 
 struct RuntimeIngestRouter {
-    client: Arc<Client>,
     repair_cells: Arc<repair::Cells>,
     slot_client: Arc<dyn SlotClient>,
+    catalog: Arc<dyn CatalogClient>,
     keys: Arc<AnalyticsKeyResolver>,
     leader: pb::SlotLeader,
     source_id: String,
@@ -666,12 +783,6 @@ impl IngestRouter for RuntimeIngestRouter {
                 leader_address: slots[0].address.clone(),
             });
         }
-        let sharding = dataset.sharding()?;
-        let month = (sharding == bedrock_lib::analytics::CatalogSharding::Monthly).then(|| {
-            bedrock_lib::analytics::month_partition(
-                (committed_at_ms as i64).saturating_mul(1_000_000),
-            )
-        });
         let slot_addrs = [
             (
                 slots[0].cell.clone(),
@@ -694,27 +805,12 @@ impl IngestRouter for RuntimeIngestRouter {
         let writer_slot = self.slot_for(dataset_id);
         let mut guard = writer_slot.lock().await;
         let now = bedrock_lib::monotonic_now();
-        let reuse = guard
-            .as_ref()
-            .is_some_and(|c| c.slot_addrs == slot_addrs && c.month == month);
+        let reuse = guard.as_ref().is_some_and(|c| c.slot_addrs == slot_addrs);
         let writer = if reuse {
             let cached = guard.as_mut().unwrap();
             cached.last_used = now;
             Arc::clone(&cached.writer)
         } else {
-            let topology: Arc<Topology> = self
-                .repair_cells
-                .lookup()
-                .topology(&self.local_region, 0)
-                .await?;
-            let regions: Regions = [(self.local_region.clone(), (*topology).clone())].into();
-            let catalog = Arc::new(ActorCatalogClient::new(
-                self.client.clone(),
-                dataset_id,
-                sharding,
-                month.clone(),
-                regions,
-            ));
             let writer = Arc::new(QuorumWriter::new(
                 dataset_id,
                 &dataset.tenant,
@@ -722,7 +818,7 @@ impl IngestRouter for RuntimeIngestRouter {
                 self.leader.clone(),
                 slots,
                 self.slot_client.clone(),
-                catalog,
+                self.catalog.clone(),
                 self.keys.clone(),
                 min_revision,
             ));
@@ -733,7 +829,6 @@ impl IngestRouter for RuntimeIngestRouter {
             *guard = Some(CachedWriter {
                 writer: Arc::clone(&writer),
                 slot_addrs,
-                month,
                 last_used: now,
             });
             writer
