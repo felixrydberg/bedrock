@@ -11,16 +11,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::body::Bytes;
-use bedrock_lib::actors::Regions;
 use bedrock_lib::admin::Admin;
 use bedrock_lib::analytics::pb::analytics_query_server::AnalyticsQuery;
 use bedrock_lib::analytics::pb::{
-    CatalogRequest, CatalogResponse, CompactReply, CompactRequest, ManifestFile, ManifestFileInput,
-    PlanQueryRequest, QueryReply, QueryRequest, catalog_request, catalog_response,
+    CompactReply, CompactRequest, ManifestFile, ManifestFileInput, QueryReply, QueryRequest,
 };
 use bedrock_lib::analytics::{
-    AnalyticsDataset, AnalyticsMetrics, CatalogSharding, EventRow, LogRow, MetricRow, RowBatch,
-    SpanRow, TableKind, catalog_actor, month_partition, object_path, read_encrypted_parquet,
+    AnalyticsDataset, AnalyticsMetrics, CatalogError, EventRow, LogRow, MetricRow,
+    QueryPlanRequest, RowBatch, S3Catalog, SpanRow, TableKind, object_path, read_encrypted_parquet,
     write_encrypted_parquet,
 };
 use bedrock_lib::client::Client;
@@ -32,16 +30,12 @@ use bedrock_lib::datasets::capabilities::{ANALYTICS, COMPUTE, GATEWAY};
 use bedrock_lib::node::{ConfigError, Location};
 use bedrock_lib::s3::S3Config;
 use bedrock_lib::transport::Caller;
-use prost::Message;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use tokio::sync::Semaphore;
 use tonic::{Request, Response, Status};
 
-use crate::bindings;
-
 const MAX_SQL_BYTES: usize = 32 * 1024;
-const MAX_QUERY_MONTHS: usize = 120;
 const MAX_QUERY_FILES: usize = 4096;
 const MAX_COMPACTION_FILES: usize = 1024;
 const DEFAULT_MAX_CONCURRENT_QUERIES: usize = 8;
@@ -274,7 +268,8 @@ pub fn build_service(
             .s3
             .as_ref()
             .ok_or_else(|| ConfigError("analytics.s3 must be configured".into()))?;
-        let io: Arc<dyn ParquetObjectIo> = Arc::new(S3ParquetIo::new(s3)?);
+        let s3_io = Arc::new(S3ParquetIo::new(s3)?);
+        let io: Arc<dyn ParquetObjectIo> = s3_io.clone();
         let duckdb_bin = config
             .duckdb_bin
             .clone()
@@ -286,12 +281,19 @@ pub fn build_service(
         let engine: Arc<dyn QueryEngine> = Arc::new(duckdb_engine);
         let datasets: Arc<dyn DatasetLookup> =
             Arc::new(QuicksilverDatasetLookup::new(client.clone()));
-        let planner: Arc<dyn CatalogPlanner> =
-            Arc::new(GatewayCatalogPlanner::new(client.clone(), datasets.clone()));
         let keys = Arc::new(
             AnalyticsKeyResolver::new(client, dek_cache, providers, &location.region)
                 .with_metrics(crypto_metrics),
         );
+        let catalog_store: Arc<dyn bedrock_lib::analytics::CatalogObjectStore> = Arc::new(
+            bedrock_lib::analytics::catalog::ObjectStoreCatalog::new(s3_io.store()),
+        );
+        let catalog = Arc::new(S3Catalog::new(
+            catalog_store,
+            keys.clone(),
+            bedrock_lib::analytics::S3CatalogConfig::default(),
+        ));
+        let planner: Arc<dyn CatalogPlanner> = Arc::new(S3CatalogPlanner::new(catalog));
         let metrics = AnalyticsMetrics::register(admin, &location.cell, &location.dc);
         Ok(AnalyticsQueryService::new(
             config.clone(),
@@ -320,7 +322,7 @@ pub fn build_service(
     }
 }
 
-/// Reads `AnalyticsDataset` records and regional actor topology from Quicksilver.
+/// Reads `AnalyticsDataset` records from Quicksilver.
 #[async_trait]
 pub trait DatasetLookup: Send + Sync {
     async fn read_dataset(
@@ -328,8 +330,6 @@ pub trait DatasetLookup: Send + Sync {
         dataset_id: &str,
         min_revision: u64,
     ) -> Result<(Option<AnalyticsDataset>, u64), Status>;
-
-    async fn read_regions(&self, region: &str) -> Result<Regions, Status>;
 }
 
 /// Production [`DatasetLookup`] backed by the Quicksilver `Client`.
@@ -352,16 +352,9 @@ impl DatasetLookup for QuicksilverDatasetLookup {
     ) -> Result<(Option<AnalyticsDataset>, u64), Status> {
         bedrock_lib::analytics::dataset::read(&self.client, dataset_id, min_revision).await
     }
-
-    async fn read_regions(&self, region: &str) -> Result<Regions, Status> {
-        let (topology, _) = bedrock_lib::actors::Topology::read(&self.client, region, 0)
-            .await
-            .map_err(|e| Status::unavailable(e.to_string()))?;
-        Ok(BTreeMap::from([(region.to_owned(), topology)]))
-    }
 }
 
-/// Plans active manifest files matching a table and timestamp range from the dataset's catalog actor(s).
+/// Plans active manifest files matching a table and timestamp range from the dataset's S3 catalog.
 #[async_trait]
 pub trait CatalogPlanner: Send + Sync {
     async fn plan_query(
@@ -374,20 +367,30 @@ pub trait CatalogPlanner: Send + Sync {
     ) -> Result<Vec<ManifestFile>, Status>;
 }
 
-/// Production [`CatalogPlanner`] dispatching `PlanQuery` to `Single` or `Monthly` catalog actors via the cell Gateway.
-pub struct GatewayCatalogPlanner {
-    client: Arc<Client>,
-    datasets: Arc<dyn DatasetLookup>,
+/// Production [`CatalogPlanner`] backed by the encrypted S3 CAS manifest catalog (`S3Catalog`).
+pub struct S3CatalogPlanner {
+    catalog: Arc<S3Catalog>,
 }
 
-impl GatewayCatalogPlanner {
-    pub fn new(client: Arc<Client>, datasets: Arc<dyn DatasetLookup>) -> Self {
-        Self { client, datasets }
+impl S3CatalogPlanner {
+    pub fn new(catalog: Arc<S3Catalog>) -> Self {
+        Self { catalog }
+    }
+}
+
+fn catalog_to_status(err: CatalogError) -> Status {
+    match err {
+        CatalogError::InvalidInput(msg) => Status::invalid_argument(msg),
+        CatalogError::NotFound(msg) => Status::not_found(msg),
+        CatalogError::Conflict(msg) => Status::aborted(msg),
+        CatalogError::Corruption(msg) => Status::data_loss(msg),
+        CatalogError::Crypto(err) => crypto_to_status(err),
+        CatalogError::Unavailable(msg) => Status::unavailable(msg),
     }
 }
 
 #[async_trait]
-impl CatalogPlanner for GatewayCatalogPlanner {
+impl CatalogPlanner for S3CatalogPlanner {
     async fn plan_query(
         &self,
         dataset_id: &str,
@@ -396,48 +399,21 @@ impl CatalogPlanner for GatewayCatalogPlanner {
         start_ts_ns: i64,
         end_ts_ns: i64,
     ) -> Result<Vec<ManifestFile>, Status> {
-        let sharding = dataset.sharding()?;
-        let regions = self.datasets.read_regions(&dataset.home_region).await?;
-        let months: Vec<Option<String>> = match sharding {
-            CatalogSharding::Single => vec![None],
-            CatalogSharding::Monthly => months_in_range(start_ts_ns, end_ts_ns)?
-                .into_iter()
-                .map(Some)
-                .collect(),
-        };
-        let mut files = Vec::new();
-        for month in months {
-            let actor = catalog_actor(dataset_id, sharding, month.as_deref(), &regions)
-                .map_err(|e| Status::invalid_argument(format!("catalog actor: {e}")))?;
-            let payload = CatalogRequest {
-                op: Some(catalog_request::Op::PlanQuery(PlanQueryRequest {
-                    table: table.to_proto() as i32,
+        self.catalog
+            .plan_query(
+                &dataset.tenant,
+                dataset_id,
+                QueryPlanRequest {
+                    table,
                     start_ts_ns,
                     end_ts_ns,
                     service_name: None,
                     index_key: None,
                     trace_id: None,
-                })),
-            }
-            .encode_to_vec();
-            let raw = bindings::send(
-                &self.client,
-                bedrock_lib::volume::InvokeRequest {
-                    actor: Some(actor),
-                    owner: dataset.tenant.clone(),
-                    payload,
-                    ..Default::default()
                 },
             )
-            .await?;
-            let resp = CatalogResponse::decode(raw.as_slice())
-                .map_err(|e| Status::data_loss(format!("invalid catalog response: {e}")))?;
-            match resp.op {
-                Some(catalog_response::Op::PlanQuery(planned)) => files.extend(planned.files),
-                _ => return Err(Status::data_loss("unexpected catalog response variant")),
-            }
-        }
-        Ok(files)
+            .await
+            .map_err(catalog_to_status)
     }
 }
 
@@ -461,6 +437,10 @@ impl S3ParquetIo {
         let store = bedrock_lib::s3::amazon_s3(config)
             .map_err(|e| ConfigError(format!("analytics.s3: {e}")))?;
         Ok(Self { store })
+    }
+
+    pub fn store(&self) -> Arc<object_store::aws::AmazonS3> {
+        self.store.clone()
     }
 }
 
@@ -2048,62 +2028,6 @@ pub fn detect_referenced_tables(sql: &str) -> Vec<TableKind> {
         }
     }
     found.into_iter().collect()
-}
-
-/// Lists all overlapping `YYYY-MM` monthly catalog shards for `[start_ts_ns, end_ts_ns]`,
-/// rejecting unbounded (`0`) or overly wide (`> 120` months) ranges.
-pub fn months_in_range(start_ts_ns: i64, end_ts_ns: i64) -> Result<Vec<String>, Status> {
-    if start_ts_ns == 0 || end_ts_ns == 0 {
-        return Err(Status::invalid_argument(
-            "monthly-sharded query requires non-zero start_ts_ns and end_ts_ns",
-        ));
-    }
-    if start_ts_ns > end_ts_ns {
-        return Err(Status::invalid_argument("start_ts_ns must be <= end_ts_ns"));
-    }
-    let start = month_partition(start_ts_ns);
-    let end = month_partition(end_ts_ns);
-    let (mut y, mut m) = parse_year_month(&start)?;
-    let (ey, em) = parse_year_month(&end)?;
-    let mut out = Vec::new();
-    loop {
-        if out.len() >= MAX_QUERY_MONTHS {
-            return Err(Status::invalid_argument(format!(
-                "query range exceeds maximum of {MAX_QUERY_MONTHS} monthly catalog shards"
-            )));
-        }
-        out.push(format!("{y:04}-{m:02}"));
-        if (y, m) == (ey, em) {
-            break;
-        }
-        if m == 12 {
-            y = y
-                .checked_add(1)
-                .ok_or_else(|| Status::invalid_argument("month range overflow"))?;
-            m = 1;
-        } else {
-            m += 1;
-        }
-    }
-    Ok(out)
-}
-
-fn parse_year_month(value: &str) -> Result<(i32, u32), Status> {
-    let (year, month) = value
-        .split_once('-')
-        .ok_or_else(|| Status::invalid_argument(format!("invalid month {value:?}")))?;
-    let y: i32 = year
-        .parse()
-        .map_err(|_| Status::invalid_argument(format!("invalid year in month {value:?}")))?;
-    let m: u32 = month
-        .parse()
-        .map_err(|_| Status::invalid_argument(format!("invalid month number in {value:?}")))?;
-    if !(1..=12).contains(&m) {
-        return Err(Status::invalid_argument(format!(
-            "month out of range in {value:?}"
-        )));
-    }
-    Ok((y, m))
 }
 
 fn validate_id(label: &str, value: &str) -> Result<(), Status> {

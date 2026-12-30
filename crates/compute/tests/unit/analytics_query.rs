@@ -1,10 +1,14 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use bedrock_lib::analytics::pb::{CompactFileInput, CompactRequest, ManifestFile, QueryRequest};
+use bedrock_lib::analytics::catalog::MemoryCatalogStore;
+use bedrock_lib::analytics::pb::{
+    CompactFileInput, CompactRequest, ManifestFile, ManifestFileInput, QueryRequest,
+};
 use bedrock_lib::analytics::{
-    AnalyticsDataset, CatalogSharding, DatasetState, EventRow, FileStats, RowBatch, TableKind,
-    object_path, read_encrypted_parquet, write_encrypted_parquet,
+    AnalyticsDataset, CatalogError, DatasetState, EventRow, FileStats, QueryPlanRequest,
+    RegisterOutcome, RowBatch, S3Catalog, S3CatalogConfig, TableKind, object_path,
+    read_encrypted_parquet, write_encrypted_parquet,
 };
 use bedrock_lib::crypto::analytics::{
     AnalyticsDatasetKeys, AnalyticsKeyVersion, derive_parquet_key,
@@ -31,10 +35,6 @@ impl DatasetLookup for FakeDatasets {
     ) -> Result<(Option<AnalyticsDataset>, u64), Status> {
         let ds = self.datasets.lock().unwrap().get(dataset_id).cloned();
         Ok((ds, min_revision.max(1)))
-    }
-
-    async fn read_regions(&self, _region: &str) -> Result<Regions, Status> {
-        Ok(BTreeMap::new())
     }
 }
 
@@ -87,7 +87,7 @@ async fn setup_env(config: AnalyticsQueryConfig) -> TestEnv {
     let w1 = sim_eu.wrap(&kek, &dek1).await.unwrap();
     let w2 = sim_eu.wrap(&kek, &dek2).await.unwrap();
 
-    let providers = Arc::new(RegionKeyProviders::new().with_region("eu", sim_eu));
+    let providers = Arc::new(RegionKeyProviders::new().with_region("eu", sim_eu.clone()));
     let key_records = Arc::new(Mutex::new(BTreeMap::from([(
         dataset_id.clone(),
         AnalyticsDatasetKeys {
@@ -95,19 +95,18 @@ async fn setup_env(config: AnalyticsQueryConfig) -> TestEnv {
             tenant_id: tenant.clone(),
             dataset_id: dataset_id.clone(),
             home_region: region.clone(),
-            jurisdiction_pinned: true,
             active_version: 2,
             versions: vec![
                 AnalyticsKeyVersion {
                     key_version: 1,
-                    wrapped_deks: BTreeMap::from([(region.clone(), w1.into_bytes())]),
-                    kek_refs: BTreeMap::from([(region.clone(), kek.as_str().to_owned())]),
+                    wrapped_dek: w1.into_bytes(),
+                    kek_ref: kek.as_str().to_owned(),
                     created_at_ms: 1000,
                 },
                 AnalyticsKeyVersion {
                     key_version: 2,
-                    wrapped_deks: BTreeMap::from([(region.clone(), w2.into_bytes())]),
-                    kek_refs: BTreeMap::from([(region.clone(), kek.as_str().to_owned())]),
+                    wrapped_dek: w2.into_bytes(),
+                    kek_ref: kek.as_str().to_owned(),
                     created_at_ms: 2000,
                 },
             ],
@@ -132,9 +131,7 @@ async fn setup_env(config: AnalyticsQueryConfig) -> TestEnv {
                 tenant: tenant.clone(),
                 name: "app-events".into(),
                 home_region: region.clone(),
-                jurisdiction_pinned: true,
                 retention_days: 30,
-                catalog_sharding: CatalogSharding::Single as i32,
                 state: DatasetState::Active as i32,
                 created_at_ms: 1000,
             },
@@ -193,7 +190,6 @@ fn write_events_file(
         hr: 0,
         s3_path: path,
         tier: 0,
-        state: 0,
         key_version,
         row_count: stats.row_count,
         byte_size,
@@ -358,7 +354,7 @@ fn sql_validator_enforces_read_only_safety() {
 }
 
 #[test]
-fn memory_limit_and_months_in_range_validation() {
+fn memory_limit_validation() {
     assert_eq!(validate_memory_limit("512MB").unwrap(), "512MB");
     assert_eq!(validate_memory_limit("2 GiB").unwrap(), "2GIB");
     assert!(validate_memory_limit("2\tGiB").is_err());
@@ -366,43 +362,602 @@ fn memory_limit_and_months_in_range_validation() {
     assert!(validate_memory_limit("0MB").is_err());
     assert!(validate_memory_limit("512MB'; DROP TABLE x; --").is_err());
     assert!(validate_memory_limit("128XY").is_err());
+}
 
-    let dec_2025 = 1_764_547_200_000_000_000i64; // 2025-12-01T00:00:00Z
-    let jan_2026 = 1_767_225_600_000_000_000i64; // 2026-01-01T00:00:00Z
-    let mar_2026 = jan_2026 + 65 * 86_400 * 1_000_000_000i64;
+#[test]
+fn catalog_error_mapping_to_grpc_status() {
     assert_eq!(
-        months_in_range(jan_2026, mar_2026).unwrap(),
-        vec!["2026-01", "2026-02", "2026-03"]
-    );
-    // Year rollover (2025-12 -> 2026-01).
-    assert_eq!(
-        months_in_range(dec_2025, jan_2026).unwrap(),
-        vec!["2025-12", "2026-01"]
-    );
-    // Leap year February (2024-02).
-    let feb_2024_start = 1_706_745_600_000_000_000i64; // 2024-02-01T00:00:00Z
-    let feb_2024_end = feb_2024_start + 28 * 86_400 * 1_000_000_000i64; // 2024-02-29T00:00:00Z
-    assert_eq!(
-        months_in_range(feb_2024_start, feb_2024_end).unwrap(),
-        vec!["2024-02"]
-    );
-    // Inverted range and unbounded bounds fail safely.
-    assert_eq!(
-        months_in_range(mar_2026, jan_2026).unwrap_err().code(),
+        catalog_to_status(CatalogError::InvalidInput("bad".into())).code(),
         Code::InvalidArgument
     );
-    assert!(months_in_range(0, mar_2026).is_err());
-    assert!(months_in_range(jan_2026, 0).is_err());
-    // Exact 120-month boundary succeeds (2020-01 through 2029-12).
-    let start_2020 = 1_577_836_800_000_000_000i64; // 2020-01-01T00:00:00Z
-    let end_2029_12 = 1_890_864_000_000_000_000i64; // 2029-12-01T00:00:00Z
-    assert_eq!(months_in_range(start_2020, end_2029_12).unwrap().len(), 120);
-    // 121 months fails safely.
-    let jan_2030 = 1_893_456_000_000_000_000i64; // 2030-01-01T00:00:00Z
     assert_eq!(
-        months_in_range(start_2020, jan_2030).unwrap_err().code(),
+        catalog_to_status(CatalogError::NotFound("missing".into())).code(),
+        Code::NotFound
+    );
+    assert_eq!(
+        catalog_to_status(CatalogError::Conflict("etag".into())).code(),
+        Code::Aborted
+    );
+    assert_eq!(
+        catalog_to_status(CatalogError::Corruption("corrupt".into())).code(),
+        Code::DataLoss
+    );
+    assert_eq!(
+        catalog_to_status(CatalogError::Unavailable("down".into())).code(),
+        Code::Unavailable
+    );
+    assert_eq!(
+        catalog_to_status(CatalogError::Crypto(CryptoError::Revoked {
+            tenant: "t".into(),
+            region: "eu".into(),
+        }))
+        .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        catalog_to_status(CatalogError::Crypto(CryptoError::RegionDenied {
+            worker: "d".into(),
+            region: "eu".into(),
+        }))
+        .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        catalog_to_status(CatalogError::Crypto(CryptoError::NotFound("k".into()))).code(),
+        Code::NotFound
+    );
+    assert_eq!(
+        catalog_to_status(CatalogError::Crypto(CryptoError::InvalidInput("k".into()))).code(),
         Code::InvalidArgument
     );
+    assert_eq!(
+        catalog_to_status(CatalogError::Crypto(CryptoError::Corruption("k".into()))).code(),
+        Code::DataLoss
+    );
+    assert_eq!(
+        catalog_to_status(CatalogError::Crypto(CryptoError::Unavailable("k".into()))).code(),
+        Code::Unavailable
+    );
+}
+
+struct S3CatalogTestEnv {
+    dataset_id: String,
+    tenant: String,
+    region: String,
+    dataset: AnalyticsDataset,
+    sim_eu: Arc<SimKeyProvider>,
+    store: Arc<MemoryCatalogStore>,
+    key_records: Arc<Mutex<BTreeMap<String, AnalyticsDatasetKeys>>>,
+    tenants: Arc<Mutex<BTreeMap<(String, String), TenantKeyRecord>>>,
+    io: Arc<MemoryParquetIo>,
+    writer_catalog: Arc<S3Catalog>,
+    reader_catalog: Arc<S3Catalog>,
+    planner: Arc<S3CatalogPlanner>,
+    deks: BTreeMap<u32, Dek>,
+    service: AnalyticsQueryService,
+}
+
+async fn setup_s3_catalog_env(
+    manifest_cache_capacity: usize,
+    initial_active_version: u32,
+) -> S3CatalogTestEnv {
+    let dataset_id = "eu_bbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned();
+    let tenant = "0123456789abcdef0123456789abcdef".to_owned();
+    let region = "eu".to_owned();
+
+    let sim_eu = Arc::new(SimKeyProvider::new("sim").with_region("eu"));
+    let kek = KekRef::new("sim://eu/analytics").unwrap();
+    let dek1 = Dek::from_bytes([0x31; 32]);
+    let dek2 = Dek::from_bytes([0x32; 32]);
+    let w1 = sim_eu.wrap(&kek, &dek1).await.unwrap();
+    let w2 = sim_eu.wrap(&kek, &dek2).await.unwrap();
+
+    let providers = Arc::new(RegionKeyProviders::new().with_region("eu", sim_eu.clone()));
+    let mut versions = vec![AnalyticsKeyVersion {
+        key_version: 1,
+        wrapped_dek: w1.into_bytes(),
+        kek_ref: kek.as_str().to_owned(),
+        created_at_ms: 1000,
+    }];
+    if initial_active_version >= 2 {
+        versions.push(AnalyticsKeyVersion {
+            key_version: 2,
+            wrapped_dek: w2.into_bytes(),
+            kek_ref: kek.as_str().to_owned(),
+            created_at_ms: 2000,
+        });
+    }
+    let key_records = Arc::new(Mutex::new(BTreeMap::from([(
+        dataset_id.clone(),
+        AnalyticsDatasetKeys {
+            format_version: 1,
+            tenant_id: tenant.clone(),
+            dataset_id: dataset_id.clone(),
+            home_region: region.clone(),
+            active_version: initial_active_version,
+            versions,
+            updated_at_ms: 2000,
+        },
+    )])));
+    let tenants = Arc::new(Mutex::new(BTreeMap::new()));
+    let keys = Arc::new(AnalyticsKeyResolver::in_memory(
+        Arc::new(DekCache::new(DekCacheConfig::default())),
+        providers.clone(),
+        &region,
+        key_records.clone(),
+        tenants.clone(),
+    ));
+    let writer_keys = Arc::new(AnalyticsKeyResolver::in_memory(
+        Arc::new(DekCache::new(DekCacheConfig::default())),
+        providers,
+        &region,
+        key_records.clone(),
+        tenants.clone(),
+    ));
+
+    let dataset = AnalyticsDataset {
+        version: 1,
+        tenant: tenant.clone(),
+        name: "s3cat-events".into(),
+        home_region: region.clone(),
+        retention_days: 30,
+        state: DatasetState::Active as i32,
+        created_at_ms: 1000,
+    };
+    let datasets = Arc::new(FakeDatasets {
+        datasets: Mutex::new(BTreeMap::from([(dataset_id.clone(), dataset.clone())])),
+    });
+    let store = Arc::new(MemoryCatalogStore::new());
+    let writer_catalog = Arc::new(S3Catalog::new(
+        store.clone(),
+        writer_keys,
+        S3CatalogConfig {
+            root_cache_capacity: 8,
+            manifest_cache_capacity: 8,
+            ..Default::default()
+        },
+    ));
+    let reader_catalog = Arc::new(S3Catalog::new(
+        store.clone(),
+        keys.clone(),
+        S3CatalogConfig {
+            root_cache_capacity: 8,
+            manifest_cache_capacity,
+            ..Default::default()
+        },
+    ));
+    let planner = Arc::new(S3CatalogPlanner::new(reader_catalog.clone()));
+    let io = Arc::new(MemoryParquetIo::new());
+    let engine = Arc::new(InMemoryQueryEngine::new(io.clone()));
+    let service = AnalyticsQueryService::new(
+        AnalyticsQueryConfig::default(),
+        &region,
+        datasets.clone(),
+        planner.clone(),
+        io.clone(),
+        keys.clone(),
+        engine,
+    );
+
+    let mut deks = BTreeMap::new();
+    deks.insert(1, dek1);
+    deks.insert(2, dek2);
+
+    S3CatalogTestEnv {
+        dataset_id,
+        tenant,
+        region,
+        dataset,
+        sim_eu,
+        store,
+        key_records,
+        tenants,
+        io,
+        writer_catalog,
+        reader_catalog,
+        planner,
+        deks,
+        service,
+    }
+}
+
+fn empty_file_stats(ts_ns: i64) -> FileStats {
+    FileStats {
+        row_count: 1,
+        min_ts_ns: ts_ns,
+        max_ts_ns: ts_ns,
+        committed_at_min_ms: ts_ns / 1_000_000,
+        min_service: None,
+        max_service: None,
+        min_index_key: None,
+        max_index_key: None,
+        min_trace_id: None,
+        max_trace_id: None,
+    }
+}
+
+fn manifest_file_input(
+    env: &S3CatalogTestEnv,
+    file_id: &str,
+    table: TableKind,
+    key_version: u32,
+    byte_size: u64,
+    stats: FileStats,
+) -> ManifestFileInput {
+    let ts_ns = stats.min_ts_ns;
+    let s3_path = object_path(&env.tenant, &env.dataset_id, ts_ns, file_id).unwrap();
+    let (dt, hr) = bedrock_lib::analytics::hour_partition(ts_ns);
+    ManifestFileInput {
+        file_id: file_id.into(),
+        table: table.to_proto() as i32,
+        dt,
+        hr,
+        s3_path,
+        tier: 0,
+        key_version,
+        row_count: stats.row_count,
+        byte_size,
+        min_ts_ns: stats.min_ts_ns,
+        max_ts_ns: stats.max_ts_ns,
+        stats_json: stats.to_json(),
+        committed_at_min_ms: stats.committed_at_min_ms,
+        created_at_ms: ts_ns / 1_000_000,
+    }
+}
+
+fn write_s3_events_file(
+    env: &S3CatalogTestEnv,
+    file_id: &str,
+    key_version: u32,
+    rows: Vec<EventRow>,
+) -> ManifestFileInput {
+    let dek = &env.deks[&key_version];
+    let derived = derive_parquet_key(dek, &env.dataset_id, KeyVersion::new(key_version).unwrap());
+    let batch = RowBatch::Events(rows);
+    let (bytes, stats) = write_encrypted_parquet(&batch, &derived, file_id).unwrap();
+    let s3_path = object_path(&env.tenant, &env.dataset_id, stats.min_ts_ns, file_id).unwrap();
+    let byte_size = bytes.len() as u64;
+    env.io.insert(s3_path, bytes);
+    manifest_file_input(
+        env,
+        file_id,
+        TableKind::Events,
+        key_version,
+        byte_size,
+        stats,
+    )
+}
+
+#[tokio::test]
+async fn s3_catalog_planner_etag_root_and_lru_manifest_caching() {
+    let env = setup_s3_catalog_env(2, 1).await;
+    let base = 1_767_225_600_000_000_000i64; // 2026-01-01T00:00:00Z
+    let hr = 3_600_000_000_000i64;
+
+    for (idx, file_id) in ["f1", "f2", "f3"].iter().enumerate() {
+        let ts = base + (idx as i64) * hr;
+        let input = manifest_file_input(
+            &env,
+            file_id,
+            TableKind::Events,
+            1,
+            128,
+            empty_file_stats(ts),
+        );
+        let outcome = env
+            .writer_catalog
+            .register_file(
+                &env.tenant,
+                &env.dataset_id,
+                "eu:dc1:0",
+                idx as u64,
+                idx as u64 + 1,
+                vec![input],
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, RegisterOutcome::Registered { .. }));
+    }
+
+    let g0 = env.store.get_count();
+    let nm0 = env.store.not_modified_count();
+
+    // Cold read for f1: fetches current.bin + f1's child manifest.
+    let planned = env
+        .planner
+        .plan_query(&env.dataset_id, &env.dataset, TableKind::Events, base, base)
+        .await
+        .unwrap();
+    assert_eq!(planned.len(), 1);
+    assert_eq!(planned[0].file_id, "f1");
+    assert_eq!(env.store.get_count() - g0, 2);
+    assert_eq!(env.store.not_modified_count() - nm0, 0);
+    assert_eq!(env.reader_catalog.root_cache_len(), 1);
+    assert_eq!(env.reader_catalog.manifest_cache_len(), 1);
+
+    // Repeat read for f1: root hits If-None-Match (304 NotModified), child manifest hits LRU cache.
+    let planned = env
+        .planner
+        .plan_query(&env.dataset_id, &env.dataset, TableKind::Events, base, base)
+        .await
+        .unwrap();
+    assert_eq!(planned.len(), 1);
+    assert_eq!(env.store.get_count() - g0, 3);
+    assert_eq!(env.store.not_modified_count() - nm0, 1);
+
+    // Read f2 (manifest cache fills to capacity 2).
+    let planned = env
+        .planner
+        .plan_query(
+            &env.dataset_id,
+            &env.dataset,
+            TableKind::Events,
+            base + hr,
+            base + hr,
+        )
+        .await
+        .unwrap();
+    assert_eq!(planned[0].file_id, "f2");
+    assert_eq!(env.reader_catalog.manifest_cache_len(), 2);
+    assert_eq!(env.store.get_count() - g0, 5);
+    assert_eq!(env.store.not_modified_count() - nm0, 2);
+
+    // Read f3: evicts LRU entry f1 while keeping capacity == 2.
+    let planned = env
+        .planner
+        .plan_query(
+            &env.dataset_id,
+            &env.dataset,
+            TableKind::Events,
+            base + 2 * hr,
+            base + 2 * hr,
+        )
+        .await
+        .unwrap();
+    assert_eq!(planned[0].file_id, "f3");
+    assert_eq!(env.reader_catalog.manifest_cache_len(), 2);
+    assert_eq!(env.store.get_count() - g0, 7);
+    assert_eq!(env.store.not_modified_count() - nm0, 3);
+
+    // Re-reading f2 hits LRU cache (only 1 root conditional GET -> 304).
+    let planned = env
+        .planner
+        .plan_query(
+            &env.dataset_id,
+            &env.dataset,
+            TableKind::Events,
+            base + hr,
+            base + hr,
+        )
+        .await
+        .unwrap();
+    assert_eq!(planned[0].file_id, "f2");
+    assert_eq!(env.store.get_count() - g0, 8);
+    assert_eq!(env.store.not_modified_count() - nm0, 4);
+
+    // Re-reading evicted f1 refetches child manifest from S3 (root 304 + manifest GET).
+    let planned = env
+        .planner
+        .plan_query(&env.dataset_id, &env.dataset, TableKind::Events, base, base)
+        .await
+        .unwrap();
+    assert_eq!(planned[0].file_id, "f1");
+    assert_eq!(env.store.get_count() - g0, 10);
+    assert_eq!(env.store.not_modified_count() - nm0, 5);
+}
+
+#[tokio::test]
+async fn s3_catalog_planner_summary_and_filestats_pruning() {
+    let env = setup_s3_catalog_env(8, 1).await;
+    let base = 1_767_225_600_000_000_000i64;
+    let hr = 3_600_000_000_000i64;
+
+    let s_alpha = FileStats {
+        min_service: Some("alpha".into()),
+        max_service: Some("alpha".into()),
+        min_index_key: Some("idx-a".into()),
+        max_index_key: Some("idx-a".into()),
+        ..empty_file_stats(base)
+    };
+
+    let s_beta = FileStats {
+        min_service: Some("beta".into()),
+        max_service: Some("beta".into()),
+        min_index_key: Some("idx-b".into()),
+        max_index_key: Some("idx-b".into()),
+        ..empty_file_stats(base)
+    };
+
+    let s_later = empty_file_stats(base + 10 * hr);
+
+    let f_alpha = manifest_file_input(&env, "f-alpha", TableKind::Events, 1, 64, s_alpha);
+    let f_beta = manifest_file_input(&env, "f-beta", TableKind::Events, 1, 64, s_beta);
+    let f_later = manifest_file_input(&env, "f-later", TableKind::Events, 1, 64, s_later);
+    let f_log = manifest_file_input(
+        &env,
+        "f-log",
+        TableKind::Logs,
+        1,
+        64,
+        empty_file_stats(base),
+    );
+
+    env.writer_catalog
+        .register_file(
+            &env.tenant,
+            &env.dataset_id,
+            "eu:dc1:0",
+            0,
+            1,
+            vec![f_alpha, f_beta, f_log],
+        )
+        .await
+        .unwrap();
+    env.writer_catalog
+        .register_file(
+            &env.tenant,
+            &env.dataset_id,
+            "eu:dc1:0",
+            1,
+            2,
+            vec![f_later],
+        )
+        .await
+        .unwrap();
+
+    let g0 = env.store.get_count();
+    // Summary pruning skips f-log (wrong table) and f-later (out of range): only root + 1 manifest fetched.
+    let planned = env
+        .planner
+        .plan_query(&env.dataset_id, &env.dataset, TableKind::Events, base, base)
+        .await
+        .unwrap();
+    assert_eq!(planned.len(), 2);
+    assert_eq!(env.store.get_count() - g0, 2);
+
+    // FileStats pruning on the backing S3Catalog narrows to the matching service / index_key.
+    let by_service = env
+        .reader_catalog
+        .plan_query(
+            &env.tenant,
+            &env.dataset_id,
+            QueryPlanRequest {
+                table: TableKind::Events,
+                start_ts_ns: base,
+                end_ts_ns: base + 20 * hr,
+                service_name: Some("alpha".into()),
+                index_key: None,
+                trace_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(by_service.len(), 1);
+    assert_eq!(by_service[0].file_id, "f-alpha");
+
+    let by_index = env
+        .reader_catalog
+        .plan_query(
+            &env.tenant,
+            &env.dataset_id,
+            QueryPlanRequest {
+                table: TableKind::Events,
+                start_ts_ns: base,
+                end_ts_ns: base + 20 * hr,
+                service_name: None,
+                index_key: Some("idx-b".into()),
+                trace_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(by_index.len(), 1);
+    assert_eq!(by_index[0].file_id, "f-beta");
+}
+
+#[tokio::test]
+async fn s3_catalog_planner_multi_key_version_rotation_and_revocation() {
+    let env = setup_s3_catalog_env(8, 1).await;
+    let base = 1_767_225_600_000_000_000i64;
+    let sec = 1_000_000_000i64;
+
+    // Register v1 file while active_version == 1.
+    let f1 = write_s3_events_file(&env, "f-v1", 1, vec![event_row(base, 1000, "evt-v1", 1.0)]);
+    env.writer_catalog
+        .register_file(&env.tenant, &env.dataset_id, "eu:dc1:0", 0, 1, vec![f1])
+        .await
+        .unwrap();
+
+    // Rotate dataset keys to v2 while preserving v1 for reading older manifests & Parquet files.
+    let kek = KekRef::new("sim://eu/analytics").unwrap();
+    let w2 = env.sim_eu.wrap(&kek, &env.deks[&2]).await.unwrap();
+    {
+        let mut records = env.key_records.lock().unwrap();
+        let rec = records.get_mut(&env.dataset_id).unwrap();
+        rec.active_version = 2;
+        rec.versions.push(AnalyticsKeyVersion {
+            key_version: 2,
+            wrapped_dek: w2.into_bytes(),
+            kek_ref: kek.as_str().to_owned(),
+            created_at_ms: 2000,
+        });
+        rec.updated_at_ms = 2000;
+    }
+
+    // Register v2 file encrypted under key version 2.
+    let f2 = write_s3_events_file(
+        &env,
+        "f-v2",
+        2,
+        vec![event_row(base + sec, 2000, "evt-v2", 2.0)],
+    );
+    env.writer_catalog
+        .register_file(&env.tenant, &env.dataset_id, "eu:dc1:0", 1, 2, vec![f2])
+        .await
+        .unwrap();
+
+    // Query spans both v1 and v2 manifests and Parquet files end-to-end through AnalyticsQueryService.
+    let reply = env
+        .service
+        .query(Request::new(QueryRequest {
+            dataset_id: env.dataset_id.clone(),
+            owner: env.tenant.clone(),
+            sql: "SELECT event_name FROM events".into(),
+            start_ts_ns: base,
+            end_ts_ns: base + 10 * sec,
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(reply.files_scanned, 2);
+    assert_eq!(reply.rows_json.len(), 2);
+    assert!(reply.rows_json.iter().any(|r| r.contains("evt-v1")));
+    assert!(reply.rows_json.iter().any(|r| r.contains("evt-v2")));
+
+    // Revoking tenant key must fail closed even when root + manifests are already cached.
+    env.tenants.lock().unwrap().insert(
+        (env.tenant.clone(), env.region.clone()),
+        TenantKeyRecord {
+            tenant_id: env.tenant.clone(),
+            region: env.region.clone(),
+            active_version: 1,
+            versions: vec![KeyVersionEntry {
+                key_version: 1,
+                kek_ref: "sim://eu/analytics".into(),
+                wrapped_dek: Vec::new(),
+                created_at_ms: 1000,
+            }],
+            state: RecordState::Revoked as i32,
+            updated_at_ms: 3000,
+        },
+    );
+    let err = env
+        .planner
+        .plan_query(
+            &env.dataset_id,
+            &env.dataset,
+            TableKind::Events,
+            base,
+            base + 10 * sec,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied);
+
+    let q_err = env
+        .service
+        .query(Request::new(QueryRequest {
+            dataset_id: env.dataset_id.clone(),
+            owner: env.tenant.clone(),
+            sql: "SELECT event_name FROM events".into(),
+            start_ts_ns: base,
+            end_ts_ns: base + 10 * sec,
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(q_err.code(), Code::PermissionDenied);
 }
 
 #[tokio::test]
