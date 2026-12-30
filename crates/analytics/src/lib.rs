@@ -465,6 +465,9 @@ fn regional_stores(region: &str, s3: Option<&S3Config>) -> Result<RegionalStores
 async fn maintain_loop(maintainer: Arc<Maintainer>) {
     let mut interval =
         tokio::time::interval(Duration::from_secs(maintainer.config().tick_interval_secs));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Wait one full tick before the first sweep so startup settles before querying routes.
+    interval.tick().await;
     loop {
         interval.tick().await;
         if let Err(error) = maintainer.tick(bedrock_lib::wall_ms()).await {
@@ -657,18 +660,59 @@ async fn flush_loop(
                 let Ok(key) = SlotKey::new(&dataset_id, &src_id) else {
                     break;
                 };
-                let read_store = store.clone();
-                let Ok(Ok((record, entries, more))) =
-                    serve::blocking(move || read_store.committed_entries(&key, store::MAX_LIMIT))
-                        .await
-                else {
+                // Read committed entries, paging past leading NOOP-only pages (bounded) so a DATA
+                // entry behind >= MAX_LIMIT NOOPs still coalesces into a single register_file call.
+                const MAX_NOOP_SCAN_PAGES: usize = 8;
+                let mut record = None;
+                let mut entries: Vec<pb::WalEntry> = Vec::new();
+                let mut more = false;
+                let mut scan_after = 0u64;
+                let mut scan_bytes = 0usize;
+                for _page in 0..MAX_NOOP_SCAN_PAGES {
+                    let read_store = store.clone();
+                    let read_key = key.clone();
+                    let Ok(Ok((rec, page_entries, page_more))) = serve::blocking(move || {
+                        read_store.committed_entries_from(&read_key, scan_after, store::MAX_LIMIT)
+                    })
+                    .await
+                    else {
+                        record = None;
+                        break;
+                    };
+                    if record.is_none() {
+                        record = Some(rec);
+                    }
+                    more = page_more;
+                    if page_entries.is_empty() {
+                        break;
+                    }
+                    let last_seq = page_entries.last().map(|e| e.seq);
+                    let page_has_data = page_entries
+                        .iter()
+                        .any(|e| e.kind != pb::wal_entry::Kind::Noop as i32);
+                    for entry in page_entries {
+                        scan_bytes = scan_bytes.saturating_add(entry.encoded_len());
+                        entries.push(entry);
+                        if scan_bytes >= store::MAX_PAGE_BYTES {
+                            more = true;
+                            break;
+                        }
+                    }
+                    if page_has_data || !more || scan_bytes >= store::MAX_PAGE_BYTES {
+                        break;
+                    }
+                    match last_seq {
+                        Some(seq) if seq > scan_after => scan_after = seq,
+                        _ => break,
+                    }
+                }
+                let Some(record) = record else {
                     break;
                 };
                 if prev_flushed == Some(record.flushed) {
                     break;
                 }
                 prev_flushed = Some(record.flushed);
-                // Ensure NOOP-only dirty slots still count as non-empty and flush after `quiet_interval`.
                 let buffered_bytes: u64 = entries
                     .iter()
                     .map(|e| (e.encoded_len() as u64).max(1))
@@ -681,6 +725,11 @@ async fn flush_loop(
                 else {
                     break;
                 };
+                if dataset.dataset_state().ok()
+                    != Some(bedrock_lib::analytics::DatasetState::Active)
+                {
+                    break;
+                }
                 match flusher
                     .flush_entries(
                         &dataset_id,
@@ -714,7 +763,21 @@ async fn flush_loop(
                         }
                         break;
                     }
-                    Ok(Some(_)) | Ok(None) => break,
+                    Ok(Some(_)) => {
+                        last_flush.insert(
+                            (dataset_id.clone(), src_id.clone()),
+                            bedrock_lib::monotonic_now(),
+                        );
+                        break;
+                    }
+                    Ok(None) => {
+                        // Cool down unregistered NOOP-only slots until `quiet_interval` elapses.
+                        last_flush.insert(
+                            (dataset_id.clone(), src_id.clone()),
+                            bedrock_lib::monotonic_now(),
+                        );
+                        break;
+                    }
                     Err(error) => {
                         tracing::warn!(%error, %dataset_id, %src_id, "analytics flush failed");
                         break;

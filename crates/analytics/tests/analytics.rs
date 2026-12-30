@@ -326,7 +326,16 @@ impl CatalogClient for StubCatalog {
             .push(format!("register:{start_seq}-{end_seq}"));
         let mode = *self.mode.lock().unwrap();
         let wm = match *self.response_watermark.lock().unwrap() {
-            Some(explicit) => explicit,
+            Some(explicit) => {
+                if matches!(
+                    mode,
+                    StubOutcome::Registered | StubOutcome::AlreadyRegistered
+                ) {
+                    let mut cur = self.watermark.lock().unwrap();
+                    *cur = (*cur).max(explicit);
+                }
+                explicit
+            }
             None => {
                 if matches!(
                     mode,
@@ -1950,7 +1959,7 @@ async fn cancelled_append_future_resets_claimed_and_forces_new_epoch() {
     hang.store(true, std::sync::atomic::Ordering::SeqCst);
     let batch_a = event_batch(1_700_000_000_000_000_000, "batch-a", 100);
     let notified = notify.notified();
-    tokio::select! {
+    tokio::select! { biased;
         _ = writer.append_batch(&batch_a, 100) => panic!("append should have been cancelled"),
         _ = notified => {}
     }
@@ -1983,6 +1992,7 @@ async fn flusher_reconciles_overlap_by_truncating_and_retrying_suffix() {
     let keys = make_resolver(REGION).await;
 
     struct OverlapOnceCatalog {
+        watermark: Mutex<u64>,
         calls: Mutex<Vec<(u64, u64)>>,
     }
     #[async_trait]
@@ -1993,7 +2003,7 @@ async fn flusher_reconciles_overlap_by_truncating_and_retrying_suffix() {
             _dataset_id: &str,
             _source_id: &str,
         ) -> Result<u64, Status> {
-            Ok(0)
+            Ok(*self.watermark.lock().unwrap())
         }
         async fn register_file(
             &self,
@@ -2008,8 +2018,10 @@ async fn flusher_reconciles_overlap_by_truncating_and_retrying_suffix() {
             calls.push((start_seq, end_seq));
             if calls.len() == 1 {
                 // Simulate lost reply for seq 1..=2: catalog reports Overlap with watermark=2.
+                *self.watermark.lock().unwrap() = 2;
                 Ok((RegisterOutcome::Overlap { watermark: 2 }, 2))
             } else {
+                *self.watermark.lock().unwrap() = end_seq;
                 Ok((
                     RegisterOutcome::Registered {
                         watermark: end_seq,
@@ -2022,6 +2034,7 @@ async fn flusher_reconciles_overlap_by_truncating_and_retrying_suffix() {
     }
 
     let catalog = Arc::new(OverlapOnceCatalog {
+        watermark: Mutex::new(0),
         calls: Mutex::new(Vec::new()),
     });
     let writer = QuorumWriter::new(
@@ -2833,4 +2846,374 @@ async fn flusher_rejects_foreign_home_region_and_s3_catalog_isolates_dc_source_i
             .unwrap(),
         2
     );
+}
+
+// --- PR #312 review fix regression tests ---
+
+#[tokio::test]
+async fn flusher_refuses_deleting_dataset_without_uploading_or_registering() {
+    let keys = make_resolver(REGION).await;
+    let cluster = Arc::new(InMemoryCluster::new([
+        make_store(),
+        make_store(),
+        make_store(),
+    ]));
+    let catalog = Arc::new(StubCatalog::new(0));
+    let parquet_store = Arc::new(MemoryParquetStore::new());
+    let flusher = Flusher::new(parquet_store.clone(), keys, cluster, None, 0);
+    let deleting = sample_dataset(REGION, DatasetState::Deleting);
+
+    let err = flusher
+        .flush_entries(
+            DATASET,
+            &deleting,
+            SOURCE,
+            0,
+            1,
+            &[],
+            catalog.as_ref(),
+            &slot_endpoints(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert!(parquet_store.list().is_empty());
+    assert!(catalog.register_calls().is_empty());
+}
+
+#[tokio::test]
+async fn flusher_noop_only_prefix_truncates_when_catalog_ahead_and_overlap_trailing_noop() {
+    let s0 = make_store();
+    let s1 = make_store();
+    let s2 = make_store();
+    let cluster = Arc::new(InMemoryCluster::new([s0.clone(), s1, s2]));
+    let keys = make_resolver(REGION).await;
+    let key = SlotKey::new(DATASET, SOURCE).unwrap();
+
+    // 1. NOOP-only prefix with catalog watermark ahead (wm = 2) truncates through min(2, 2, 2) = 2.
+    let catalog_ahead = Arc::new(StubCatalog::new(0));
+    let writer = QuorumWriter::new(
+        DATASET,
+        TENANT,
+        SOURCE,
+        leader("slot-0"),
+        slot_endpoints(),
+        cluster.clone(),
+        catalog_ahead.clone(),
+        keys.clone(),
+        0,
+    );
+    writer.claim_leadership().await.unwrap(); // seq=1 NOOP
+    writer.append_noop().await.unwrap(); // seq=2 NOOP
+    *catalog_ahead.watermark.lock().unwrap() = 2;
+
+    let entries = s0.committed_entries(&key, 100).unwrap().1;
+    assert_eq!(entries.len(), 2);
+    let flusher = Flusher::new(
+        Arc::new(MemoryParquetStore::new()),
+        keys.clone(),
+        cluster.clone(),
+        None,
+        0,
+    );
+    let dataset = sample_dataset(REGION, DatasetState::Active);
+    let out = flusher
+        .flush_entries(
+            DATASET,
+            &dataset,
+            SOURCE,
+            0,
+            2,
+            &entries,
+            catalog_ahead.as_ref(),
+            &slot_endpoints(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        out.status,
+        RegisterOutcome::AlreadyRegistered { watermark: 2 }
+    );
+    assert_eq!(out.truncated_to, Some(2));
+    assert_eq!(s0.read_slot(&key).unwrap().flushed, 2);
+    assert!(catalog_ahead.register_calls().is_empty());
+
+    // 2. Overlap reconciliation with trailing NOOP ([NOOP(1), DATA(2), NOOP(3)], wm = 2)
+    // must report `truncated_to = Some(2)` instead of returning Ok(None).
+    let b0 = make_store();
+    let b1 = make_store();
+    let b2 = make_store();
+    let cluster2 = Arc::new(InMemoryCluster::new([b0.clone(), b1, b2]));
+    struct OverlapToTwoCatalog {
+        wm: Mutex<u64>,
+    }
+    #[async_trait]
+    impl CatalogClient for OverlapToTwoCatalog {
+        async fn get_watermark(
+            &self,
+            _tenant_id: &str,
+            _dataset_id: &str,
+            _source_id: &str,
+        ) -> Result<u64, Status> {
+            Ok(*self.wm.lock().unwrap())
+        }
+        async fn register_file(
+            &self,
+            _tenant_id: &str,
+            _dataset_id: &str,
+            _source_id: &str,
+            _start_seq: u64,
+            _end_seq: u64,
+            _files: Vec<pb::ManifestFileInput>,
+        ) -> Result<(RegisterOutcome, u64), Status> {
+            *self.wm.lock().unwrap() = 2;
+            Ok((RegisterOutcome::Overlap { watermark: 2 }, 2))
+        }
+    }
+    let ov_cat = Arc::new(OverlapToTwoCatalog { wm: Mutex::new(0) });
+    let writer2 = QuorumWriter::new(
+        DATASET,
+        TENANT,
+        SOURCE,
+        leader("slot-0"),
+        slot_endpoints(),
+        cluster2.clone(),
+        ov_cat.clone(),
+        keys.clone(),
+        0,
+    );
+    writer2.claim_leadership().await.unwrap(); // seq=1 NOOP
+    let data_seq = writer2
+        .append_batch(&event_batch(1_700_000_000_000_000_000, "ev", 100), 100)
+        .await
+        .unwrap(); // seq=2 DATA
+    let noop_seq = writer2.append_noop().await.unwrap(); // seq=3 NOOP
+    assert_eq!((data_seq, noop_seq), (2, 3));
+
+    let entries2 = b0.committed_entries(&key, 100).unwrap().1;
+    let flusher2 = Flusher::new(Arc::new(MemoryParquetStore::new()), keys, cluster2, None, 0);
+    let out2 = flusher2
+        .flush_entries(
+            DATASET,
+            &dataset,
+            SOURCE,
+            0,
+            3,
+            &entries2,
+            ov_cat.as_ref(),
+            &slot_endpoints(),
+        )
+        .await
+        .unwrap()
+        .expect("must not return Ok(None) after overlap truncation");
+    assert_eq!(out2.status, RegisterOutcome::Overlap { watermark: 2 });
+    assert_eq!(out2.truncated_to, Some(2));
+    assert_eq!(b0.read_slot(&key).unwrap().flushed, 2);
+}
+
+#[tokio::test]
+async fn maintainer_config_rejects_zero_grace_and_does_not_merge_across_min_dt() {
+    // 1. MaintainerConfig::validate() rejects grace_ms == 0 (Rule 12).
+    let bad = MaintainerConfig {
+        grace_ms: 0,
+        ..MaintainerConfig::default()
+    };
+    assert!(bad.validate().is_err());
+
+    // 2. Small manifests split across two different `min_dt` dates (20 each <= 32 per day,
+    // 40 total > 32 overall) must NOT be merged together.
+    let keys = make_resolver(REGION).await;
+    let mem = Arc::new(MemoryCatalogStore::new());
+    let catalog = Arc::new(S3Catalog::new(mem, keys, S3CatalogConfig::default()));
+    let dir = Arc::new(StubDirectory {
+        datasets: Vec::new(),
+        removed: Mutex::new(Vec::new()),
+        events: Arc::new(Mutex::new(Vec::new())),
+    });
+    let compactor = Arc::new(StubCompactor {
+        calls: Mutex::new(Vec::new()),
+        tenant: TENANT.into(),
+        dataset_id: DATASET.into(),
+    });
+    let owner = Arc::new(StubOwner {
+        owned: true,
+        calls: Mutex::new(0),
+    });
+    let maintainer = Maintainer::new(
+        REGION,
+        catalog.clone(),
+        dir,
+        compactor,
+        owner,
+        MaintainerConfig::default(),
+        None,
+    );
+
+    let now_ms: u64 = 1_710_000_000_000;
+    let day1_ns: i64 = ((now_ms - 60_000) as i64) * 1_000_000;
+    let day2_ns: i64 = ((now_ms - 86_400_000 - 60_000) as i64) * 1_000_000;
+    for i in 0..20u64 {
+        let f = manifest_file_input(&format!("d1-{i:02}"), day1_ns + i as i64, 0);
+        catalog
+            .register_file(TENANT, DATASET, "eu:arn1:0", i, i + 1, vec![f])
+            .await
+            .unwrap();
+    }
+    for i in 0..20u64 {
+        let f = manifest_file_input(&format!("d2-{i:02}"), day2_ns + i as i64, 0);
+        catalog
+            .register_file(TENANT, DATASET, "eu:arn1:0", 20 + i, 21 + i, vec![f])
+            .await
+            .unwrap();
+    }
+
+    let dataset = sample_dataset(REGION, DatasetState::Active);
+    let report = maintainer
+        .maintain_dataset(DATASET, &dataset, now_ms)
+        .await
+        .unwrap();
+    assert_eq!(report.manifests_compacted, 0);
+}
+
+#[tokio::test]
+async fn maintainer_continues_past_compaction_race_dispatch_error_and_missing_root() {
+    struct FailingCompactor;
+    #[async_trait]
+    impl CompactionDispatcher for FailingCompactor {
+        async fn compact(&self, _req: pb::CompactRequest) -> Result<pb::CompactReply, Status> {
+            Err(Status::unavailable("compute offline"))
+        }
+    }
+
+    let keys = make_resolver(REGION).await;
+    let mem = Arc::new(MemoryCatalogStore::new());
+    let catalog = Arc::new(S3Catalog::new(
+        mem.clone(),
+        keys,
+        S3CatalogConfig::default(),
+    ));
+    let dir = Arc::new(StubDirectory {
+        datasets: Vec::new(),
+        removed: Mutex::new(Vec::new()),
+        events: Arc::new(Mutex::new(Vec::new())),
+    });
+    let owner = Arc::new(StubOwner {
+        owned: true,
+        calls: Mutex::new(0),
+    });
+    let cfg = MaintainerConfig::default();
+    let maintainer = Maintainer::new(
+        REGION,
+        catalog.clone(),
+        dir,
+        Arc::new(FailingCompactor),
+        owner,
+        cfg.clone(),
+        None,
+    );
+
+    let dataset = sample_dataset(REGION, DatasetState::Active);
+    let now_ms: u64 = 1_710_000_000_000;
+
+    // 1. Missing root (`read_root` returns Ok(None)) succeeds cleanly.
+    let empty_report = maintainer
+        .maintain_dataset(DATASET, &dataset, now_ms)
+        .await
+        .unwrap();
+    assert!(!empty_report.skipped);
+    assert_eq!(empty_report.manifests_compacted, 0);
+
+    // 2. Compaction dispatch error does NOT block manifest compaction or GC.
+    // Put closed-hour manifests on the previous UTC day so manifest compaction (today) leaves
+    // them separate for the Rule-11 race test below.
+    let closed_ts_ns: i64 = ((now_ms - 86_400_000 - 3_600_000) as i64) * 1_000_000;
+    let open_ts_ns: i64 = ((now_ms - 60_000) as i64) * 1_000_000;
+    for i in 0..2u64 {
+        let f = manifest_file_input(&format!("c-{i:02}"), closed_ts_ns + i as i64, 0);
+        catalog
+            .register_file(TENANT, DATASET, "eu:arn1:0", i, i + 1, vec![f])
+            .await
+            .unwrap();
+    }
+    for i in 0..33u64 {
+        let f = manifest_file_input(&format!("m-{i:02}"), open_ts_ns + i as i64, 0);
+        catalog
+            .register_file(TENANT, DATASET, "eu:arn1:0", 2 + i, 3 + i, vec![f])
+            .await
+            .unwrap();
+    }
+    let report = maintainer
+        .maintain_dataset(DATASET, &dataset, now_ms)
+        .await
+        .unwrap();
+    assert_eq!(report.compactions_committed, 0);
+    assert_eq!(
+        report.manifests_compacted, 1,
+        "manifest compaction must still run after compaction dispatch error"
+    );
+
+    // 3. After grace_ms, GC still runs and removes superseded manifests.
+    let gc_report = maintainer
+        .maintain_dataset(DATASET, &dataset, now_ms + cfg.grace_ms as u64 + 1)
+        .await
+        .unwrap();
+    assert!(gc_report.gc_deleted_objects > 0);
+
+    // 4. Rule-11 race (`commit_compaction` returns Ok(false)) is logged and counted without failing.
+    struct RacingCompactor {
+        catalog: Arc<S3Catalog>,
+        now_ms: i64,
+    }
+    #[async_trait]
+    impl CompactionDispatcher for RacingCompactor {
+        async fn compact(&self, req: pb::CompactRequest) -> Result<pb::CompactReply, Status> {
+            // Merge the two closed-hour manifests behind the maintainer's back before returning.
+            let root = self
+                .catalog
+                .read_root(TENANT, DATASET)
+                .await
+                .unwrap()
+                .unwrap();
+            let ids: Vec<String> = root
+                .manifests
+                .iter()
+                .filter(|m| m.file_count == 1)
+                .map(|m| m.manifest_id.clone())
+                .collect();
+            self.catalog
+                .compact_manifests(TENANT, DATASET, ids, self.now_ms, 60_000)
+                .await
+                .unwrap();
+            let out = manifest_file_input("race-out", 1_709_996_400_000_000_000, req.target_tier);
+            Ok(pb::CompactReply {
+                output_files: vec![out],
+            })
+        }
+    }
+    let race_maintainer = Maintainer::new(
+        REGION,
+        catalog.clone(),
+        Arc::new(StubDirectory {
+            datasets: Vec::new(),
+            removed: Mutex::new(Vec::new()),
+            events: Arc::new(Mutex::new(Vec::new())),
+        }),
+        Arc::new(RacingCompactor {
+            catalog: catalog.clone(),
+            now_ms: now_ms as i64,
+        }),
+        Arc::new(StubOwner {
+            owned: true,
+            calls: Mutex::new(0),
+        }),
+        cfg.clone(),
+        None,
+    );
+    let race_report = race_maintainer
+        .maintain_dataset(DATASET, &dataset, now_ms + cfg.grace_ms as u64 + 2)
+        .await
+        .unwrap();
+    assert_eq!(race_report.compactions_committed, 0);
+    assert_eq!(race_report.compactions_skipped_race, 1);
 }

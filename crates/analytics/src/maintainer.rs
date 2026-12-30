@@ -71,8 +71,8 @@ impl MaintainerConfig {
         if self.tick_interval_secs == 0 {
             return Err("maintenance.tick_interval_secs must be >= 1".into());
         }
-        if self.grace_ms < 0 {
-            return Err("maintenance.grace_ms must be >= 0".into());
+        if self.grace_ms <= 0 {
+            return Err("maintenance.grace_ms must be > 0".into());
         }
         if self.close_after_ms < 0 {
             return Err("maintenance.close_after_ms must be >= 0".into());
@@ -135,6 +135,7 @@ impl DatasetDirectory for QuicksilverDatasetDirectory {
             if entries.is_empty() {
                 break;
             }
+            let prev_after = after.clone();
             for (key, value) in entries {
                 after = key.clone();
                 let Some(id_bytes) = key.strip_prefix(prefix) else {
@@ -164,6 +165,11 @@ impl DatasetDirectory for QuicksilverDatasetDirectory {
             }
             if !page.more {
                 break;
+            }
+            if after <= prev_after {
+                return Err(Status::data_loss(
+                    "analytics dataset listing cursor did not advance",
+                ));
             }
         }
         Ok(datasets)
@@ -207,63 +213,82 @@ impl ComputeCompactionDispatcher {
 #[async_trait]
 impl CompactionDispatcher for ComputeCompactionDispatcher {
     async fn compact(&self, req: pb::CompactRequest) -> Result<pb::CompactReply, Status> {
-        let table = self.client.routes(COMPUTE, None).await?;
-        let mut candidates: Vec<&bedrock_lib::replication::pb::Member> = table
-            .members
-            .values()
-            .filter(|m| {
-                m.region == self.local_region
-                    && m.status == MemberStatus::Ready as i32
-                    && !m.address.is_empty()
-            })
-            .collect();
-        candidates.sort_by(|a, b| a.node_id.cmp(&b.node_id));
-        if candidates.is_empty() {
-            return Err(Status::unavailable(format!(
-                "no healthy compute hosts available for compaction in {}",
-                self.local_region
-            )));
-        }
-
+        let mut stale = None;
         let mut last_err = None;
-        for member in candidates {
-            let channel = match self.peers.pinned(
-                &member.address,
-                Class::Bulk,
-                tls::Identity::from_member(member),
-            ) {
-                Ok(ch) => ch,
-                Err(err) => {
-                    last_err = Some(Status::unavailable(err.to_string()));
-                    continue;
-                }
-            };
-            let mut client = pb::analytics_query_client::AnalyticsQueryClient::new(channel)
-                .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
-                .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES);
-            let call_req = req.clone();
-            match self
-                .peers
-                .call(&member.address, Class::Bulk, COMPACT_TIMEOUT, async move {
-                    client.compact(call_req).await
+        // Try the cached route table first; if every candidate fails as unavailable, refresh once.
+        for attempt in 0..2 {
+            let table = self.client.routes(COMPUTE, stale).await?;
+            stale = Some(table.revision);
+            let mut candidates: Vec<&bedrock_lib::replication::pb::Member> = table
+                .members
+                .values()
+                .filter(|m| {
+                    m.region == self.local_region
+                        && m.status == MemberStatus::Ready as i32
+                        && !m.address.is_empty()
                 })
-                .await
-            {
-                Ok(resp) => return Ok(resp.into_inner()),
-                Err(err)
-                    if matches!(
-                        err.code(),
-                        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded
-                    ) =>
+                .collect();
+            candidates.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+            if candidates.is_empty() {
+                last_err = Some(Status::unavailable(format!(
+                    "no healthy compute hosts available for compaction in {}",
+                    self.local_region
+                )));
+                continue;
+            }
+            let by_addr: BTreeMap<&str, &bedrock_lib::replication::pb::Member> = candidates
+                .iter()
+                .map(|m| (m.address.as_str(), *m))
+                .collect();
+            let addrs: Vec<&str> = candidates.iter().map(|m| m.address.as_str()).collect();
+            let ordered_addrs = self.peers.health().route(&addrs);
+
+            for addr in ordered_addrs {
+                let member = by_addr[*addr];
+                let channel = match self.peers.pinned(
+                    &member.address,
+                    Class::Bulk,
+                    tls::Identity::from_member(member),
+                ) {
+                    Ok(ch) => ch,
+                    Err(err) => {
+                        last_err = Some(Status::unavailable(err.to_string()));
+                        continue;
+                    }
+                };
+                let mut client = pb::analytics_query_client::AnalyticsQueryClient::new(channel)
+                    .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
+                    .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES);
+                let call_req = req.clone();
+                match self
+                    .peers
+                    .call(&member.address, Class::Bulk, COMPACT_TIMEOUT, async move {
+                        client.compact(call_req).await
+                    })
+                    .await
                 {
-                    tracing::warn!(
-                        %err,
-                        host = %member.node_id,
-                        "analytics compaction RPC failed; trying next compute host"
-                    );
-                    last_err = Some(err);
+                    Ok(resp) => return Ok(resp.into_inner()),
+                    Err(err)
+                        if matches!(
+                            err.code(),
+                            tonic::Code::Unavailable | tonic::Code::DeadlineExceeded
+                        ) =>
+                    {
+                        tracing::warn!(
+                            %err,
+                            host = %member.node_id,
+                            "analytics compaction RPC failed; trying next compute host"
+                        );
+                        last_err = Some(err);
+                    }
+                    Err(err) => return Err(err),
                 }
-                Err(err) => return Err(err),
+            }
+            if attempt == 0 {
+                tracing::debug!(
+                    revision = table.revision,
+                    "all compute candidates failed compaction RPC; refreshing routes once"
+                );
             }
         }
         Err(last_err
@@ -509,23 +534,25 @@ impl Maintainer {
             }
         }
 
-        // 3. Manifest compaction for `(table, tier)` groups exceeding `manifest_compaction_threshold`.
+        // 3. Manifest compaction for `(table, tier, min_dt)` groups exceeding `manifest_compaction_threshold`.
+        // Grouping by `min_dt` keeps different days separated so merging never delays retention expiry.
         if let Some(root) = self
             .catalog
             .read_root(&dataset.tenant, dataset_id)
             .await
             .map_err(catalog_error_to_status)?
         {
-            let mut small_groups: BTreeMap<(i32, u32), Vec<(i64, String)>> = BTreeMap::new();
+            let mut small_groups: BTreeMap<(i32, u32, String), Vec<(i64, String)>> =
+                BTreeMap::new();
             for summary in root.manifests {
                 if summary.file_count <= self.config.small_manifest_max_files {
                     small_groups
-                        .entry((summary.table, summary.tier))
+                        .entry((summary.table, summary.tier, summary.min_dt))
                         .or_default()
                         .push((summary.min_ts_ns, summary.manifest_id));
                 }
             }
-            for ((table, tier), mut small) in small_groups {
+            for ((table, tier, min_dt), mut small) in small_groups {
                 if small.len() <= self.config.manifest_compaction_threshold {
                     continue;
                 }
@@ -547,10 +574,10 @@ impl Maintainer {
                         report.manifests_compacted += 1;
                     }
                     Ok(None) => {
-                        tracing::info!(%dataset_id, table, tier, "analytics manifest compaction skipped due to concurrent update");
+                        tracing::info!(%dataset_id, table, tier, %min_dt, "analytics manifest compaction skipped due to concurrent update");
                     }
                     Err(error) => {
-                        tracing::warn!(%error, %dataset_id, table, tier, "analytics manifest compaction failed");
+                        tracing::warn!(%error, %dataset_id, table, tier, %min_dt, "analytics manifest compaction failed");
                     }
                 }
             }

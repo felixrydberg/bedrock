@@ -2,7 +2,7 @@
 //!
 //! Rules enforced:
 //! - Rule 5 (`flush_uncommitted`): flush strictly entries with `seq > flushed && seq <= committed`.
-//! - Rule 6 (`register_per_file`): register every hour-partition Parquet file of `[start_seq, end_seq]`
+//! - Rule 6 (`register_per_file`): register every hour-partition Parquet file of `(cur_flushed, end_seq]`
 //!   in ONE `CatalogClient::register_file` call.
 //! - Rule 10 (`truncate_before_register`): truncate WAL slots ONLY AFTER `register_file` returns
 //!   `Registered` or `AlreadyRegistered`, and only through `min(end_seq, catalog_watermark)`.
@@ -14,8 +14,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bedrock_lib::analytics::pb;
 use bedrock_lib::analytics::{
-    AnalyticsDataset, AnalyticsMetrics, CatalogError, EventRow, LogRow, MetricRow, RegisterOutcome,
-    RowBatch, S3Catalog, SpanRow, bucket_name, object_path, write_encrypted_parquet,
+    AnalyticsDataset, AnalyticsMetrics, CatalogError, DatasetState, EventRow, LogRow, MetricRow,
+    RegisterOutcome, RowBatch, S3Catalog, SpanRow, bucket_name, object_path,
+    write_encrypted_parquet,
 };
 use bedrock_lib::crypto::analytics::{AnalyticsKeyResolver, decrypt_wal_batch, derive_parquet_key};
 use bedrock_lib::crypto::{CryptoError, KeyVersion};
@@ -308,6 +309,9 @@ impl Flusher {
     ) -> Result<Option<FlushOutcome>, Status> {
         const MAX_OVERLAP_RETRIES: usize = 4;
         let started = bedrock_lib::monotonic_now();
+        if dataset.dataset_state()? != DatasetState::Active {
+            return Err(Status::failed_precondition("analytics dataset is deleting"));
+        }
         let local_region = self.keys.local_region();
         if dataset.home_region != local_region {
             return Err(Status::permission_denied(format!(
@@ -430,6 +434,107 @@ impl Flusher {
             let start_seq = contiguous[0].seq;
             let end_seq = prefix_end_seq;
 
+            let has_data = !events.is_empty()
+                || !logs.is_empty()
+                || !spans.is_empty()
+                || !metrics_rows.is_empty();
+
+            // Pre-check the catalog watermark before encrypting/uploading Parquet so already
+            // registered, gapped, or overlapping flushes do not leak orphan objects, and so
+            // NOOP-only prefixes can truncate when the catalog is already ahead.
+            let pre_wm = catalog
+                .get_watermark(&dataset.tenant, dataset_id, source_id)
+                .await?;
+            if !has_data {
+                if pre_wm > cur_flushed {
+                    let target = end_seq.min(pre_wm).min(committed);
+                    if target > cur_flushed {
+                        let truncated = self
+                            .truncate_slots(dataset_id, source_id, target, slots)
+                            .await;
+                        if truncated {
+                            last_truncated_to = Some(target);
+                        }
+                    }
+                    return Ok(Some(FlushOutcome {
+                        start_seq,
+                        end_seq,
+                        files_written: 0,
+                        bytes_written: 0,
+                        status: RegisterOutcome::AlreadyRegistered { watermark: pre_wm },
+                        catalog_watermark: pre_wm,
+                        truncated_to: last_truncated_to,
+                    }));
+                }
+                if last_truncated_to.is_some() {
+                    return Ok(Some(FlushOutcome {
+                        start_seq,
+                        end_seq,
+                        files_written: 0,
+                        bytes_written: 0,
+                        status: RegisterOutcome::Overlap { watermark: pre_wm },
+                        catalog_watermark: pre_wm,
+                        truncated_to: last_truncated_to,
+                    }));
+                }
+                // `S3Catalog::register_file` rejects empty file lists, so leave unregistered
+                // NOOP-only prefixes buffered until a DATA entry arrives to coalesce.
+                return Ok(None);
+            }
+            if end_seq <= pre_wm {
+                let target = end_seq.min(pre_wm).min(committed);
+                if target > cur_flushed
+                    && self
+                        .truncate_slots(dataset_id, source_id, target, slots)
+                        .await
+                {
+                    last_truncated_to = Some(target);
+                }
+                return Ok(Some(FlushOutcome {
+                    start_seq,
+                    end_seq,
+                    files_written: 0,
+                    bytes_written: 0,
+                    status: RegisterOutcome::AlreadyRegistered { watermark: pre_wm },
+                    catalog_watermark: pre_wm,
+                    truncated_to: last_truncated_to,
+                }));
+            }
+            if cur_flushed > pre_wm {
+                return Ok(Some(FlushOutcome {
+                    start_seq,
+                    end_seq,
+                    files_written: 0,
+                    bytes_written: 0,
+                    status: RegisterOutcome::Gap { watermark: pre_wm },
+                    catalog_watermark: pre_wm,
+                    truncated_to: last_truncated_to,
+                }));
+            }
+            if cur_flushed < pre_wm {
+                let target = pre_wm.min(committed);
+                if target > cur_flushed
+                    && self
+                        .truncate_slots(dataset_id, source_id, target, slots)
+                        .await
+                {
+                    last_truncated_to = Some(target);
+                }
+                if target < end_seq {
+                    cur_flushed = target;
+                    continue;
+                }
+                return Ok(Some(FlushOutcome {
+                    start_seq,
+                    end_seq,
+                    files_written: 0,
+                    bytes_written: 0,
+                    status: RegisterOutcome::Overlap { watermark: pre_wm },
+                    catalog_watermark: pre_wm,
+                    truncated_to: last_truncated_to,
+                }));
+            }
+
             let mut grouped: Vec<(u32, RowBatch)> = Vec::new();
             for (v, rows) in events {
                 grouped.push((v, RowBatch::Events(rows)));
@@ -490,15 +595,9 @@ impl Flusher {
                 }
             }
 
-            // Rule 6 (`register_per_file`): register ALL hour-partition files of [start_seq, end_seq]
+            // Rule 6 (`register_per_file`): register ALL hour-partition files of `(cur_flushed, end_seq]`
             // in ONE catalog transaction. `S3Catalog::register_file` expects the previous watermark
             // (`cur_flushed`) as its exclusive lower bound `start_seq`.
-            //
-            // `S3Catalog::register_file` rejects empty file lists, so leave NOOP-only prefixes
-            // unflushed until a DATA entry arrives to coalesce and advance the watermark cleanly.
-            if manifest_files.is_empty() {
-                return Ok(None);
-            }
             let files_written = manifest_files.len();
             let (status, watermark) = catalog
                 .register_file(
@@ -512,27 +611,15 @@ impl Flusher {
                 .await?;
 
             // Reconcile lost-reply Overlap: truncate through `watermark.min(committed)` and retry
-            // only the unregistered suffix `(watermark + 1..=end_seq)`.
+            // only the unregistered suffix `(watermark, end_seq]`.
             if matches!(status, RegisterOutcome::Overlap { .. }) && watermark > cur_flushed {
                 let target = watermark.min(committed);
-                let mut truncated_any = false;
-                if target > cur_flushed {
-                    for slot in slots {
-                        let req = pb::TruncateRequest {
-                            dataset_id: dataset_id.to_owned(),
-                            source_id: source_id.to_owned(),
-                            through_seq: target,
-                        };
-                        if let Ok(ans) = self.slot_client.truncate(slot, req).await
-                            && ans.refused == pb::SlotRefusal::None as i32
-                            && ans.slot.as_ref().is_some_and(|s| s.flushed >= target)
-                        {
-                            truncated_any = true;
-                        }
-                    }
-                    if truncated_any {
-                        last_truncated_to = Some(target);
-                    }
+                if target > cur_flushed
+                    && self
+                        .truncate_slots(dataset_id, source_id, target, slots)
+                        .await
+                {
+                    last_truncated_to = Some(target);
                 }
                 if target < end_seq {
                     cur_flushed = target;
@@ -559,37 +646,12 @@ impl Flusher {
             );
             if registered {
                 let target = end_seq.min(watermark);
-                if target > cur_flushed {
-                    let mut truncated_any = false;
-                    for slot in slots {
-                        let req = pb::TruncateRequest {
-                            dataset_id: dataset_id.to_owned(),
-                            source_id: source_id.to_owned(),
-                            through_seq: target,
-                        };
-                        match self.slot_client.truncate(slot, req).await {
-                            Ok(ans)
-                                if ans.refused == pb::SlotRefusal::None as i32
-                                    && ans.slot.as_ref().is_some_and(|s| s.flushed >= target) =>
-                            {
-                                truncated_any = true;
-                            }
-                            Ok(ans) => {
-                                tracing::debug!(
-                                    host = %slot.host,
-                                    refused = ans.refused,
-                                    target,
-                                    "analytics slot truncate did not reach target"
-                                );
-                            }
-                            Err(err) => {
-                                tracing::warn!(%err, host = %slot.host, target, "analytics slot truncate failed");
-                            }
-                        }
-                    }
-                    if truncated_any {
-                        truncated_to = Some(target);
-                    }
+                if target > cur_flushed
+                    && self
+                        .truncate_slots(dataset_id, source_id, target, slots)
+                        .await
+                {
+                    truncated_to = Some(target);
                 }
             }
 
@@ -623,5 +685,42 @@ impl Flusher {
         Err(Status::aborted(
             "analytics flush overlap reconciliation exceeded retry limit",
         ))
+    }
+
+    async fn truncate_slots(
+        &self,
+        dataset_id: &str,
+        source_id: &str,
+        target: u64,
+        slots: &[SlotEndpoint],
+    ) -> bool {
+        let mut truncated_any = false;
+        for slot in slots {
+            let req = pb::TruncateRequest {
+                dataset_id: dataset_id.to_owned(),
+                source_id: source_id.to_owned(),
+                through_seq: target,
+            };
+            match self.slot_client.truncate(slot, req).await {
+                Ok(ans)
+                    if ans.refused == pb::SlotRefusal::None as i32
+                        && ans.slot.as_ref().is_some_and(|s| s.flushed >= target) =>
+                {
+                    truncated_any = true;
+                }
+                Ok(ans) => {
+                    tracing::debug!(
+                        host = %slot.host,
+                        refused = ans.refused,
+                        target,
+                        "analytics slot truncate did not reach target"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(%err, host = %slot.host, target, "analytics slot truncate failed");
+                }
+            }
+        }
+        truncated_any
     }
 }

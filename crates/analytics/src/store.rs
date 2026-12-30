@@ -625,13 +625,24 @@ impl Store {
         key: &SlotKey,
         limit: u32,
     ) -> Result<(SlotRecord, Vec<pb::WalEntry>, bool), Error> {
+        self.committed_entries_from(key, 0, limit)
+    }
+
+    /// Reads up to `limit` contiguous committed entries with `seq > max(record.flushed, after_seq)`.
+    pub fn committed_entries_from(
+        &self,
+        key: &SlotKey,
+        after_seq: u64,
+        limit: u32,
+    ) -> Result<(SlotRecord, Vec<pb::WalEntry>, bool), Error> {
         let _lock = self.lock(key);
         let record = self.load_record(key)?;
-        if record.committed <= record.flushed {
+        let floor = record.flushed.max(after_seq);
+        if record.committed <= floor {
             return Ok((record, Vec::new(), false));
         }
         let limit = limit.clamp(1, MAX_LIMIT) as usize;
-        let start = record.flushed.saturating_add(1);
+        let start = floor.saturating_add(1);
         let end = record.committed;
         let range = key.log_range(start, end);
         let mut entries = Vec::new();
