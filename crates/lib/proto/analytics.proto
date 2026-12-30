@@ -275,8 +275,9 @@ service AnalyticsQuery {
   rpc Compact(CompactRequest) returns (CompactReply);
 }
 
-// Catalog Actor internal messages (encoded inside `InvokeRequest.payload` / `InvokeReply.payload`).
+// 2-level encrypted S3 CAS manifest catalog messages (`_catalog/current.bin` and `_catalog/manifests/{id}.bin`).
 message ManifestFile {
+  reserved 10, 19, 20;
   string file_id = 1;
   TableKind table = 2;
   string source_id = 3;
@@ -286,7 +287,6 @@ message ManifestFile {
   uint32 hr = 7;
   string s3_path = 8;
   uint32 tier = 9;
-  uint32 state = 10;
   uint32 key_version = 11;
   uint64 row_count = 12;
   uint64 byte_size = 13;
@@ -295,50 +295,41 @@ message ManifestFile {
   string stats_json = 16;
   int64 committed_at_min_ms = 17;
   int64 created_at_ms = 18;
-  optional int64 replaced_at_ms = 19;
-  optional int64 gc_after_ms = 20;
 }
 
-message RegisterFileRequest {
-  string source_id = 1;
-  uint64 start_seq = 2;
-  uint64 end_seq = 3;
-  uint64 epoch = 4;
-  // Rule 6: every hour-partition file produced by one flush commits in one transaction.
-  repeated ManifestFileInput files = 5;
+message ManifestSummary {
+  string manifest_id = 1;
+  TableKind table = 2;
+  uint32 tier = 3;
+  uint64 file_count = 4;
+  uint64 total_bytes = 5;
+  int64 min_ts_ns = 6;
+  int64 max_ts_ns = 7;
+  string min_dt = 8;
+  string max_dt = 9;
 }
 
-message RegisterFileResponse {
-  enum Status {
-    STATUS_UNSPECIFIED = 0;
-    REGISTERED = 1;
-    ALREADY_REGISTERED = 2;
-    GAP = 3;
-    OVERLAP = 4;
-  }
-  Status status = 1;
-  uint64 watermark = 2;
+message PendingGc {
+  string s3_path = 1;
+  int64 gc_after_ms = 2;
+  bool delete_referenced_files = 3;
 }
 
-message GetWatermarkRequest {
-  string source_id = 1;
+message CatalogRoot {
+  uint32 format_version = 1;
+  uint64 generation = 2;
+  map<string, uint64> watermarks = 3;
+  repeated ManifestSummary manifests = 4;
+  repeated PendingGc gc_objects = 5;
+  uint64 updated_at_ms = 6;
 }
 
-message GetWatermarkResponse {
-  uint64 watermark = 1;
-}
-
-message PlanQueryRequest {
-  TableKind table = 1;
-  int64 start_ts_ns = 2;
-  int64 end_ts_ns = 3;
-  optional string service_name = 4;
-  optional string index_key = 5;
-  optional string trace_id = 6;
-}
-
-message PlanQueryResponse {
-  repeated ManifestFile files = 1;
+message CatalogManifest {
+  uint32 format_version = 1;
+  string manifest_id = 2;
+  TableKind table = 3;
+  uint32 tier = 4;
+  repeated ManifestFile files = 5;
 }
 
 message CompactionPlan {
@@ -347,70 +338,6 @@ message CompactionPlan {
   uint32 target_tier = 3;
   string dt = 4;
   uint32 hr = 5;
-  repeated CompactFileInput input_files = 6;
-}
-
-message GcFile {
-  string file_id = 1;
-  string s3_path = 2;
-}
-
-message PlanMaintenanceRequest {
-  int64 now_ms = 1;
-  int64 grace_ms = 2;
-  uint32 retention_days = 3;
-}
-
-message PlanMaintenanceResponse {
-  repeated CompactionPlan compactions = 1;
-  repeated GcFile gc_files = 2;
-}
-
-message CommitCompactionRequest {
-  repeated string input_file_ids = 1;
-  repeated ManifestFileInput output_files = 2;
-  int64 now_ms = 3;
-  int64 grace_ms = 4;
-}
-
-message CommitCompactionResponse {
-  bool committed = 1;
-}
-
-message ConfirmGcRequest {
-  repeated string file_ids = 1;
-}
-
-message ConfirmGcResponse {
-  uint64 removed = 1;
-}
-
-message PurgeDatasetRequest {
-  uint64 revision = 1;
-}
-
-message PurgeDatasetResponse {}
-
-message CatalogRequest {
-  oneof op {
-    RegisterFileRequest register_file = 1;
-    GetWatermarkRequest get_watermark = 2;
-    PlanQueryRequest plan_query = 3;
-    PlanMaintenanceRequest plan_maintenance = 4;
-    CommitCompactionRequest commit_compaction = 5;
-    ConfirmGcRequest confirm_gc = 6;
-    PurgeDatasetRequest purge_dataset = 7;
-  }
-}
-
-message CatalogResponse {
-  oneof op {
-    RegisterFileResponse register_file = 1;
-    GetWatermarkResponse get_watermark = 2;
-    PlanQueryResponse plan_query = 3;
-    PlanMaintenanceResponse plan_maintenance = 4;
-    CommitCompactionResponse commit_compaction = 5;
-    ConfirmGcResponse confirm_gc = 6;
-    PurgeDatasetResponse purge_dataset = 7;
-  }
+  repeated string input_manifest_ids = 6;
+  repeated CompactFileInput input_files = 7;
 }
