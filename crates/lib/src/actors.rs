@@ -86,8 +86,6 @@ pub enum Kind {
     Kv = 5,
     /// The list of one workflow's instances (#294).
     WorkflowIndex = 6,
-    /// Per-dataset (or monthly-sharded) Parquet manifest catalog (#232 / A-01).
-    AnalyticsCatalog = 7,
 }
 
 impl Kind {
@@ -100,7 +98,6 @@ impl Kind {
             Self::Workflow => "workflow",
             Self::Kv => "kv",
             Self::WorkflowIndex => "workflow_index",
-            Self::AnalyticsCatalog => "analytics_catalog",
         }
     }
 
@@ -113,7 +110,6 @@ impl Kind {
             Self::Workflow,
             Self::Kv,
             Self::WorkflowIndex,
-            Self::AnalyticsCatalog,
         ]
         .into_iter()
         .find(|kind| kind.as_str() == name)

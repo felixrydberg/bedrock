@@ -14,7 +14,6 @@ use bedrock_lib::analytics::compat::{
     parse_otlp_traces, rewrite_ae_sql,
 };
 use bedrock_lib::analytics::dataset::system_dataset_id;
-use bedrock_lib::analytics::pb::PurgeDatasetRequest;
 use bedrock_lib::analytics::telemetry::{
     MAX_QUEUE_CAPACITY, MemoryTelemetryTransport, TelemetryConfig, TelemetrySink,
     TelemetryTransport, system_dataset_id_for_region,
@@ -22,7 +21,6 @@ use bedrock_lib::analytics::telemetry::{
 use bedrock_lib::analytics::{
     AnalyticsMetrics, EventRow, LogRow, MetricRow, RowBatch, SpanRow, TableKind,
 };
-use prost::Message;
 use tokio::sync::Notify;
 use tonic::{Code, Status};
 
@@ -1120,25 +1118,6 @@ fn otlp_parsers_decode_logs_traces_metrics_and_enforce_limits() {
     );
 }
 
-#[test]
-fn purge_dataset_request_month_round_trip() {
-    let monthly = PurgeDatasetRequest {
-        revision: 42,
-        month: Some("2025-12".into()),
-    };
-    let decoded = PurgeDatasetRequest::decode(monthly.encode_to_vec().as_slice()).unwrap();
-    assert_eq!(decoded.revision, 42);
-    assert_eq!(decoded.month.as_deref(), Some("2025-12"));
-
-    let single = PurgeDatasetRequest {
-        revision: 7,
-        month: None,
-    };
-    let decoded = PurgeDatasetRequest::decode(single.encode_to_vec().as_slice()).unwrap();
-    assert_eq!(decoded.revision, 7);
-    assert_eq!(decoded.month, None);
-}
-
 #[cfg(not(madsim))]
 mod native_checks {
     use std::collections::BTreeMap;
@@ -1424,7 +1403,7 @@ mod native_checks {
     }
 
     #[tokio::test]
-    async fn ensure_tenant_not_revoked_threads_min_revision_and_rechecks_conflicts_and_home() {
+    async fn ensure_tenant_not_revoked_threads_min_revision_and_rechecks_conflicts() {
         let store = Arc::new(Mutex::new(Store {
             revision: 5,
             ..Default::default()
@@ -1444,7 +1423,6 @@ mod native_checks {
                 .with_region("eu", Arc::new(SimKeyProvider::new("sim-eu")))
                 .with_region("us", Arc::new(SimKeyProvider::new("sim-us"))),
         );
-        let keks = BTreeMap::from([("eu".into(), eu_kek.clone()), ("us".into(), us_kek.clone())]);
 
         // provision checks tenant revocation at revision 5, then commits 6.
         manager
@@ -1454,14 +1432,12 @@ mod native_checks {
                     tenant_id: "t1",
                     dataset_id: "eu-ds1",
                     home_region: "eu",
-                    jurisdiction_pinned: false,
-                    region_keks: &keks,
+                    kek_ref: &eu_kek,
                 },
             )
             .await
             .unwrap();
         let eu_tenant_key = tenant_key_path("t1", "eu").unwrap().into_bytes();
-        let us_tenant_key = tenant_key_path("t1", "us").unwrap().into_bytes();
         assert_eq!(
             store
                 .lock()
@@ -1476,7 +1452,7 @@ mod native_checks {
         // rotate_dek checks tenant revocation at dataset revision 6, then commits 7.
         store.lock().unwrap().seen_min_revs.clear();
         manager
-            .rotate_dek("eu-ds1", &keks, &providers)
+            .rotate_dek("eu-ds1", &eu_kek, &providers)
             .await
             .unwrap();
         assert_eq!(
@@ -1490,19 +1466,30 @@ mod native_checks {
             Some(6)
         );
 
-        // rewrap_kek in non-home region checks BOTH target region and home_region.
+        // rewrap_kek in a foreign region is denied without cross-region calls.
+        store.lock().unwrap().seen_min_revs.clear();
+        assert!(matches!(
+            manager
+                .rewrap_kek("eu-ds1", "us", &us_kek, &providers)
+                .await,
+            Err(CryptoError::RegionDenied { region, .. }) if region == "us"
+        ));
+
+        // rewrap_kek in home_region checks tenant revocation at dataset revision 7, then commits 8.
         store.lock().unwrap().seen_min_revs.clear();
         manager
-            .rewrap_kek("eu-ds1", "us", &us_kek, &providers)
+            .rewrap_kek("eu-ds1", "eu", &eu_kek2, &providers)
             .await
             .unwrap();
-        {
-            let s = store.lock().unwrap();
-            assert!(s.seen_min_revs.contains(&(us_tenant_key.clone(), 7)));
-            assert!(s.seen_min_revs.contains(&(eu_tenant_key.clone(), 7)));
-        }
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .seen_min_revs
+                .contains(&(eu_tenant_key.clone(), 7))
+        );
 
-        // Revoking home_region blocks rewrap_kek in foreign region.
+        // Revoking home_region blocks rewrap_kek in home_region.
         {
             let mut s = store.lock().unwrap();
             s.revision += 1;
@@ -1511,7 +1498,7 @@ mod native_checks {
         }
         assert!(matches!(
             manager
-                .rewrap_kek("eu-ds1", "us", &us_kek, &providers)
+                .rewrap_kek("eu-ds1", "eu", &eu_kek, &providers)
                 .await,
             Err(CryptoError::Revoked { region, .. }) if region == "eu"
         ));
@@ -1587,7 +1574,6 @@ mod native_checks {
             conflict_fired: Arc::new(AtomicBool::new(false)),
         };
         let manager2 = AnalyticsKeyManager::new(client2, bulks2);
-        let keks2 = BTreeMap::from([("eu".into(), eu_kek2)]);
         assert!(matches!(
             manager2
                 .provision(
@@ -1596,8 +1582,7 @@ mod native_checks {
                         tenant_id: "t1",
                         dataset_id: "eu-ds2",
                         home_region: "eu",
-                        jurisdiction_pinned: true,
-                        region_keks: &keks2,
+                        kek_ref: &eu_kek2,
                     },
                 )
                 .await,

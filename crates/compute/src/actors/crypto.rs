@@ -212,29 +212,6 @@ impl ActorTenantResolver for QuicksilverTenantResolver {
                     region,
                 })
             }
-            Kind::AnalyticsCatalog => {
-                let region = actor_region(&actor.id)?;
-                let (record, _) = bedrock_lib::analytics::dataset::read(
-                    &self.client,
-                    &actor.namespace,
-                    min_revision,
-                )
-                .await
-                .map_err(status_to_crypto)?;
-                let dataset = record.ok_or_else(|| {
-                    CryptoError::NotFound(format!("analytics/datasets/{}", actor.namespace))
-                })?;
-                if region != dataset.home_region {
-                    return Err(CryptoError::InvalidInput(format!(
-                        "analytics catalog actor {} region {} does not match dataset {} home_region {}",
-                        actor.id, region, actor.namespace, dataset.home_region
-                    )));
-                }
-                Ok(ActorTenant {
-                    tenant_id: dataset.tenant,
-                    region: dataset.home_region,
-                })
-            }
         }
     }
 }

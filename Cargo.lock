@@ -589,6 +589,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "librocksdb-sys",
+ "lru",
  "madsim",
  "madsim-tokio",
  "madsim-tonic",

@@ -1,5 +1,6 @@
-//! Shared Bedrock Analytics types, dataset directory, schemas, encrypted Parquet codec, and metrics (#232 / A-01).
+//! Shared Bedrock Analytics types, dataset directory, S3 CAS catalog, schemas, encrypted Parquet codec, and metrics (#232 / A-01).
 
+pub mod catalog;
 pub mod compat;
 pub mod dataset;
 pub mod metrics;
@@ -15,10 +16,12 @@ pub mod pb {
 use chrono::{DateTime, Datelike, Timelike};
 use tonic::Status;
 
-use crate::actors::{self, ActorId, Kind, Regions};
-use crate::volume as vpb;
-
-pub use dataset::{AnalyticsDataset, CatalogSharding, DatasetState, SYSTEM_TENANT};
+pub use catalog::{
+    CatalogError, CatalogGet, CatalogObjectStore, CatalogPutMode, CommitCompactionRequest,
+    GcReport, QueryPlanRequest, RegisterOutcome, S3Catalog, S3CatalogConfig, catalog_manifest_path,
+    catalog_root_path, dataset_prefix,
+};
+pub use dataset::{AnalyticsDataset, DatasetState, SYSTEM_TENANT};
 pub use metrics::AnalyticsMetrics;
 pub use parquet::{read_encrypted_parquet, write_encrypted_parquet};
 pub use schema::{EventRow, FileStats, LogRow, MetricRow, RowBatch, SpanRow, TableKind};
@@ -43,12 +46,6 @@ fn validate_path_segment(label: &str, value: &str) -> Result<(), Status> {
 pub fn bucket_name(region: &str) -> Result<String, Status> {
     validate_path_segment("region", region)?;
     Ok(format!("bedrock-analytics-{region}"))
-}
-
-/// Formats the `YYYY-MM` monthly catalog partition for a UTC nanosecond timestamp.
-pub fn month_partition(ts_ns: i64) -> String {
-    let dt = DateTime::from_timestamp_nanos(ts_ns);
-    format!("{:04}-{:02}", dt.year(), dt.month())
 }
 
 /// Formats `(dt, hr)` (`YYYY-MM-DD`, `0..=23`) for a UTC nanosecond timestamp.
@@ -76,53 +73,7 @@ pub fn object_path(
     ))
 }
 
-/// Returns the catalog actor identifier for `dataset_id`.
-///
-/// Always uses `namespace = dataset_id` and `kind = Kind::AnalyticsCatalog`.
-/// For `CatalogSharding::Monthly`, derives a deterministic actor ID in `home_region`
-/// from `(dataset_id, month)` where `month` is `YYYY-MM`.
-pub fn catalog_actor(
-    dataset_id: &str,
-    sharding: CatalogSharding,
-    month: Option<&str>,
-    regions: &Regions,
-) -> Result<vpb::Actor, actors::Error> {
-    let parsed = ActorId::parse(regions, dataset_id)?;
-    let id = match sharding {
-        CatalogSharding::Single => dataset_id.to_owned(),
-        CatalogSharding::Monthly => {
-            let Some(month) = month else {
-                return Err(actors::Error::Malformed(
-                    "monthly catalog actor requires a YYYY-MM month".into(),
-                ));
-            };
-            if !is_month(month) {
-                return Err(actors::Error::Malformed(format!(
-                    "invalid catalog month {month:?}"
-                )));
-            }
-            ActorId::from_name(regions, parsed.region(), dataset_id, month)?.to_string()
-        }
-    };
-    Ok(vpb::Actor {
-        namespace: dataset_id.to_owned(),
-        id,
-        kind: Kind::AnalyticsCatalog as i32,
-    })
-}
-
-/// Returns the per-region WAL source identifier `{region}:{shard_index}`.
-pub fn source_id(region: &str, shard_index: u32) -> String {
-    format!("{region}:{shard_index}")
-}
-
-fn is_month(month: &str) -> bool {
-    let bytes = month.as_bytes();
-    bytes.len() == 7
-        && bytes[4] == b'-'
-        && bytes[0..4].iter().all(u8::is_ascii_digit)
-        && bytes[5..7].iter().all(u8::is_ascii_digit)
-        && month[5..7]
-            .parse::<u32>()
-            .is_ok_and(|m| (1..=12).contains(&m))
+/// Returns the per-DC WAL source identifier `{region}:{dc}:{shard_index}`.
+pub fn source_id(region: &str, dc: &str, shard_index: u32) -> String {
+    format!("{region}:{dc}:{shard_index}")
 }
