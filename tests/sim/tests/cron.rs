@@ -291,6 +291,25 @@ impl Bulks for Raced {
     }
 }
 
+/// Deletes the Worker, inside an activation of it.
+async fn deleted() {
+    until("delete_worker inside an activation", || async {
+        deployer().delete_worker(WORKER, OWNER).await.ok()
+    })
+    .await;
+}
+
+/// Deletes the Worker `passed`, whose name another tenant then takes.
+async fn passed_on() {
+    until("the name's next tenant", || async {
+        let deployer = deployer();
+        let at = deployer.delete_worker("passed", OWNER).await.ok()?;
+        deployer.free("passed", OWNER, at).await.ok()?;
+        deployer.claim("another", "passed").await.ok()
+    })
+    .await;
+}
+
 async fn put(namespace: &str, key: &[u8], value: Vec<u8>) {
     put_as("set", namespace, key, value).await;
 }
@@ -802,17 +821,7 @@ async fn scenario() -> Vec<String> {
             .await;
             let racing = Arc::new(Raced {
                 key: deploy::cron_key("passed").unwrap(),
-                race: || {
-                    Box::pin(async {
-                        until("the name's next tenant", || async {
-                            let deployer = deployer();
-                            let at = deployer.delete_worker("passed", OWNER).await.ok()?;
-                            deployer.free("passed", OWNER, at).await.ok()?;
-                            deployer.claim("another", "passed").await.ok()
-                        })
-                        .await;
-                    })
-                },
+                race: || Box::pin(passed_on()),
                 ran: AtomicBool::new(false),
             });
             let overtaken = deployer_with(racing.clone());
@@ -833,14 +842,7 @@ async fn scenario() -> Vec<String> {
             let stopped = log.lock().unwrap().runs.len();
             let racing = Arc::new(Raced {
                 key: deploy::active_key(WORKER).unwrap(),
-                race: || {
-                    Box::pin(async {
-                        until("delete_worker inside an activation", || async {
-                            deployer().delete_worker(WORKER, OWNER).await.ok()
-                        })
-                        .await;
-                    })
-                },
+                race: || Box::pin(deleted()),
                 ran: AtomicBool::new(false),
             });
             activate(&deployer_with(racing.clone()), "minutely").await;
