@@ -1,0 +1,27 @@
+[package]
+name = "bedrock-analytics"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bedrock-lib.workspace = true
+futures-util.workspace = true
+prometheus-client.workspace = true
+prost.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+
+[target.'cfg(not(madsim))'.dependencies]
+object_store.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+bedrock-lib = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true
