@@ -86,7 +86,7 @@ mod lookup {
             let (cell, revision, gate) = {
                 let mut state = self.state.lock().unwrap();
                 *state.fetches.entry(service.clone()).or_default() += 1;
-                if service == "volume" {
+                if matches!(service.as_str(), "volume" | "analytics") {
                     ("c2", state.routes.clone()?, state.route_gate.take())
                 } else {
                     assert_eq!(service, "quicksilver");
@@ -383,5 +383,21 @@ mod lookup {
         };
         let error = cells(client).placed(&actor, 0).await.unwrap_err();
         assert_eq!(error.code(), Code::InvalidArgument, "{error}");
+    }
+
+    #[tokio::test]
+    async fn for_service_queries_the_configured_service_routes() {
+        let (relay, client) = Relay::start().await;
+        let analytics = Cells::for_service(
+            client,
+            &location(),
+            BTreeSet::from(["c2".into(), "c3".into()]),
+            crate::datasets::capabilities::ANALYTICS,
+        );
+        let table = analytics.routes("c2").await.unwrap();
+        assert_eq!(table.revision, 1);
+        let fetches = relay.state.lock().unwrap().fetches.clone();
+        assert_eq!(fetches.get("analytics").copied(), Some(1));
+        assert_eq!(fetches.get("volume").copied(), None);
     }
 }

@@ -19,6 +19,7 @@ pub struct Cells {
     client: Arc<Client>,
     location: Location,
     siblings: BTreeSet<String>,
+    service: &'static str,
     topology: Mutex<BTreeMap<String, (Arc<Topology>, Instant)>>,
     /// The newest views returned to callers, and the revisions a failed operation used.
     seen: Mutex<BTreeMap<String, u64>>,
@@ -27,10 +28,20 @@ pub struct Cells {
 
 impl Cells {
     pub fn new(client: Arc<Client>, location: &Location, siblings: BTreeSet<String>) -> Self {
+        Self::for_service(client, location, siblings, VOLUME)
+    }
+
+    pub fn for_service(
+        client: Arc<Client>,
+        location: &Location,
+        siblings: BTreeSet<String>,
+        service: &'static str,
+    ) -> Self {
         Self {
             client,
             location: location.clone(),
             siblings,
+            service,
             topology: Mutex::default(),
             seen: Mutex::default(),
             stale: Mutex::default(),
@@ -113,9 +124,9 @@ impl Cells {
         }
         let stale = self.stale.lock().unwrap().remove(cell);
         let result = if cell == self.location.cell {
-            self.client.routes(VOLUME, stale).await
+            self.client.routes(self.service, stale).await
         } else {
-            self.client.routes_in(cell, VOLUME, stale).await
+            self.client.routes_in(cell, self.service, stale).await
         };
         let table = match result {
             Ok(table) => table,

@@ -534,7 +534,7 @@ fn kept(spans: &[Span], generations: &[u64]) -> Vec<(u64, u64, u64)> {
         .collect()
 }
 
-fn report(held: &store::Spans) -> Vec<(Span, u64)> {
+fn report(held: &bedrock_lib::ranges::Spans) -> Vec<(Span, u64)> {
     held.entries()
         .into_iter()
         .map(|(start, end, generation)| (Span { start, end }, generation))

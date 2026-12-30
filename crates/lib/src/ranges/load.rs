@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 
-use bedrock_lib::placement::{LOAD_BUCKETS, span_end, sub_bucket};
+use crate::placement::{LOAD_BUCKETS, span_end, sub_bucket};
 
 /// What one served append costs per 4 KiB written, on top of one for the request; a read or scan costs one.
 // ponytail: one blended cost; weigh reads and bytes apart if measurements show either dominates a node.
@@ -131,5 +131,5 @@ fn inherited(ranges: &BTreeMap<u64, Range>, from: u128, to: u128) -> f64 {
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/load.rs"]
+#[path = "../../tests/unit/ranges/load.rs"]
 mod tests;

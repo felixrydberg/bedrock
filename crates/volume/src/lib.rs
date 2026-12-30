@@ -5,7 +5,6 @@
 
 pub mod alarms;
 pub mod cold;
-pub mod load;
 pub mod repair;
 pub mod serve;
 pub mod store;
@@ -462,7 +461,7 @@ async fn databases(
 fn sizes(
     store: &store::Store,
     cold: &cold::Cold,
-    load: &load::Load,
+    load: &bedrock_lib::ranges::Load,
     directory: &Directory,
     node: &str,
 ) -> Result<Vec<RangeSize>, bedrock_lib::storage::StorageError> {

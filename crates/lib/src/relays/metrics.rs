@@ -105,6 +105,7 @@ fn dataset_label(dataset: &str) -> &'static str {
         "auth" => "auth",
         "kv" => "kv",
         "volume" => "volume",
+        "analytics" => "analytics",
         _ => "other",
     }
 }
