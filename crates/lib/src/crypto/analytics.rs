@@ -225,24 +225,25 @@ impl<B: Bulks> AnalyticsKeyManager<B> {
         records::validate_segment("home_region", req.home_region)?;
         validate_region_keks(req.home_region, req.jurisdiction_pinned, req.region_keks)?;
 
-        let mut regions = BTreeSet::new();
-        regions.insert(req.home_region);
-        for region in req.region_keks.keys() {
-            regions.insert(region.as_str());
-        }
-        for region in regions {
-            ensure_tenant_not_revoked(&self.client, req.tenant_id, region).await?;
-        }
-
-        let resolved = resolve_region_providers(providers, req.dataset_id, req.region_keks)?;
-        let key = path.into_bytes();
-        let mut prepared: Option<AnalyticsKeyVersion> = None;
         let mut verified_head = self
             .bulks
             .head(QUICKSILVER, INFRASTRUCTURE_NAMESPACE)
             .await
             .map_err(cdn_to_crypto)?;
         let mut at = verified_head.unwrap_or(0);
+
+        let mut regions = BTreeSet::new();
+        regions.insert(req.home_region);
+        for region in req.region_keks.keys() {
+            regions.insert(region.as_str());
+        }
+        for region in regions {
+            ensure_tenant_not_revoked(&self.client, req.tenant_id, region, at).await?;
+        }
+
+        let resolved = resolve_region_providers(providers, req.dataset_id, req.region_keks)?;
+        let key = path.into_bytes();
+        let mut prepared: Option<AnalyticsKeyVersion> = None;
 
         for _ in 0..PLANS {
             let (existing, rev) = read_dataset_keys(&self.client, req.dataset_id, at).await?;
@@ -340,7 +341,7 @@ impl<B: Bulks> AnalyticsKeyManager<B> {
             };
             validate_region_keks(&record.home_region, record.jurisdiction_pinned, region_keks)?;
             for region in region_keks.keys() {
-                ensure_tenant_not_revoked(&self.client, &record.tenant_id, region).await?;
+                ensure_tenant_not_revoked(&self.client, &record.tenant_id, region, rev).await?;
             }
             if let Some(ref entry) = prepared
                 && record.versions.iter().any(|existing| existing == entry)
@@ -414,7 +415,7 @@ impl<B: Bulks> AnalyticsKeyManager<B> {
                     Err(CommitStepError::Crypto(err)) => return Err(err),
                 }
             };
-            ensure_tenant_not_revoked(&self.client, &record.tenant_id, region).await?;
+            ensure_tenant_not_revoked(&self.client, &record.tenant_id, region, rev).await?;
             if record.jurisdiction_pinned && region != record.home_region {
                 return Err(CryptoError::RegionDenied {
                     worker: dataset_id.to_owned(),
@@ -560,10 +561,15 @@ impl AnalyticsKeyResolver {
         }
     }
 
-    async fn check_tenant_active(&self, tenant_id: &str, region: &str) -> Result<(), CryptoError> {
+    async fn check_tenant_active(
+        &self,
+        tenant_id: &str,
+        region: &str,
+        min_revision: u64,
+    ) -> Result<(), CryptoError> {
         match &self.source {
             AnalyticsKeySource::Client(client) => {
-                ensure_tenant_not_revoked(client, tenant_id, region).await
+                ensure_tenant_not_revoked(client, tenant_id, region, min_revision).await
             }
             #[cfg(any(test, madsim, feature = "test-support"))]
             AnalyticsKeySource::Memory { tenants, .. } => {
@@ -594,13 +600,14 @@ impl AnalyticsKeyResolver {
         min_revision: u64,
     ) -> Result<(KeyVersion, Arc<Dek>), CryptoError> {
         let path = dataset_key_path(dataset_id)?;
-        let (record, _) = self
+        let (record, rev) = self
             .read_keys(dataset_id, min_revision)
             .await?
             .ok_or_else(|| CryptoError::NotFound(path.clone()))?;
+        let check_rev = rev.max(min_revision);
 
         if let Err(err) = self
-            .check_tenant_active(&record.tenant_id, &self.local_region)
+            .check_tenant_active(&record.tenant_id, &self.local_region, check_rev)
             .await
         {
             self.cache
@@ -609,7 +616,7 @@ impl AnalyticsKeyResolver {
         }
         if record.home_region != self.local_region
             && let Err(err) = self
-                .check_tenant_active(&record.tenant_id, &record.home_region)
+                .check_tenant_active(&record.tenant_id, &record.home_region, check_rev)
                 .await
         {
             self.cache
@@ -864,6 +871,7 @@ async fn ensure_tenant_not_revoked(
     client: &Client,
     tenant_id: &str,
     region: &str,
+    min_revision: u64,
 ) -> Result<(), CryptoError> {
     let path = records::tenant_key_path(tenant_id, region)?;
     let mut attempt = 1;
@@ -874,9 +882,18 @@ async fn ensure_tenant_not_revoked(
                 QUICKSILVER,
                 INFRASTRUCTURE_NAMESPACE,
                 path.as_bytes(),
-                0,
+                min_revision,
             ));
         match found.await.map_err(status_to_crypto) {
+            Ok(found) if found.revision < min_revision => {
+                let err = CryptoError::Unavailable(format!(
+                    "answered at revision {}, below {min_revision}",
+                    found.revision
+                ));
+                if attempt >= READ_ATTEMPTS {
+                    return Err(err);
+                }
+            }
             Ok(found) => {
                 if let Some(bytes) = found.value {
                     let record = TenantKeyRecord::decode_record(&bytes)?;

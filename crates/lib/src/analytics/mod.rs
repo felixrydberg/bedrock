@@ -1,9 +1,11 @@
 //! Shared Bedrock Analytics types, dataset directory, schemas, encrypted Parquet codec, and metrics (#232 / A-01).
 
+pub mod compat;
 pub mod dataset;
 pub mod metrics;
 pub mod parquet;
 pub mod schema;
+pub mod telemetry;
 
 /// Generated protobuf and gRPC definitions from `proto/analytics.proto`.
 pub mod pb {

@@ -387,6 +387,7 @@ message ConfirmGcResponse {
 
 message PurgeDatasetRequest {
   uint64 revision = 1;
+  optional string month = 2;
 }
 
 message PurgeDatasetResponse {}
