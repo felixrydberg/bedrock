@@ -1105,6 +1105,7 @@ impl QueryEngine for DuckDbSubprocessEngine {
             let mut stderr_bytes: Option<Vec<u8>> = None;
             let status = loop {
                 tokio::select! {
+                    biased;
                     wait_res = child.wait() => {
                         break wait_res
                             .map_err(|e| Status::internal(format!("duckdb wait failed: {e}")))?;
