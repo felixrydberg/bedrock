@@ -676,6 +676,9 @@ impl QuorumWriter {
         if from_seq > to_seq {
             return Some(Vec::new());
         }
+        if to_seq.saturating_sub(from_seq) >= MAX_HISTORY_ENTRIES as u64 {
+            return None;
+        }
         let in_mem_start = state.history.first_key_value().map(|(&seq, _)| seq);
         let need_fetch_through = match in_mem_start {
             Some(oldest) if oldest <= from_seq => None,
@@ -684,6 +687,7 @@ impl QuorumWriter {
         };
 
         let mut out = Vec::new();
+        let mut total_bytes = 0usize;
         if let Some(fetch_end) = need_fetch_through {
             let mut fetched = Vec::new();
             let mut donor = None;
@@ -697,8 +701,11 @@ impl QuorumWriter {
                     && s.flushed < from_seq
                     && s.end_seq >= fetch_end
                 {
-                    donor = Some(idx);
-                    break;
+                    if s.voting {
+                        donor = Some(idx);
+                        break;
+                    }
+                    donor.get_or_insert(idx);
                 }
             }
             let donor_idx = donor?;
@@ -721,27 +728,42 @@ impl QuorumWriter {
                 if refused != SlotRefusal::None || reply.entries.is_empty() {
                     return None;
                 }
+                let mut reached_end = false;
                 for entry in reply.entries {
                     if entry.seq != cursor {
                         return None;
                     }
                     if entry.seq > fetch_end {
+                        reached_end = true;
                         break;
                     }
+                    total_bytes = total_bytes.saturating_add(entry.encoded_len());
+                    if total_bytes > crate::store::MAX_PAGE_BYTES {
+                        return None;
+                    }
+                    let seq = entry.seq;
                     fetched.push(entry);
-                    if cursor == u64::MAX {
+                    if seq == fetch_end {
+                        reached_end = true;
                         break;
                     }
-                    cursor = cursor.saturating_add(1);
+                    cursor = seq.saturating_add(1);
                 }
-                if cursor <= fetch_end && !reply.more {
+                if reached_end {
+                    break;
+                }
+                if !reply.more {
                     return None;
                 }
             }
             out.extend(fetched);
         }
 
-        let mem_from = out.last().map_or(from_seq, |e| e.seq.saturating_add(1));
+        let mem_from = match out.last() {
+            Some(last) if last.seq == to_seq => return Some(out),
+            Some(last) => last.seq.saturating_add(1),
+            None => from_seq,
+        };
         if mem_from <= to_seq {
             let mem: Vec<pb::WalEntry> = state
                 .history
@@ -750,6 +772,12 @@ impl QuorumWriter {
                 .collect();
             if mem.first().is_none_or(|e| e.seq != mem_from) {
                 return None;
+            }
+            for entry in &mem {
+                total_bytes = total_bytes.saturating_add(entry.encoded_len());
+                if total_bytes > crate::store::MAX_PAGE_BYTES {
+                    return None;
+                }
             }
             out.extend(mem);
         }

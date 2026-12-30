@@ -90,14 +90,14 @@ impl fmt::Debug for AnalyticsConfig {
 /// Builds a DC-scoped WAL `source_id` (`{region}:{dc}:{shard_index}`) so multiple DCs in one
 /// region never collide on the same catalog watermark.
 pub fn dc_source_id(region: &str, dc: &str, shard_index: u32) -> Result<String, ConfigError> {
-    if region.is_empty() || region.contains(':') {
+    if region.is_empty() || region.contains(':') || region.contains('\0') {
         return Err(ConfigError(
-            "location.region must be non-empty and must not contain ':'".into(),
+            "location.region must be non-empty and must not contain ':' or NUL".into(),
         ));
     }
-    if dc.is_empty() || dc.contains(':') {
+    if dc.is_empty() || dc.contains(':') || dc.contains('\0') {
         return Err(ConfigError(
-            "location.dc must be non-empty and must not contain ':'".into(),
+            "location.dc must be non-empty and must not contain ':' or NUL".into(),
         ));
     }
     Ok(format!("{region}:{dc}:{shard_index}"))
@@ -505,9 +505,11 @@ async fn flush_loop(
         let dirty_set: BTreeSet<(String, String)> = dirty.iter().cloned().collect();
         last_flush.retain(|k, _| dirty_set.contains(k));
         let now = bedrock_lib::monotonic_now();
+        const MAX_DRAIN_BATCHES: usize = 8;
         for (dataset_id, src_id) in dirty {
             let mut draining = false;
-            loop {
+            let mut prev_flushed: Option<u64> = None;
+            for _batch in 0..MAX_DRAIN_BATCHES {
                 // Only the designated leader replica (`slots[0]`) uploads to avoid duplicate S3 PUTs.
                 let Ok(slots) = resolve_slots(&cells, &region, &dc, &dataset_id).await else {
                     break;
@@ -528,6 +530,10 @@ async fn flush_loop(
                 else {
                     break;
                 };
+                if prev_flushed == Some(record.flushed) {
+                    break;
+                }
+                prev_flushed = Some(record.flushed);
                 // Ensure NOOP-only dirty slots still count as non-empty and flush after `quiet_interval`.
                 let buffered_bytes: u64 = entries
                     .iter()
@@ -760,6 +766,10 @@ impl IngestRouter for RuntimeIngestRouter {
                     seq,
                     source_id: self.source_id.clone(),
                 })
+            }
+            Err(err) if err.code() == tonic::Code::InvalidArgument => {
+                evict_guard.disarm = true;
+                Err(err)
             }
             Err(err) => Err(err),
         }

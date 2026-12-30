@@ -2232,6 +2232,8 @@ fn dc_source_id_distinguishes_dcs_and_rejects_invalid() {
     assert!(bedrock_analytics::dc_source_id("eu", "", 0).is_err());
     assert!(bedrock_analytics::dc_source_id("eu:1", "arn1", 0).is_err());
     assert!(bedrock_analytics::dc_source_id("", "arn1", 0).is_err());
+    assert!(bedrock_analytics::dc_source_id("eu\0", "arn1", 0).is_err());
+    assert!(bedrock_analytics::dc_source_id("eu", "arn1\0", 0).is_err());
 }
 
 #[test]
@@ -2371,4 +2373,106 @@ async fn quorum_catches_up_lagging_slot_after_history_eviction_via_durable_log()
     );
     let s2_entries = s2.log(&key, &leader("slot-0"), epoch, 1, 10).unwrap().1;
     assert_eq!(s2_entries.len(), 4, "slot-2 must catch up seq 2..=4");
+}
+
+#[tokio::test]
+async fn quorum_skips_oversized_catchup_beyond_max_history_entries() {
+    let key = SlotKey::new(DATASET, SOURCE).unwrap();
+    let s0 = make_store();
+    let s1 = make_store();
+    let s2 = make_store();
+
+    // Seed s0 and s1 with 4100 committed NOOP entries while s2 stays empty.
+    for s in [&s0, &s1] {
+        s.reserve(&key, 1).unwrap();
+        s.claim(&key, &leader("old"), 1).unwrap();
+        let entries: Vec<pb::WalEntry> = (1..=4100)
+            .map(|seq| pb::WalEntry {
+                seq,
+                epoch: 1,
+                committed_at_ms: 100,
+                kind: pb::wal_entry::Kind::Noop as i32,
+                ciphertext: Default::default(),
+                key_version: 0,
+            })
+            .collect();
+        s.append(
+            &key,
+            &pb::AppendRequest {
+                dataset_id: DATASET.into(),
+                source_id: SOURCE.into(),
+                leader: Some(leader("old")),
+                epoch: 1,
+                prev_seq: 0,
+                prev_epoch: 0,
+                entries,
+                commit_seq: 4100,
+            },
+        )
+        .unwrap();
+    }
+
+    let log_calls = Arc::new(Mutex::new(0usize));
+    struct CountingLogs {
+        inner: InMemoryCluster,
+        calls: Arc<Mutex<usize>>,
+    }
+    #[async_trait]
+    impl SlotClient for CountingLogs {
+        async fn reserve(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::ReserveRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            self.inner.reserve(slot, req).await
+        }
+        async fn claim(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::ClaimRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            self.inner.claim(slot, req).await
+        }
+        async fn append(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::AppendRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            self.inner.append(slot, req).await
+        }
+        async fn log(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::LogRequest,
+        ) -> Result<pb::LogReply, Status> {
+            *self.calls.lock().unwrap() += 1;
+            SlotClient::log(&self.inner, slot, req).await
+        }
+        async fn truncate(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::TruncateRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            self.inner.truncate(slot, req).await
+        }
+    }
+
+    let client = Arc::new(CountingLogs {
+        inner: InMemoryCluster::new([s0, s1, s2.clone()]),
+        calls: log_calls.clone(),
+    });
+    let writer = QuorumWriter::new(
+        DATASET,
+        TENANT,
+        SOURCE,
+        leader("slot-0"),
+        slot_endpoints(),
+        client,
+        Arc::new(StubCatalog::new(0)),
+        make_resolver(REGION).await,
+        0,
+    );
+    writer.claim_leadership().await.unwrap();
+    // s2 is > MAX_HISTORY_ENTRIES behind; bounded catchup_entries returns None instead of OOMing.
+    assert_eq!(s2.read_slot(&key).unwrap().end_seq, 0);
 }
