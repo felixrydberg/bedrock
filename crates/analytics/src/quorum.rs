@@ -701,7 +701,6 @@ impl QuorumWriter {
                 };
 
             let commit_seq = state.committed.min(target_seq);
-            let mut stepped_back = false;
             for _ in 0..=MAX_LOG_GAP_STEPS {
                 let req = pb::AppendRequest {
                     dataset_id: self.dataset_id.clone(),
@@ -729,9 +728,9 @@ impl QuorumWriter {
                             state.slot_states[idx] = Some(s);
                             break;
                         }
-                        if refused == SlotRefusal::LogGap && !stepped_back {
-                            // Step back using `state.history` down to `s.flushed` so conflicting
-                            // uncommitted tails are overwritten cleanly.
+                        if refused == SlotRefusal::LogGap {
+                            // Step back using `state.history` down to `s.flushed` so multi-entry
+                            // diverging uncommitted tails converge cleanly.
                             let floor = s.flushed;
                             let target_prev = s.end_seq.min(slot_prev_seq.saturating_sub(1));
                             let rewind_from = if s.end_seq > prev_seq {
@@ -739,6 +738,10 @@ impl QuorumWriter {
                             } else {
                                 target_prev.max(floor)
                             };
+                            if rewind_from == slot_prev_seq || rewind_from < floor {
+                                state.slot_states[idx] = Some(s);
+                                break;
+                            }
                             let rewind_start = rewind_from.saturating_add(1);
                             let catchup: Vec<pb::WalEntry> = state
                                 .history
@@ -761,7 +764,6 @@ impl QuorumWriter {
                                 slot_prev_seq = rewind_from;
                                 slot_prev_epoch = prev_ep;
                                 send_entries = catchup;
-                                stepped_back = true;
                                 state.slot_states[idx] = Some(s);
                                 continue;
                             }

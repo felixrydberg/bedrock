@@ -1038,16 +1038,59 @@ async fn store_install_repair_merge_guards_and_repaired_above_epoch() {
     let merged = local.read_slot(&key).unwrap();
     assert_eq!(merged.end_epoch, 2, "must not clobber newer epoch log");
     assert_eq!(merged.end_seq, 3, "must not clobber newer end_seq");
-    assert_eq!(merged.flushed, 2, "advances flushed safely");
     assert_eq!(
-        merged.flushed_epoch, 2,
-        "uses local epoch for flushed entry"
+        merged.flushed, 0,
+        "diverging old-epoch truncation must NOT advance flushed over epoch-2 entries"
     );
     assert!(merged.repaired);
     assert!(
         merged.repaired_above >= 2,
         "repaired_above must include epoch"
     );
+
+    // Matching-epoch truncation (epoch 2, flushed 2, committed 2) DOES advance flushed & committed.
+    let matching = make_store();
+    matching.reserve(&key, 2).unwrap();
+    matching.claim(&key, &leader("slot-0"), 2).unwrap();
+    matching
+        .append(
+            &key,
+            &pb::AppendRequest {
+                dataset_id: DATASET.into(),
+                source_id: SOURCE.into(),
+                leader: Some(leader("slot-0")),
+                epoch: 2,
+                prev_seq: 0,
+                prev_epoch: 0,
+                entries: vec![
+                    pb::WalEntry {
+                        seq: 1,
+                        epoch: 2,
+                        committed_at_ms: 100,
+                        kind: pb::wal_entry::Kind::Noop as i32,
+                        ciphertext: Default::default(),
+                        key_version: 0,
+                    },
+                    pb::WalEntry {
+                        seq: 2,
+                        epoch: 2,
+                        committed_at_ms: 101,
+                        kind: pb::wal_entry::Kind::Noop as i32,
+                        ciphertext: Default::default(),
+                        key_version: 0,
+                    },
+                ],
+                commit_seq: 2,
+            },
+        )
+        .unwrap();
+    matching.truncate(&key, 2).unwrap();
+    let (matching_recs, _) = matching.records(0, 0, &[], 100).unwrap();
+    local.install(&matching_recs, true).unwrap();
+    let merged_match = local.read_slot(&key).unwrap();
+    assert_eq!(merged_match.flushed, 2);
+    assert_eq!(merged_match.flushed_epoch, 2);
+    assert!(merged_match.committed >= merged_match.flushed);
 
     // Repaired peer with higher epoch (5) must NOT replace local log, only raise floors.
     rep_peer.mark_repaired(0, 0).unwrap();
@@ -1550,9 +1593,19 @@ fn mtls_caller_checks_and_ingest_validation() {
         cell: "eu-1a".into(),
         host: "node-a".into(),
     };
-    assert!(check_leader_caller(Some(&good_leader), &l).is_ok());
+    let foreign_leader = pb::SlotLeader {
+        cell: "us-1a".into(),
+        host: "node-x".into(),
+    };
+    assert!(check_leader_caller(Some(&good_leader), &l, Some(&allowed)).is_ok());
     assert_eq!(
-        check_leader_caller(Some(&wrong_host), &l)
+        check_leader_caller(Some(&wrong_host), &l, Some(&allowed))
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        check_leader_caller(Some(&foreign_cell), &foreign_leader, Some(&allowed))
             .unwrap_err()
             .code(),
         Code::PermissionDenied
@@ -1713,4 +1766,146 @@ async fn repair_waits_for_hold_and_keeps_repaired_when_peer_meta_repaired() {
         local.repaired().contains(key.hash),
         "clean must be false when copied slot record is repaired == true"
     );
+}
+
+#[tokio::test]
+async fn flusher_rejects_multi_month_monthly_dataset_before_put_object() {
+    let s0 = make_store();
+    let s1 = make_store();
+    let s2 = make_store();
+    let cluster = Arc::new(InMemoryCluster::new([s0.clone(), s1, s2]));
+    let catalog = Arc::new(StubCatalog::new(0));
+    let keys = make_resolver(REGION).await;
+    let writer = QuorumWriter::new(
+        DATASET,
+        TENANT,
+        SOURCE,
+        leader("slot-0"),
+        slot_endpoints(),
+        cluster.clone(),
+        catalog.clone(),
+        keys.clone(),
+        0,
+    );
+    writer.claim_leadership().await.unwrap(); // NOOP at seq=1
+
+    // 2023-11-30T23:59:59Z and 2023-12-01T00:00:01Z (two calendar months).
+    let nov_ns = 1_701_388_799_000_000_000i64;
+    let dec_ns = 1_701_388_801_000_000_000i64;
+    let spanning = RowBatch::Events(vec![
+        EventRow {
+            timestamp_ns: nov_ns,
+            committed_at_ms: 1,
+            event_name: "nov".into(),
+            index_key: None,
+            value: None,
+            attributes_json: None,
+        },
+        EventRow {
+            timestamp_ns: dec_ns,
+            committed_at_ms: 1,
+            event_name: "dec".into(),
+            index_key: None,
+            value: None,
+            attributes_json: None,
+        },
+    ]);
+    writer
+        .append_batch(&spanning, 1_701_388_800_000)
+        .await
+        .unwrap();
+
+    let key = SlotKey::new(DATASET, SOURCE).unwrap();
+    let entries = s0.committed_entries(&key, 100).unwrap().1;
+    let parquet_store = Arc::new(MemoryParquetStore::new());
+    let flusher = Flusher::new(parquet_store.clone(), keys, cluster, None, 0);
+    let mut monthly = sample_dataset(REGION, true, DatasetState::Active);
+    monthly.catalog_sharding = CatalogSharding::Monthly as i32;
+
+    let err = flusher
+        .flush_entries(
+            DATASET,
+            &monthly,
+            SOURCE,
+            0,
+            2,
+            &entries,
+            catalog.as_ref(),
+            &slot_endpoints(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert!(
+        parquet_store.list().is_empty(),
+        "put_object must not be called when monthly flush spans multiple months"
+    );
+}
+
+#[tokio::test]
+async fn quorum_log_gap_steps_back_across_multiple_diverging_entries() {
+    let key = SlotKey::new(DATASET, SOURCE).unwrap();
+    let b0 = make_store();
+    let b1 = make_store();
+    let b2 = make_store();
+
+    // Seed b2 with 2 conflicting uncommitted epoch-1 entries (seq=1, seq=2).
+    b0.reserve(&key, 1).unwrap();
+    b2.reserve(&key, 1).unwrap();
+    b2.claim(&key, &leader("stale"), 1).unwrap();
+    b2.append(
+        &key,
+        &pb::AppendRequest {
+            dataset_id: DATASET.into(),
+            source_id: SOURCE.into(),
+            leader: Some(leader("stale")),
+            epoch: 1,
+            prev_seq: 0,
+            prev_epoch: 0,
+            entries: vec![
+                pb::WalEntry {
+                    seq: 1,
+                    epoch: 1,
+                    committed_at_ms: 10,
+                    kind: pb::wal_entry::Kind::Noop as i32,
+                    ciphertext: Default::default(),
+                    key_version: 0,
+                },
+                pb::WalEntry {
+                    seq: 2,
+                    epoch: 1,
+                    committed_at_ms: 11,
+                    kind: pb::wal_entry::Kind::Noop as i32,
+                    ciphertext: Default::default(),
+                    key_version: 0,
+                },
+            ],
+            commit_seq: 0,
+        },
+    )
+    .unwrap();
+
+    let cluster = Arc::new(InMemoryCluster::new([b0, b1, b2.clone()]));
+    cluster.set_offline("slot-2", true);
+    let writer = QuorumWriter::new(
+        DATASET,
+        TENANT,
+        SOURCE,
+        leader("slot-0"),
+        slot_endpoints(),
+        cluster.clone(),
+        Arc::new(StubCatalog::new(0)),
+        make_resolver(REGION).await,
+        0,
+    );
+    let epoch = writer.claim_leadership().await.unwrap(); // NOOP at seq=1
+    writer.append_noop().await.unwrap(); // NOOP at seq=2
+    // Bring b2 back online and claim to `epoch`; next append (seq=3) must step back across BOTH seq=2 and seq=1!
+    cluster.set_offline("slot-2", false);
+    b2.claim(&key, &leader("slot-0"), epoch).unwrap();
+    writer.append_noop().await.unwrap(); // NOOP at seq=3
+
+    let entries = b2.log(&key, &leader("slot-0"), epoch, 1, 10).unwrap().1;
+    assert_eq!(entries.len(), 3);
+    assert!(entries.iter().all(|e| e.epoch == epoch));
 }

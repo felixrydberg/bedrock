@@ -429,10 +429,8 @@ impl Repair {
                         _ => slot_records.is_empty(),
                     };
                     if !same {
-                        if has_repaired_meta(&slot_records)? {
-                            clean = false;
-                        }
-                        self.take(source, std::mem::take(&mut slot_records), repair)
+                        clean &= !self
+                            .take(source, std::mem::take(&mut slot_records), repair)
                             .await?;
                         slot_bytes = 0;
                     }
@@ -450,10 +448,7 @@ impl Repair {
                     break;
                 }
             }
-            if has_repaired_meta(&slot_records)? {
-                clean = false;
-            }
-            self.take(source, slot_records, repair).await?;
+            clean &= !self.take(source, slot_records, repair).await?;
         }
         let store = self.store.clone();
         blocking(move || {
@@ -473,13 +468,15 @@ impl Repair {
         source: &Source,
         mut records: Vec<pb::RepairRecord>,
         repair: bool,
-    ) -> Result<(), Status> {
+    ) -> Result<bool, Status> {
         for _ in 0..8 {
             if consistent(&records)? {
+                let is_repaired = has_repaired_meta(&records)?;
                 let store = self.store.clone();
-                return blocking(move || store.install(&records, repair))
+                blocking(move || store.install(&records, repair))
                     .await?
-                    .map_err(status);
+                    .map_err(status)?;
+                return Ok(is_repaired);
             }
             records = self.reread(source, &records[0].key, repair).await?;
         }

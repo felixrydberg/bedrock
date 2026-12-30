@@ -100,8 +100,14 @@ pub(crate) fn status(err: store::Error) -> Status {
     }
 }
 
-/// Binds verified mTLS caller identity to the named `SlotLeader` (`cell` and `host`).
-pub fn check_leader_caller(caller: Option<&Caller>, leader: &pb::SlotLeader) -> Result<(), Status> {
+/// Binds verified mTLS caller identity to the named `SlotLeader` (`cell` and `host`),
+/// and checks `leader.cell` against `allowed_cells` when configured.
+pub fn check_leader_caller(
+    caller: Option<&Caller>,
+    leader: &pb::SlotLeader,
+    allowed_cells: Option<&BTreeSet<String>>,
+) -> Result<(), Status> {
+    check_dc_analytics_caller(caller, allowed_cells)?;
     let Some(caller) = caller else {
         return Ok(());
     };
@@ -160,7 +166,7 @@ impl pb::analytics_slot_server::AnalyticsSlot for SlotService {
             .leader
             .clone()
             .ok_or_else(|| Status::invalid_argument("leader is required"))?;
-        check_leader_caller(Caller::of(&request), &leader)?;
+        check_leader_caller(Caller::of(&request), &leader, self.allowed_cells.as_ref())?;
         let req = request.into_inner();
         let key = self.slot_key(&req.dataset_id, &req.source_id)?;
         let store = self.store.clone();
@@ -179,7 +185,7 @@ impl pb::analytics_slot_server::AnalyticsSlot for SlotService {
             .leader
             .clone()
             .ok_or_else(|| Status::invalid_argument("leader is required"))?;
-        check_leader_caller(Caller::of(&request), &leader)?;
+        check_leader_caller(Caller::of(&request), &leader, self.allowed_cells.as_ref())?;
         let req = request.into_inner();
         let key = self.slot_key(&req.dataset_id, &req.source_id)?;
         let store = self.store.clone();
@@ -198,7 +204,7 @@ impl pb::analytics_slot_server::AnalyticsSlot for SlotService {
             .leader
             .clone()
             .ok_or_else(|| Status::invalid_argument("leader is required"))?;
-        check_leader_caller(Caller::of(&request), &leader)?;
+        check_leader_caller(Caller::of(&request), &leader, self.allowed_cells.as_ref())?;
         let req = request.into_inner();
         let key = self.slot_key(&req.dataset_id, &req.source_id)?;
         let store = self.store.clone();

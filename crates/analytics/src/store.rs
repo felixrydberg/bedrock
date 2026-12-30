@@ -838,17 +838,17 @@ impl Store {
                     merged.flushed = next_flushed;
                     merged.flushed_epoch = next_flushed_epoch;
                 } else if incoming.flushed > merged.flushed && incoming.flushed <= merged.end_seq {
-                    let next_flushed_epoch =
-                        if let Some(entry) = incoming_entries.get(&incoming.flushed) {
-                            entry.epoch
-                        } else if self.engine.get(&slot.log_key(incoming.flushed))?.is_some() {
-                            self.entry_epoch(&slot, &old, incoming.flushed)?
-                        } else {
-                            incoming.flushed_epoch
-                        };
-                    merged.flushed = incoming.flushed;
-                    merged.flushed_epoch = next_flushed_epoch;
-                    batch.delete_range(slot.log_range(0, merged.flushed));
+                    // Verify the local entry at `incoming.flushed` matches `incoming.flushed_epoch`
+                    // before advancing so an older epoch's truncation cannot drop newer entries.
+                    let local_matches = self.engine.get(&slot.log_key(incoming.flushed))?.is_some()
+                        && self.entry_epoch(&slot, &old, incoming.flushed)?
+                            == incoming.flushed_epoch;
+                    if local_matches {
+                        merged.flushed = incoming.flushed;
+                        merged.flushed_epoch = incoming.flushed_epoch;
+                        merged.committed = merged.committed.max(merged.flushed);
+                        batch.delete_range(slot.log_range(0, merged.flushed));
+                    }
                 }
             }
             merged

@@ -317,6 +317,67 @@ impl Flusher {
         catalog: &dyn CatalogClient,
         slots: &[SlotEndpoint],
     ) -> Result<Option<FlushOutcome>, Status> {
+        self.flush_entries_inner(
+            dataset_id,
+            dataset,
+            source_id,
+            flushed,
+            committed,
+            entries,
+            Some(catalog),
+            |_| unreachable!(),
+            slots,
+        )
+        .await
+    }
+
+    /// Like [`Self::flush_entries`], selecting the catalog shard from the validated row
+    /// `timestamp_ns` month (for `CatalogSharding::Monthly`) before uploading Parquet objects.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn flush_entries_with_catalog<F>(
+        &self,
+        dataset_id: &str,
+        dataset: &AnalyticsDataset,
+        source_id: &str,
+        flushed: u64,
+        committed: u64,
+        entries: &[pb::WalEntry],
+        catalog_for_month: F,
+        slots: &[SlotEndpoint],
+    ) -> Result<Option<FlushOutcome>, Status>
+    where
+        F: FnOnce(Option<&str>) -> Arc<dyn CatalogClient>,
+    {
+        self.flush_entries_inner(
+            dataset_id,
+            dataset,
+            source_id,
+            flushed,
+            committed,
+            entries,
+            None,
+            catalog_for_month,
+            slots,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn flush_entries_inner<F>(
+        &self,
+        dataset_id: &str,
+        dataset: &AnalyticsDataset,
+        source_id: &str,
+        flushed: u64,
+        committed: u64,
+        entries: &[pb::WalEntry],
+        fixed_catalog: Option<&dyn CatalogClient>,
+        catalog_for_month: F,
+        slots: &[SlotEndpoint],
+    ) -> Result<Option<FlushOutcome>, Status>
+    where
+        F: FnOnce(Option<&str>) -> Arc<dyn CatalogClient>,
+    {
         let started = bedrock_lib::monotonic_now();
 
         // Rule 5 (`flush_uncommitted`): strictly keep contiguous entries with flushed < seq <= committed.
@@ -437,6 +498,40 @@ impl Flusher {
             grouped.push((v, RowBatch::Metrics(rows)));
         }
 
+        // Validate single calendar month for `CatalogSharding::Monthly` BEFORE writing/uploading
+        // any encrypted Parquet object so multi-month flushes never leave orphan S3 objects.
+        let mut target_month: Option<String> = None;
+        if dataset.sharding()? == bedrock_lib::analytics::CatalogSharding::Monthly {
+            for (_, batch) in &grouped {
+                let stats = batch.stats();
+                if stats.row_count == 0 {
+                    continue;
+                }
+                let min_m = bedrock_lib::analytics::month_partition(stats.min_ts_ns);
+                let max_m = bedrock_lib::analytics::month_partition(stats.max_ts_ns);
+                if min_m != max_m {
+                    return Err(Status::failed_precondition(
+                        "flush spans multiple calendar months on a monthly-sharded dataset",
+                    ));
+                }
+                match &target_month {
+                    Some(expected) if expected != &min_m => {
+                        return Err(Status::failed_precondition(
+                            "flush spans multiple calendar months on a monthly-sharded dataset",
+                        ));
+                    }
+                    None => target_month = Some(min_m),
+                    _ => {}
+                }
+            }
+            if target_month.is_none() {
+                let fallback_ms = contiguous[0].committed_at_ms as i64;
+                target_month = Some(bedrock_lib::analytics::month_partition(
+                    fallback_ms.saturating_mul(1_000_000),
+                ));
+            }
+        }
+
         for (raw_version, batch) in grouped {
             let version = KeyVersion::new(raw_version)
                 .map_err(|e| Status::data_loss(format!("invalid key version: {e}")))?;
@@ -477,22 +572,14 @@ impl Flusher {
             }
         }
 
-        // Reject flushes spanning multiple calendar months on monthly-sharded datasets so rows
-        // are never registered against the wrong monthly catalog shard.
-        if dataset.sharding()? == bedrock_lib::analytics::CatalogSharding::Monthly
-            && let Some(first) = manifest_files.first()
-        {
-            let expected_month = bedrock_lib::analytics::month_partition(first.min_ts_ns);
-            for file in &manifest_files {
-                let min_m = bedrock_lib::analytics::month_partition(file.min_ts_ns);
-                let max_m = bedrock_lib::analytics::month_partition(file.max_ts_ns);
-                if min_m != expected_month || max_m != expected_month {
-                    return Err(Status::failed_precondition(
-                        "flush spans multiple calendar months on a monthly-sharded dataset",
-                    ));
-                }
-            }
-        }
+        let owned_catalog = fixed_catalog
+            .is_none()
+            .then(|| catalog_for_month(target_month.as_deref()));
+        let catalog: &dyn CatalogClient = match (fixed_catalog, &owned_catalog) {
+            (Some(c), _) => c,
+            (None, Some(c)) => c.as_ref(),
+            (None, None) => unreachable!(),
+        };
 
         // Rule 6 (`register_per_file`): register ALL hour-partition files of [start_seq, end_seq]
         // in ONE catalog transaction.

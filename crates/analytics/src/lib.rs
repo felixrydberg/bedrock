@@ -529,28 +529,23 @@ async fn flush_loop(
                 continue;
             };
             let regions: Regions = [(region.clone(), (*topology).clone())].into();
-            let month = (sharding == bedrock_lib::analytics::CatalogSharding::Monthly).then(|| {
-                let first_ts_ms = entries
-                    .iter()
-                    .find(|e| e.kind == pb::wal_entry::Kind::Data as i32)
-                    .or_else(|| entries.first())
-                    .map_or_else(
-                        || bedrock_lib::wall_ms() as i64,
-                        |e| e.committed_at_ms as i64,
-                    );
-                bedrock_lib::analytics::month_partition(first_ts_ms.saturating_mul(1_000_000))
-            });
-            let catalog =
-                ActorCatalogClient::new(client.clone(), &dataset_id, sharding, month, regions);
             match flusher
-                .flush_entries(
+                .flush_entries_with_catalog(
                     &dataset_id,
                     &dataset,
                     &src_id,
                     record.flushed,
                     record.committed,
                     &entries,
-                    &catalog,
+                    |month| {
+                        Arc::new(ActorCatalogClient::new(
+                            client.clone(),
+                            &dataset_id,
+                            sharding,
+                            month.map(str::to_owned),
+                            regions,
+                        )) as Arc<dyn flusher::CatalogClient>
+                    },
                     &slots,
                 )
                 .await
