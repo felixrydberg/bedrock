@@ -418,6 +418,7 @@ fn catalog_error_mapping_to_grpc_status() {
         catalog_to_status(CatalogError::Crypto(CryptoError::Unavailable("k".into()))).code(),
         Code::Unavailable
     );
+    assert_eq!(outcome_label(&Status::aborted("etag conflict")), "conflict");
 }
 
 struct S3CatalogTestEnv {
@@ -526,7 +527,7 @@ async fn setup_s3_catalog_env(
             ..Default::default()
         },
     ));
-    let planner = Arc::new(S3CatalogPlanner::new(reader_catalog.clone()));
+    let planner = Arc::new(S3CatalogPlanner::new(reader_catalog.clone()).with_keys(keys.clone()));
     let io = Arc::new(MemoryParquetIo::new());
     let engine = Arc::new(InMemoryQueryEngine::new(io.clone()));
     let service = AnalyticsQueryService::new(
@@ -685,7 +686,7 @@ async fn s3_catalog_planner_etag_root_and_lru_manifest_caching() {
     assert_eq!(env.store.get_count() - g0, 3);
     assert_eq!(env.store.not_modified_count() - nm0, 1);
 
-    // Read f2 (manifest cache fills to capacity 2).
+    // Read f2 (manifest cache fills to capacity 2: [f1, f2]).
     let planned = env
         .planner
         .plan_query(
@@ -702,7 +703,17 @@ async fn s3_catalog_planner_etag_root_and_lru_manifest_caching() {
     assert_eq!(env.store.get_count() - g0, 5);
     assert_eq!(env.store.not_modified_count() - nm0, 2);
 
-    // Read f3: evicts LRU entry f1 while keeping capacity == 2.
+    // Touch f1 again so f2 becomes the LRU entry: [f2, f1].
+    let planned = env
+        .planner
+        .plan_query(&env.dataset_id, &env.dataset, TableKind::Events, base, base)
+        .await
+        .unwrap();
+    assert_eq!(planned[0].file_id, "f1");
+    assert_eq!(env.store.get_count() - g0, 6);
+    assert_eq!(env.store.not_modified_count() - nm0, 3);
+
+    // Read f3: evicts LRU entry f2 (not FIFO entry f1), leaving [f1, f3].
     let planned = env
         .planner
         .plan_query(
@@ -716,10 +727,36 @@ async fn s3_catalog_planner_etag_root_and_lru_manifest_caching() {
         .unwrap();
     assert_eq!(planned[0].file_id, "f3");
     assert_eq!(env.reader_catalog.manifest_cache_len(), 2);
-    assert_eq!(env.store.get_count() - g0, 7);
-    assert_eq!(env.store.not_modified_count() - nm0, 3);
+    assert_eq!(env.store.get_count() - g0, 8);
+    assert_eq!(env.store.not_modified_count() - nm0, 4);
 
-    // Re-reading f2 hits LRU cache (only 1 root conditional GET -> 304).
+    // Re-reading f1 hits LRU cache (only 1 root conditional GET -> 304).
+    let planned = env
+        .planner
+        .plan_query(&env.dataset_id, &env.dataset, TableKind::Events, base, base)
+        .await
+        .unwrap();
+    assert_eq!(planned[0].file_id, "f1");
+    assert_eq!(env.store.get_count() - g0, 9);
+    assert_eq!(env.store.not_modified_count() - nm0, 5);
+
+    // Re-reading f3 hits LRU cache (only 1 root conditional GET -> 304).
+    let planned = env
+        .planner
+        .plan_query(
+            &env.dataset_id,
+            &env.dataset,
+            TableKind::Events,
+            base + 2 * hr,
+            base + 2 * hr,
+        )
+        .await
+        .unwrap();
+    assert_eq!(planned[0].file_id, "f3");
+    assert_eq!(env.store.get_count() - g0, 10);
+    assert_eq!(env.store.not_modified_count() - nm0, 6);
+
+    // Re-reading evicted f2 refetches child manifest from S3 (root 304 + manifest GET).
     let planned = env
         .planner
         .plan_query(
@@ -732,18 +769,68 @@ async fn s3_catalog_planner_etag_root_and_lru_manifest_caching() {
         .await
         .unwrap();
     assert_eq!(planned[0].file_id, "f2");
-    assert_eq!(env.store.get_count() - g0, 8);
-    assert_eq!(env.store.not_modified_count() - nm0, 4);
+    assert_eq!(env.store.get_count() - g0, 12);
+    assert_eq!(env.store.not_modified_count() - nm0, 7);
+}
 
-    // Re-reading evicted f1 refetches child manifest from S3 (root 304 + manifest GET).
-    let planned = env
+#[tokio::test]
+async fn s3_catalog_planner_unbounded_zero_bounds() {
+    let env = setup_s3_catalog_env(8, 1).await;
+    let base = 1_767_225_600_000_000_000i64; // 2026-01-01T00:00:00Z
+    let hr = 3_600_000_000_000i64;
+
+    for (idx, (file_id, ts)) in [("f-neg", -hr), ("f-mid", base), ("f-late", base + 2 * hr)]
+        .iter()
+        .enumerate()
+    {
+        let input = manifest_file_input(
+            &env,
+            file_id,
+            TableKind::Events,
+            1,
+            64,
+            empty_file_stats(*ts),
+        );
+        env.writer_catalog
+            .register_file(
+                &env.tenant,
+                &env.dataset_id,
+                "eu:dc1:0",
+                idx as u64,
+                idx as u64 + 1,
+                vec![input],
+            )
+            .await
+            .unwrap();
+    }
+
+    let ids = |files: Vec<ManifestFile>| -> Vec<String> {
+        files.into_iter().map(|f| f.file_id).collect()
+    };
+
+    // (0, 0) => [i64::MIN, i64::MAX] returns everything.
+    let all = env
         .planner
-        .plan_query(&env.dataset_id, &env.dataset, TableKind::Events, base, base)
+        .plan_query(&env.dataset_id, &env.dataset, TableKind::Events, 0, 0)
         .await
         .unwrap();
-    assert_eq!(planned[0].file_id, "f1");
-    assert_eq!(env.store.get_count() - g0, 10);
-    assert_eq!(env.store.not_modified_count() - nm0, 5);
+    assert_eq!(ids(all), vec!["f-neg", "f-mid", "f-late"]);
+
+    // (base, 0) => [base, i64::MAX].
+    let from_base = env
+        .planner
+        .plan_query(&env.dataset_id, &env.dataset, TableKind::Events, base, 0)
+        .await
+        .unwrap();
+    assert_eq!(ids(from_base), vec!["f-mid", "f-late"]);
+
+    // (0, base) => [i64::MIN, base].
+    let until_base = env
+        .planner
+        .plan_query(&env.dataset_id, &env.dataset, TableKind::Events, 0, base)
+        .await
+        .unwrap();
+    assert_eq!(ids(until_base), vec!["f-neg", "f-mid"]);
 }
 
 #[tokio::test]
@@ -812,7 +899,8 @@ async fn s3_catalog_planner_summary_and_filestats_pruning() {
         .plan_query(&env.dataset_id, &env.dataset, TableKind::Events, base, base)
         .await
         .unwrap();
-    assert_eq!(planned.len(), 2);
+    let planned_ids: Vec<&str> = planned.iter().map(|f| f.file_id.as_str()).collect();
+    assert_eq!(planned_ids, vec!["f-alpha", "f-beta"]);
     assert_eq!(env.store.get_count() - g0, 2);
 
     // FileStats pruning on the backing S3Catalog narrows to the matching service / index_key.
@@ -1640,7 +1728,7 @@ async fn cross_dataset_s3_path_and_filename_checks() {
             target_tier: 1,
             input_files: vec![CompactFileInput {
                 file_id: "wrong-name".into(),
-                s3_path: foreign.s3_path,
+                s3_path: foreign.s3_path.clone(),
                 key_version: 1,
                 byte_size: foreign.byte_size,
             }],
@@ -1651,6 +1739,75 @@ async fn cross_dataset_s3_path_and_filename_checks() {
         .await
         .unwrap_err();
     assert_eq!(m_err.code(), Code::InvalidArgument);
+
+    // Rejects `_catalog/` paths in validate_dataset_s3_path, compact, and query.
+    let catalog_path = format!("{}/{}/_catalog/foo.parquet", env.tenant, env.dataset_id);
+    assert_eq!(
+        validate_dataset_s3_path(&env.tenant, &env.dataset_id, &catalog_path, Some("foo"))
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+    let cat_c_err = env
+        .service
+        .compact(Request::new(CompactRequest {
+            dataset_id: env.dataset_id.clone(),
+            owner: env.tenant.clone(),
+            table: TableKind::Events.to_proto() as i32,
+            target_tier: 1,
+            input_files: vec![CompactFileInput {
+                file_id: "foo".into(),
+                s3_path: catalog_path.clone(),
+                key_version: 1,
+                byte_size: foreign.byte_size,
+            }],
+            output_dt: "2026-01-01".into(),
+            output_hr: 0,
+            key_version: 0,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(cat_c_err.code(), Code::InvalidArgument);
+
+    // Query rejects `_catalog/` path and mismatched `file_id` filename.
+    let mut bad_cat_manifest = foreign.clone();
+    bad_cat_manifest.file_id = "foo".into();
+    bad_cat_manifest.s3_path = catalog_path;
+    env.planner
+        .files
+        .lock()
+        .unwrap()
+        .insert(TableKind::Events, vec![bad_cat_manifest]);
+    let cat_q_err = env
+        .service
+        .query(Request::new(QueryRequest {
+            dataset_id: env.dataset_id.clone(),
+            owner: env.tenant.clone(),
+            sql: "SELECT * FROM events".into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(cat_q_err.code(), Code::InvalidArgument);
+
+    let mut bad_name_manifest = foreign;
+    bad_name_manifest.file_id = "wrong-name".into();
+    env.planner
+        .files
+        .lock()
+        .unwrap()
+        .insert(TableKind::Events, vec![bad_name_manifest]);
+    let name_q_err = env
+        .service
+        .query(Request::new(QueryRequest {
+            dataset_id: env.dataset_id.clone(),
+            owner: env.tenant.clone(),
+            sql: "SELECT * FROM events".into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(name_q_err.code(), Code::InvalidArgument);
 }
 
 #[tokio::test]

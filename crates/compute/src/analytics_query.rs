@@ -293,7 +293,8 @@ pub fn build_service(
             keys.clone(),
             bedrock_lib::analytics::S3CatalogConfig::default(),
         ));
-        let planner: Arc<dyn CatalogPlanner> = Arc::new(S3CatalogPlanner::new(catalog));
+        let planner: Arc<dyn CatalogPlanner> =
+            Arc::new(S3CatalogPlanner::new(catalog).with_keys(keys.clone()));
         let metrics = AnalyticsMetrics::register(admin, &location.cell, &location.dc);
         Ok(AnalyticsQueryService::new(
             config.clone(),
@@ -370,11 +371,20 @@ pub trait CatalogPlanner: Send + Sync {
 /// Production [`CatalogPlanner`] backed by the encrypted S3 CAS manifest catalog (`S3Catalog`).
 pub struct S3CatalogPlanner {
     catalog: Arc<S3Catalog>,
+    keys: Option<Arc<AnalyticsKeyResolver>>,
 }
 
 impl S3CatalogPlanner {
     pub fn new(catalog: Arc<S3Catalog>) -> Self {
-        Self { catalog }
+        Self {
+            catalog,
+            keys: None,
+        }
+    }
+
+    pub fn with_keys(mut self, keys: Arc<AnalyticsKeyResolver>) -> Self {
+        self.keys = Some(keys);
+        self
     }
 }
 
@@ -399,6 +409,12 @@ impl CatalogPlanner for S3CatalogPlanner {
         start_ts_ns: i64,
         end_ts_ns: i64,
     ) -> Result<Vec<ManifestFile>, Status> {
+        let start_ts_ns = if start_ts_ns == 0 {
+            i64::MIN
+        } else {
+            start_ts_ns
+        };
+        let end_ts_ns = if end_ts_ns == 0 { i64::MAX } else { end_ts_ns };
         self.catalog
             .plan_query(
                 &dataset.tenant,
@@ -413,7 +429,12 @@ impl CatalogPlanner for S3CatalogPlanner {
                 },
             )
             .await
-            .map_err(catalog_to_status)
+            .map_err(|err| {
+                if let (CatalogError::Crypto(crypto_err), Some(keys)) = (&err, &self.keys) {
+                    keys.record_aead_failure(crypto_err);
+                }
+                catalog_to_status(err)
+            })
     }
 }
 
@@ -2045,9 +2066,12 @@ fn validate_dataset_s3_path(
 ) -> Result<(), Status> {
     validate_s3_path(s3_path)?;
     let prefix = format!("{tenant}/{dataset_id}/");
-    if !s3_path.starts_with(&prefix) {
+    let rest = s3_path
+        .strip_prefix(&prefix)
+        .ok_or_else(|| Status::invalid_argument("s3_path does not belong to dataset"))?;
+    if rest == "_catalog" || rest.starts_with("_catalog/") {
         return Err(Status::invalid_argument(
-            "s3_path does not belong to dataset",
+            "s3_path must not reference _catalog/",
         ));
     }
     if let Some(file_id) = expected_file_id {
@@ -2148,6 +2172,7 @@ fn outcome_label(status: &Status) -> &'static str {
         tonic::Code::InvalidArgument => "invalid",
         tonic::Code::NotFound => "not_found",
         tonic::Code::PermissionDenied => "denied",
+        tonic::Code::Aborted => "conflict",
         tonic::Code::ResourceExhausted => "throttled",
         tonic::Code::DeadlineExceeded => "timeout",
         tonic::Code::FailedPrecondition => "precondition",
@@ -2298,7 +2323,12 @@ impl AnalyticsQueryService {
                     )));
                 }
                 validate_id("file_id", &mf.file_id)?;
-                validate_dataset_s3_path(&dataset.tenant, &req.dataset_id, &mf.s3_path, None)?;
+                validate_dataset_s3_path(
+                    &dataset.tenant,
+                    &req.dataset_id,
+                    &mf.s3_path,
+                    Some(&mf.file_id),
+                )?;
                 let mf_table = TableKind::from_proto(mf.table)?;
                 if mf_table != table {
                     return Err(Status::data_loss(format!(
