@@ -42,6 +42,8 @@ use crate::bindings;
 
 const MAX_SQL_BYTES: usize = 32 * 1024;
 const MAX_QUERY_MONTHS: usize = 120;
+const MAX_QUERY_FILES: usize = 4096;
+const MAX_COMPACTION_FILES: usize = 1024;
 const DEFAULT_MAX_CONCURRENT_QUERIES: usize = 8;
 const DEFAULT_MAX_CONCURRENT_COMPACTIONS: usize = 4;
 const DEFAULT_QUERY_TIMEOUT_MS: u64 = 30_000;
@@ -65,6 +67,12 @@ const FORBIDDEN_SQL_PREFIXES: &[&str] = &[
     "POSTGRES_",
     "MYSQL_",
     "SNIFF_",
+    "ICEBERG_",
+    "DELTA_",
+    "AZURE_",
+    "GCS_",
+    "HTTP_",
+    "S3_",
 ];
 
 const FORBIDDEN_SQL_SUFFIXES: &[&str] = &["_SCAN"];
@@ -76,6 +84,7 @@ const FORBIDDEN_SQL_TOKENS: &[&str] = &[
     "DETACH",
     "INSTALL",
     "LOAD",
+    "LOAD_EXTENSION",
     "SET",
     "RESET",
     "CALL",
@@ -99,6 +108,13 @@ const FORBIDDEN_SQL_TOKENS: &[&str] = &[
     "WHICH_SECRET",
     "EXECUTE",
     "PREPARE",
+    "DESCRIBE",
+    "SUMMARIZE",
+    "SHOW",
+    "PIVOT",
+    "UNPIVOT",
+    "EXPLAIN",
+    "ST_READ",
 ];
 
 fn is_forbidden_sql_token(upper: &str) -> bool {
@@ -234,6 +250,7 @@ impl AnalyticsQueryConfig {
             ));
         }
         validate_memory_limit(&self.duckdb_memory_limit)
+            .map(drop)
             .map_err(|e| ConfigError(format!("analytics.duckdb_memory_limit: {}", e.message())))?;
         Ok(())
     }
@@ -468,6 +485,7 @@ fn scrub_object_store_err(op: &str, err: object_store::Error) -> Status {
 #[async_trait]
 impl ParquetObjectIo for S3ParquetIo {
     async fn get_object(&self, s3_path: &str, max_bytes: u64) -> Result<Bytes, Status> {
+        use futures_util::StreamExt;
         use object_store::ObjectStoreExt;
         validate_s3_path(s3_path)?;
         let path = object_store::path::Path::parse(s3_path)
@@ -483,17 +501,19 @@ impl ParquetObjectIo for S3ParquetIo {
                 result.meta.size
             )));
         }
-        let bytes = result
-            .bytes()
-            .await
-            .map_err(|e| scrub_object_store_err("get_object", e))?;
-        if bytes.len() as u64 > max_bytes {
-            return Err(Status::resource_exhausted(format!(
-                "get_object: object bytes {} exceeds remaining budget {max_bytes}",
-                bytes.len()
-            )));
+        let mut stream = result.into_stream();
+        let mut buf = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| scrub_object_store_err("get_object", e))?;
+            let next_len = (buf.len() as u64).saturating_add(chunk.len() as u64);
+            if next_len > max_bytes {
+                return Err(Status::resource_exhausted(format!(
+                    "get_object: object bytes {next_len} exceeds remaining budget {max_bytes}"
+                )));
+            }
+            buf.extend_from_slice(&chunk);
         }
-        Ok(bytes)
+        Ok(Bytes::from(buf))
     }
 
     async fn put_object(&self, s3_path: &str, bytes: Vec<u8>) -> Result<(), Status> {
@@ -767,13 +787,13 @@ fn build_duckdb_script(
     use std::fmt::Write;
     use zeroize::Zeroizing;
 
-    validate_memory_limit(&exec.memory_limit)?;
+    let memory_limit = validate_memory_limit(&exec.memory_limit)?;
     if exec.threads == 0 {
         return Err(Status::invalid_argument("duckdb threads must be > 0"));
     }
     let mut script = Zeroizing::new(String::with_capacity(1024));
     let _ = writeln!(script, "SET enable_progress_bar = false;");
-    let _ = writeln!(script, "SET memory_limit = '{}';", exec.memory_limit);
+    let _ = writeln!(script, "SET memory_limit = '{memory_limit}';");
     let _ = writeln!(script, "SET threads = {};", exec.threads);
     let _ = writeln!(script, "SET temp_directory = '';");
     let _ = writeln!(script, "SET allow_community_extensions = false;");
@@ -931,8 +951,51 @@ fn parse_duckdb_json(stdout: &[u8], max_rows: u32) -> Result<QueryResult, Status
 }
 
 #[cfg(all(unix, not(madsim)))]
+fn scrub_duckdb_stderr(stderr: &str, extension_dir: Option<&str>) -> String {
+    let mut scrubbed = String::with_capacity(stderr.len());
+    let mut rest = stderr;
+    while let Some(pos) = rest
+        .find("http://")
+        .into_iter()
+        .chain(rest.find("https://"))
+        .min()
+    {
+        scrubbed.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ',' | ')' | ']'))
+            .unwrap_or(after.len());
+        scrubbed.push_str("<redacted-url>");
+        rest = &after[end..];
+    }
+    scrubbed.push_str(rest);
+    if let Some(dir) = extension_dir
+        && !dir.is_empty()
+    {
+        scrubbed = scrubbed.replace(dir, "<redacted-ext-dir>");
+    }
+    for marker in [
+        "X-Amz-Signature=",
+        "X-Amz-Credential=",
+        "X-Amz-Security-Token=",
+    ] {
+        let mut cursor = 0usize;
+        while let Some(rel) = scrubbed[cursor..].find(marker) {
+            let val_start = cursor + rel + marker.len();
+            let val_end = scrubbed[val_start..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '&' | '\'' | '"' | ')' | ']'))
+                .map_or(scrubbed.len(), |off| val_start + off);
+            scrubbed.replace_range(val_start..val_end, "<redacted>");
+            cursor = val_start + "<redacted>".len();
+        }
+    }
+    scrubbed
+}
+
+#[cfg(all(unix, not(madsim)))]
 #[allow(clippy::disallowed_methods)] // Resolves executable path against parent PATH before env_clear().
 fn resolve_executable(bin: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     let path = Path::new(bin);
     if path.is_absolute() || bin.contains('/') {
@@ -940,8 +1003,14 @@ fn resolve_executable(bin: &str) -> std::path::PathBuf {
     }
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
             let candidate = dir.join(bin);
-            if candidate.is_file() {
+            if let Ok(meta) = candidate.metadata()
+                && meta.is_file()
+                && (meta.permissions().mode() & 0o111 != 0)
+            {
                 return candidate;
             }
         }
@@ -1005,8 +1074,8 @@ impl QueryEngine for DuckDbSubprocessEngine {
                 .take()
                 .ok_or_else(|| Status::internal("duckdb stderr unavailable"))?;
 
-            let stdout_task = tokio::spawn(read_bounded(stdout, MAX_DUCKDB_STDOUT_BYTES));
-            let stderr_task = tokio::spawn(read_bounded(stderr, MAX_DUCKDB_STDERR_BYTES));
+            let mut stdout_task = tokio::spawn(read_bounded(stdout, MAX_DUCKDB_STDOUT_BYTES));
+            let mut stderr_task = tokio::spawn(read_bounded(stderr, MAX_DUCKDB_STDERR_BYTES));
 
             let write_res = stdin.write_all(script.as_bytes()).await;
             let flush_res = stdin.shutdown().await;
@@ -1023,31 +1092,75 @@ impl QueryEngine for DuckDbSubprocessEngine {
                 )));
             }
 
-            let status = child
-                .wait()
-                .await
-                .map_err(|e| Status::internal(format!("duckdb wait failed: {e}")))?;
-            let stdout_bytes = stdout_task
-                .await
-                .map_err(|_| Status::internal("duckdb stdout reader panicked"))?
-                .map_err(|e| Status::resource_exhausted(format!("duckdb stdout: {e}")))?;
-            let stderr_bytes = stderr_task
-                .await
-                .map_err(|_| Status::internal("duckdb stderr reader panicked"))?
-                .map_err(|e| Status::internal(format!("duckdb stderr: {e}")))?;
+            let mut stdout_bytes: Option<Vec<u8>> = None;
+            let mut stderr_bytes: Option<Vec<u8>> = None;
+            let status = loop {
+                tokio::select! {
+                    wait_res = child.wait() => {
+                        break wait_res
+                            .map_err(|e| Status::internal(format!("duckdb wait failed: {e}")))?;
+                    }
+                    out_res = &mut stdout_task, if stdout_bytes.is_none() => {
+                        match out_res {
+                            Ok(Ok(bytes)) => stdout_bytes = Some(bytes),
+                            Ok(Err(e)) => {
+                                let _ = child.kill().await;
+                                stderr_task.abort();
+                                return Err(Status::resource_exhausted(format!("duckdb stdout: {e}")));
+                            }
+                            Err(_) => {
+                                let _ = child.kill().await;
+                                stderr_task.abort();
+                                return Err(Status::internal("duckdb stdout reader panicked"));
+                            }
+                        }
+                    }
+                    err_res = &mut stderr_task, if stderr_bytes.is_none() => {
+                        match err_res {
+                            Ok(Ok(bytes)) => stderr_bytes = Some(bytes),
+                            Ok(Err(e)) => {
+                                let _ = child.kill().await;
+                                stdout_task.abort();
+                                return Err(Status::resource_exhausted(format!("duckdb stderr: {e}")));
+                            }
+                            Err(_) => {
+                                let _ = child.kill().await;
+                                stdout_task.abort();
+                                return Err(Status::internal("duckdb stderr reader panicked"));
+                            }
+                        }
+                    }
+                }
+            };
+            let stdout_bytes = match stdout_bytes {
+                Some(bytes) => bytes,
+                None => stdout_task
+                    .await
+                    .map_err(|_| Status::internal("duckdb stdout reader panicked"))?
+                    .map_err(|e| Status::resource_exhausted(format!("duckdb stdout: {e}")))?,
+            };
+            let stderr_bytes = match stderr_bytes {
+                Some(bytes) => bytes,
+                None => stderr_task
+                    .await
+                    .map_err(|_| Status::internal("duckdb stderr reader panicked"))?
+                    .map_err(|e| Status::resource_exhausted(format!("duckdb stderr: {e}")))?,
+            };
 
             if !status.success() {
                 let detail = String::from_utf8_lossy(&stderr_bytes);
-                let msg = detail.trim();
-                let msg = if msg.is_empty() {
+                let scrubbed = scrub_duckdb_stderr(detail.trim(), self.extension_dir.as_deref());
+                let msg = if scrubbed.is_empty() {
                     format!("duckdb exited with {status}")
                 } else {
-                    format!("duckdb query failed: {msg}")
+                    format!("duckdb query failed: {scrubbed}")
                 };
                 return Err(Status::invalid_argument(msg));
             }
 
-            parse_duckdb_json(&stdout_bytes, max_rows)
+            bedrock_lib::blocking(move || parse_duckdb_json(&stdout_bytes, max_rows))
+                .await
+                .map_err(|_| Status::internal("duckdb JSON parse task panicked"))?
         };
 
         tokio::time::timeout(timeout, run)
@@ -1199,8 +1312,8 @@ fn strip_sql_comments(sql: &str) -> Result<String, Status> {
             '-' if chars.peek() == Some(&'-') => {
                 chars.next();
                 for lc in chars.by_ref() {
-                    if lc == '\n' {
-                        out.push('\n');
+                    if lc == '\n' || lc == '\r' {
+                        out.push(lc);
                         break;
                     }
                 }
@@ -1471,8 +1584,9 @@ fn append_batch(dst: &mut RowBatch, src: RowBatch) -> Result<(), Status> {
     Ok(())
 }
 
-/// Validates DuckDB memory limit syntax (positive integer + optional space + unit).
-pub fn validate_memory_limit(raw: &str) -> Result<(), Status> {
+/// Validates DuckDB memory limit syntax (positive integer + optional single space + unit)
+/// and returns the canonical normalized form (for example `"512MB"`).
+pub fn validate_memory_limit(raw: &str) -> Result<String, Status> {
     let s = raw.trim();
     if s.is_empty() {
         return Err(Status::invalid_argument("memory limit must not be empty"));
@@ -1492,17 +1606,32 @@ pub fn validate_memory_limit(raw: &str) -> Result<(), Status> {
     if num == 0 {
         return Err(Status::invalid_argument("memory limit must be > 0"));
     }
-    let unit = s[split..].trim();
+    let rest = &s[split..];
+    let unit = if let Some(after_space) = rest.strip_prefix(' ') {
+        if after_space.starts_with(char::is_whitespace) {
+            return Err(Status::invalid_argument(format!(
+                "invalid memory limit spacing in {raw:?}"
+            )));
+        }
+        after_space
+    } else if rest.starts_with(char::is_whitespace) {
+        return Err(Status::invalid_argument(format!(
+            "invalid memory limit spacing in {raw:?}"
+        )));
+    } else {
+        rest
+    };
+    let normalized_unit = unit.to_ascii_uppercase();
     let unit_ok = matches!(
-        unit.to_ascii_uppercase().as_str(),
+        normalized_unit.as_str(),
         "B" | "KB" | "MB" | "GB" | "TB" | "KIB" | "MIB" | "GIB" | "TIB"
     );
-    if !unit_ok || s[split..].len().saturating_sub(unit.len()) > 1 {
+    if !unit_ok {
         return Err(Status::invalid_argument(format!(
             "invalid memory limit unit in {raw:?}"
         )));
     }
-    Ok(())
+    Ok(format!("{num}{normalized_unit}"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1510,27 +1639,97 @@ enum SqlToken {
     Word(String),
     DoubleQuoted(String),
     StringLiteral,
+    Comma,
+    LParen,
+    RParen,
 }
 
 impl SqlToken {
     fn ident_text(&self) -> Option<&str> {
         match self {
             Self::Word(s) | Self::DoubleQuoted(s) => Some(s.as_str()),
-            Self::StringLiteral => None,
+            _ => None,
         }
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct FromState {
+    in_from: bool,
+    expecting_source: bool,
+}
+
+fn collect_cte_names(tokens: &[SqlToken]) -> BTreeSet<String> {
+    let mut ctes = BTreeSet::new();
+    let mut depth = 0usize;
+    let mut expecting_cte_name = false;
+    for (idx, tok) in tokens.iter().enumerate() {
+        match tok {
+            SqlToken::LParen => depth += 1,
+            SqlToken::RParen => depth = depth.saturating_sub(1),
+            SqlToken::Word(w) if depth == 0 && w.eq_ignore_ascii_case("WITH") => {
+                expecting_cte_name = true;
+            }
+            SqlToken::Word(w)
+                if depth == 0 && expecting_cte_name && w.eq_ignore_ascii_case("RECURSIVE") => {}
+            SqlToken::Word(w) | SqlToken::DoubleQuoted(w) if depth == 0 && expecting_cte_name => {
+                // Skip optional column list `(col1, col2)` before `AS`.
+                let mut look = idx + 1;
+                if matches!(tokens.get(look), Some(SqlToken::LParen)) {
+                    let mut col_depth = 1usize;
+                    look += 1;
+                    while look < tokens.len() && col_depth > 0 {
+                        match tokens[look] {
+                            SqlToken::LParen => col_depth += 1,
+                            SqlToken::RParen => col_depth -= 1,
+                            _ => {}
+                        }
+                        look += 1;
+                    }
+                }
+                if matches!(tokens.get(look), Some(SqlToken::Word(kw)) if kw.eq_ignore_ascii_case("AS"))
+                {
+                    ctes.insert(w.to_ascii_lowercase());
+                }
+                expecting_cte_name = false;
+            }
+            SqlToken::Comma if depth == 0 && !ctes.is_empty() => {
+                expecting_cte_name = true;
+            }
+            SqlToken::Word(w)
+                if depth == 0
+                    && matches!(w.to_ascii_uppercase().as_str(), "SELECT")
+                    && !expecting_cte_name =>
+            {
+                break;
+            }
+            _ => {}
+        }
+    }
+    ctes
+}
+
+fn is_path_or_uri_like(ident: &str) -> bool {
+    ident
+        .chars()
+        .any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?'))
+}
+
 /// Validates that `sql` is a single read-only `SELECT` or `WITH` query with no forbidden statements,
-/// CLI dot-commands, dollar-quoting, replacement scans, or dangerous functions.
+/// CLI dot-commands, dollar-quoting, replacement scans, unbalanced parentheses, or dangerous functions.
 pub fn validate_read_only_sql(sql: &str) -> Result<String, Status> {
     if sql.len() > MAX_SQL_BYTES {
         return Err(Status::invalid_argument(format!(
             "SQL exceeds maximum length of {MAX_SQL_BYTES} bytes"
         )));
     }
-    if sql.contains('\0') {
-        return Err(Status::invalid_argument("SQL must not contain NUL bytes"));
+    if sql
+        .chars()
+        .any(|c| c.is_ascii_control() && !matches!(c, '\t' | '\n' | '\r'))
+    {
+        return Err(Status::invalid_argument(
+            "SQL must not contain control characters",
+        ));
     }
     let tokens = scan_sql_tokens(sql)?;
     let Some(SqlToken::Word(first)) = tokens.first() else {
@@ -1544,31 +1743,125 @@ pub fn validate_read_only_sql(sql: &str) -> Result<String, Status> {
             "SQL must start with SELECT or WITH",
         ));
     }
-    for (idx, tok) in tokens.iter().enumerate() {
-        let Some(ident) = tok.ident_text() else {
-            continue;
-        };
-        let upper = ident.to_ascii_uppercase();
-        if is_forbidden_sql_token(&upper) {
-            return Err(Status::invalid_argument(format!(
-                "forbidden SQL token {upper}"
-            )));
+
+    let mut paren_depth: i64 = 0;
+    for tok in &tokens {
+        match tok {
+            SqlToken::LParen => paren_depth += 1,
+            SqlToken::RParen => {
+                paren_depth -= 1;
+                if paren_depth < 0 {
+                    return Err(Status::invalid_argument("unbalanced parentheses in SQL"));
+                }
+            }
+            _ => {}
         }
-        if matches!(tok, SqlToken::Word(_))
-            && matches!(upper.as_str(), "FROM" | "JOIN")
-            && matches!(tokens.get(idx + 1), Some(SqlToken::StringLiteral))
-        {
-            return Err(Status::invalid_argument(
-                "string literal table sources are not permitted",
-            ));
+        if let Some(ident) = tok.ident_text() {
+            let upper = ident.to_ascii_uppercase();
+            if is_forbidden_sql_token(&upper) {
+                return Err(Status::invalid_argument(format!(
+                    "forbidden SQL token {upper}"
+                )));
+            }
+        }
+    }
+    if paren_depth != 0 {
+        return Err(Status::invalid_argument("unbalanced parentheses in SQL"));
+    }
+
+    let cte_names = collect_cte_names(&tokens);
+    let mut stack = vec![FromState::default()];
+    for tok in &tokens {
+        match tok {
+            SqlToken::LParen => {
+                let inherit_expect = stack.last().is_some_and(|s| s.expecting_source);
+                if let Some(parent) = stack.last_mut() {
+                    parent.expecting_source = false;
+                }
+                stack.push(FromState {
+                    in_from: inherit_expect,
+                    expecting_source: inherit_expect,
+                });
+            }
+            SqlToken::RParen => {
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+            }
+            SqlToken::Comma => {
+                if let Some(cur) = stack.last_mut()
+                    && cur.in_from
+                {
+                    cur.expecting_source = true;
+                }
+            }
+            SqlToken::StringLiteral => {
+                if stack.last().is_some_and(|s| s.expecting_source) {
+                    return Err(Status::invalid_argument(
+                        "string literal table sources are not permitted",
+                    ));
+                }
+            }
+            SqlToken::DoubleQuoted(ident) => {
+                if let Some(cur) = stack.last_mut()
+                    && cur.expecting_source
+                {
+                    let lower = ident.to_ascii_lowercase();
+                    let allowed = TableKind::parse(&lower).is_some() || cte_names.contains(&lower);
+                    if is_path_or_uri_like(ident) || !allowed {
+                        return Err(Status::invalid_argument(
+                            "quoted table source is not permitted",
+                        ));
+                    }
+                    cur.expecting_source = false;
+                }
+            }
+            SqlToken::Word(word) => {
+                let upper = word.to_ascii_uppercase();
+                if let Some(cur) = stack.last_mut() {
+                    if matches!(
+                        upper.as_str(),
+                        "FROM" | "JOIN" | "PIVOT" | "UNPIVOT" | "DESCRIBE" | "SUMMARIZE" | "SHOW"
+                    ) {
+                        cur.in_from = true;
+                        cur.expecting_source = true;
+                    } else if cur.expecting_source && matches!(upper.as_str(), "LATERAL" | "ONLY") {
+                        cur.expecting_source = true;
+                    } else if cur.in_from
+                        && matches!(
+                            upper.as_str(),
+                            "WHERE"
+                                | "GROUP"
+                                | "HAVING"
+                                | "ORDER"
+                                | "LIMIT"
+                                | "OFFSET"
+                                | "WINDOW"
+                                | "QUALIFY"
+                                | "UNION"
+                                | "INTERSECT"
+                                | "EXCEPT"
+                                | "SET"
+                                | "VALUES"
+                                | "SELECT"
+                                | "WITH"
+                        )
+                    {
+                        cur.in_from = false;
+                        cur.expecting_source = false;
+                    } else {
+                        cur.expecting_source = false;
+                    }
+                }
+            }
         }
     }
     Ok(sql.trim().to_owned())
 }
 
-/// Token-aware scanner extracting unquoted words, double-quoted identifiers, and string literal
-/// markers while rejecting unterminated quotes/comments, semicolons, dollar signs, `E'...'` escape
-/// strings, and lines starting with CLI dot-commands outside single-quoted strings and comments.
+/// Token-aware scanner extracting unquoted words, double-quoted identifiers, punctuation, and
+/// string literal markers while rejecting unterminated quotes/comments, semicolons, dollar signs,
+/// `E'...'` escape strings, and lines starting with CLI dot-commands outside single-quoted strings.
 fn scan_sql_tokens(sql: &str) -> Result<Vec<SqlToken>, Status> {
     let bytes = sql.as_bytes();
     let mut i = 0usize;
@@ -1581,7 +1874,7 @@ fn scan_sql_tokens(sql: &str) -> Result<Vec<SqlToken>, Status> {
                 line_start = true;
                 i += 1;
             }
-            b if b.is_ascii_whitespace() => {
+            b' ' | b'\t' | b'\x0b' | b'\x0c' => {
                 i += 1;
             }
             b'.' if line_start => {
@@ -1593,6 +1886,21 @@ fn scan_sql_tokens(sql: &str) -> Result<Vec<SqlToken>, Status> {
                 return Err(Status::invalid_argument(
                     "dollar characters are not permitted outside string literals",
                 ));
+            }
+            b',' => {
+                line_start = false;
+                tokens.push(SqlToken::Comma);
+                i += 1;
+            }
+            b'(' => {
+                line_start = false;
+                tokens.push(SqlToken::LParen);
+                i += 1;
+            }
+            b')' => {
+                line_start = false;
+                tokens.push(SqlToken::RParen);
+                i += 1;
             }
             b'\'' => {
                 line_start = false;
@@ -1650,7 +1958,7 @@ fn scan_sql_tokens(sql: &str) -> Result<Vec<SqlToken>, Status> {
             }
             b'-' if bytes.get(i + 1) == Some(&b'-') => {
                 i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
+                while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
                     i += 1;
                 }
             }
@@ -1785,6 +2093,30 @@ fn parse_year_month(value: &str) -> Result<(i32, u32), Status> {
 fn validate_id(label: &str, value: &str) -> Result<(), Status> {
     if value.is_empty() || value.contains('\0') || value.chars().any(char::is_control) {
         return Err(Status::invalid_argument(format!("invalid {label}")));
+    }
+    Ok(())
+}
+
+fn validate_dataset_s3_path(
+    tenant: &str,
+    dataset_id: &str,
+    s3_path: &str,
+    expected_file_id: Option<&str>,
+) -> Result<(), Status> {
+    validate_s3_path(s3_path)?;
+    let prefix = format!("{tenant}/{dataset_id}/");
+    if !s3_path.starts_with(&prefix) {
+        return Err(Status::invalid_argument(
+            "s3_path does not belong to dataset",
+        ));
+    }
+    if let Some(file_id) = expected_file_id {
+        let suffix = format!("/{file_id}.parquet");
+        if !s3_path.ends_with(&suffix) {
+            return Err(Status::invalid_argument(
+                "s3_path filename does not match file_id",
+            ));
+        }
     }
     Ok(())
 }
@@ -2020,8 +2352,13 @@ impl AnalyticsQueryService {
                 )
                 .await?;
             for mf in planned {
+                if files.len() >= MAX_QUERY_FILES {
+                    return Err(Status::resource_exhausted(format!(
+                        "query exceeds maximum of {MAX_QUERY_FILES} files"
+                    )));
+                }
                 validate_id("file_id", &mf.file_id)?;
-                validate_s3_path(&mf.s3_path)?;
+                validate_dataset_s3_path(&dataset.tenant, &req.dataset_id, &mf.s3_path, None)?;
                 let mf_table = TableKind::from_proto(mf.table)?;
                 if mf_table != table {
                     return Err(Status::data_loss(format!(
@@ -2066,7 +2403,13 @@ impl AnalyticsQueryService {
         };
         let result = tokio::time::timeout(timeout, self.engine.execute(exec))
             .await
-            .map_err(|_| Status::deadline_exceeded("analytics query timed out"))??;
+            .map_err(|_| Status::deadline_exceeded("analytics query timed out"))?
+            .inspect_err(|status| {
+                if status.code() == tonic::Code::DataLoss {
+                    self.keys
+                        .record_aead_failure(&CryptoError::Corruption(status.message().to_owned()));
+                }
+            })?;
 
         Ok(QueryReply {
             columns: result.columns,
@@ -2088,6 +2431,11 @@ impl AnalyticsQueryService {
             return Err(Status::invalid_argument(
                 "compaction input_files must not be empty",
             ));
+        }
+        if req.input_files.len() > MAX_COMPACTION_FILES {
+            return Err(Status::resource_exhausted(format!(
+                "compaction input_files exceeds maximum of {MAX_COMPACTION_FILES}"
+            )));
         }
         validate_dt(&req.output_dt)?;
         if req.output_hr > 23 {
@@ -2120,6 +2468,17 @@ impl AnalyticsQueryService {
         let dataset = self
             .load_dataset_for_region(&req.dataset_id, &req.owner, 0)
             .await?;
+        if dataset.dataset_state()? != bedrock_lib::analytics::DatasetState::Active {
+            return Err(Status::failed_precondition("analytics dataset is deleting"));
+        }
+        for input in &req.input_files {
+            validate_dataset_s3_path(
+                &dataset.tenant,
+                &req.dataset_id,
+                &input.s3_path,
+                Some(&input.file_id),
+            )?;
+        }
 
         let permit = self.compact_sem.clone().try_acquire_owned().map_err(|_| {
             Status::resource_exhausted("analytics compaction concurrency limit reached")

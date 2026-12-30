@@ -297,6 +297,29 @@ fn sql_validator_enforces_read_only_safety() {
         "SELECT * FROM 'http://169.254.169.254/latest/meta-data/'",
         "SELECT * FROM ('http://169.254.169.254/latest/meta-data/')",
         "SELECT * FROM events JOIN 'http://169.254.169.254/' ON true",
+        "SELECT * FROM events, 'http://169.254.169.254/latest/meta-data/'",
+        "SELECT * FROM events e, 'http://169.254.169.254/latest/meta-data/'",
+        "SELECT * FROM events JOIN LATERAL 'http://169.254.169.254/' ON true",
+        "SELECT * FROM \"http://169.254.169.254/latest/meta-data/\"",
+        "SELECT * FROM \"/etc/passwd\"",
+        "SELECT * FROM \"other_unknown_table\"",
+        "SELECT 1 --\r; DROP TABLE events",
+        "SELECT * FROM events --\r, 'http://169.254.169.254/'",
+        "SELECT 1\n\x0b.shell id",
+        "SELECT 1) LIMIT 999999999 --",
+        "SELECT (1 + 2",
+        "DESCRIBE events",
+        "SUMMARIZE events",
+        "SHOW TABLES",
+        "PIVOT events ON event_name",
+        "EXPLAIN SELECT * FROM events",
+        "SELECT * FROM iceberg_metadata('x')",
+        "SELECT http_get('http://169.254.169.254/')",
+        "SELECT * FROM s3_list('s3://bucket/')",
+        "SELECT * FROM azure_scan('x')",
+        "SELECT * FROM delta_scan('x')",
+        "SELECT * FROM gcs_read('x')",
+        "SELECT * FROM st_read('/etc/passwd')",
         "SELECT $$');\n.shell id\n--$$",
         "SELECT $tag$');\n.shell id\n--$tag$",
         "SELECT E'\\x27); .shell id'",
@@ -333,24 +356,48 @@ fn sql_validator_enforces_read_only_safety() {
 
 #[test]
 fn memory_limit_and_months_in_range_validation() {
-    assert!(validate_memory_limit("512MB").is_ok());
-    assert!(validate_memory_limit("2 GiB").is_ok());
+    assert_eq!(validate_memory_limit("512MB").unwrap(), "512MB");
+    assert_eq!(validate_memory_limit("2 GiB").unwrap(), "2GIB");
+    assert!(validate_memory_limit("2\tGiB").is_err());
+    assert!(validate_memory_limit("2  MB").is_err());
     assert!(validate_memory_limit("0MB").is_err());
     assert!(validate_memory_limit("512MB'; DROP TABLE x; --").is_err());
     assert!(validate_memory_limit("128XY").is_err());
 
-    let jan_2026 = 1_767_225_600_000_000_000i64;
+    let dec_2025 = 1_764_547_200_000_000_000i64; // 2025-12-01T00:00:00Z
+    let jan_2026 = 1_767_225_600_000_000_000i64; // 2026-01-01T00:00:00Z
     let mar_2026 = jan_2026 + 65 * 86_400 * 1_000_000_000i64;
     assert_eq!(
         months_in_range(jan_2026, mar_2026).unwrap(),
         vec!["2026-01", "2026-02", "2026-03"]
     );
+    // Year rollover (2025-12 -> 2026-01).
+    assert_eq!(
+        months_in_range(dec_2025, jan_2026).unwrap(),
+        vec!["2025-12", "2026-01"]
+    );
+    // Leap year February (2024-02).
+    let feb_2024_start = 1_706_745_600_000_000_000i64; // 2024-02-01T00:00:00Z
+    let feb_2024_end = feb_2024_start + 28 * 86_400 * 1_000_000_000i64; // 2024-02-29T00:00:00Z
+    assert_eq!(
+        months_in_range(feb_2024_start, feb_2024_end).unwrap(),
+        vec!["2024-02"]
+    );
+    // Inverted range and unbounded bounds fail safely.
+    assert_eq!(
+        months_in_range(mar_2026, jan_2026).unwrap_err().code(),
+        Code::InvalidArgument
+    );
     assert!(months_in_range(0, mar_2026).is_err());
     assert!(months_in_range(jan_2026, 0).is_err());
-    // 11 years > 120 months must fail safely.
-    let eleven_years = jan_2026 + 11 * 366 * 86_400 * 1_000_000_000i64;
+    // Exact 120-month boundary succeeds (2020-01 through 2029-12).
+    let start_2020 = 1_577_836_800_000_000_000i64; // 2020-01-01T00:00:00Z
+    let end_2029_12 = 1_890_864_000_000_000_000i64; // 2029-12-01T00:00:00Z
+    assert_eq!(months_in_range(start_2020, end_2029_12).unwrap().len(), 120);
+    // 121 months fails safely.
+    let jan_2030 = 1_893_456_000_000_000_000i64; // 2030-01-01T00:00:00Z
     assert_eq!(
-        months_in_range(jan_2026, eleven_years).unwrap_err().code(),
+        months_in_range(start_2020, jan_2030).unwrap_err().code(),
         Code::InvalidArgument
     );
 }
@@ -527,7 +574,13 @@ async fn compact_merges_rotated_keys_verifies_file_id_and_keeps_ciphertext() {
         ],
     );
 
-    // file_id mismatch must fail closed with DataLoss.
+    // Inner `bedrock.file_id` mismatch (even at a matching filename) must fail closed with DataLoss.
+    let swapped_path =
+        object_path(&env.tenant, &env.dataset_id, base_ts + 300, "wrong-file-id").unwrap();
+    env.io.insert(
+        swapped_path.clone(),
+        env.io.get(&f1.s3_path).unwrap().to_vec(),
+    );
     let err = env
         .service
         .compact(Request::new(CompactRequest {
@@ -537,7 +590,7 @@ async fn compact_merges_rotated_keys_verifies_file_id_and_keeps_ciphertext() {
             target_tier: 1,
             input_files: vec![CompactFileInput {
                 file_id: "wrong-file-id".into(),
-                s3_path: f1.s3_path.clone(),
+                s3_path: swapped_path,
                 key_version: 1,
                 byte_size: f1.byte_size,
             }],
@@ -966,4 +1019,255 @@ async fn compact_passes_remaining_byte_budget_and_rejects_oversized_object() {
         .unwrap_err();
     assert_eq!(err.code(), Code::ResourceExhausted);
     assert_eq!(*rec_io.seen_limits.lock().unwrap(), vec![100]);
+}
+
+#[tokio::test]
+async fn cross_dataset_s3_path_and_filename_checks() {
+    let env = setup_env(AnalyticsQueryConfig::default()).await;
+    let foreign = write_events_file(
+        &env,
+        "good-id",
+        1,
+        vec![event_row(1_767_225_600_000_000_000, 100, "evt", 1.0)],
+    );
+    let mut foreign_manifest = foreign.clone();
+    foreign_manifest.s3_path = "other-tenant/other-ds/dt=2026-01-01/hr=00/good-id.parquet".into();
+    env.planner
+        .files
+        .lock()
+        .unwrap()
+        .insert(TableKind::Events, vec![foreign_manifest]);
+
+    let q_err = env
+        .service
+        .query(Request::new(QueryRequest {
+            dataset_id: env.dataset_id.clone(),
+            owner: env.tenant.clone(),
+            sql: "SELECT * FROM events".into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(q_err.code(), Code::InvalidArgument);
+
+    // Compact rejects foreign prefix.
+    let c_err = env
+        .service
+        .compact(Request::new(CompactRequest {
+            dataset_id: env.dataset_id.clone(),
+            owner: env.tenant.clone(),
+            table: TableKind::Events.to_proto() as i32,
+            target_tier: 1,
+            input_files: vec![CompactFileInput {
+                file_id: "good-id".into(),
+                s3_path: "other-tenant/other-ds/dt=2026-01-01/hr=00/good-id.parquet".into(),
+                key_version: 1,
+                byte_size: foreign.byte_size,
+            }],
+            output_dt: "2026-01-01".into(),
+            output_hr: 0,
+            key_version: 0,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(c_err.code(), Code::InvalidArgument);
+
+    // Compact rejects filename not matching `file_id`.
+    let m_err = env
+        .service
+        .compact(Request::new(CompactRequest {
+            dataset_id: env.dataset_id.clone(),
+            owner: env.tenant.clone(),
+            table: TableKind::Events.to_proto() as i32,
+            target_tier: 1,
+            input_files: vec![CompactFileInput {
+                file_id: "wrong-name".into(),
+                s3_path: foreign.s3_path,
+                key_version: 1,
+                byte_size: foreign.byte_size,
+            }],
+            output_dt: "2026-01-01".into(),
+            output_hr: 0,
+            key_version: 0,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(m_err.code(), Code::InvalidArgument);
+}
+
+#[tokio::test]
+async fn compact_validation_and_deleting_dataset_rejection() {
+    let env = setup_env(AnalyticsQueryConfig::default()).await;
+    let valid_input = CompactFileInput {
+        file_id: "f1".into(),
+        s3_path: format!(
+            "{}/{}/dt=2026-01-01/hr=00/f1.parquet",
+            env.tenant, env.dataset_id
+        ),
+        key_version: 1,
+        byte_size: 16,
+    };
+
+    // Empty input_files.
+    let err = env
+        .service
+        .compact(Request::new(CompactRequest {
+            dataset_id: env.dataset_id.clone(),
+            owner: env.tenant.clone(),
+            table: TableKind::Events.to_proto() as i32,
+            target_tier: 1,
+            input_files: Vec::new(),
+            output_dt: "2026-01-01".into(),
+            output_hr: 0,
+            key_version: 0,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+
+    // Duplicate file_id.
+    let err = env
+        .service
+        .compact(Request::new(CompactRequest {
+            dataset_id: env.dataset_id.clone(),
+            owner: env.tenant.clone(),
+            table: TableKind::Events.to_proto() as i32,
+            target_tier: 1,
+            input_files: vec![valid_input.clone(), valid_input.clone()],
+            output_dt: "2026-01-01".into(),
+            output_hr: 0,
+            key_version: 0,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+
+    // Invalid output_dt and output_hr > 23 and target_tier outside 1..=2.
+    for (dt, hr, tier) in [
+        ("2026-02-30", 0, 1),
+        ("2026-01-01", 24, 1),
+        ("2026-01-01", 0, 0),
+        ("2026-01-01", 0, 3),
+    ] {
+        let err = env
+            .service
+            .compact(Request::new(CompactRequest {
+                dataset_id: env.dataset_id.clone(),
+                owner: env.tenant.clone(),
+                table: TableKind::Events.to_proto() as i32,
+                target_tier: tier,
+                input_files: vec![valid_input.clone()],
+                output_dt: dt.into(),
+                output_hr: hr,
+                key_version: 0,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+    }
+
+    // Input count cap.
+    let too_many: Vec<CompactFileInput> = (0..=MAX_COMPACTION_FILES)
+        .map(|i| CompactFileInput {
+            file_id: format!("f{i}"),
+            s3_path: format!(
+                "{}/{}/dt=2026-01-01/hr=00/f{i}.parquet",
+                env.tenant, env.dataset_id
+            ),
+            key_version: 1,
+            byte_size: 1,
+        })
+        .collect();
+    let err = env
+        .service
+        .compact(Request::new(CompactRequest {
+            dataset_id: env.dataset_id.clone(),
+            owner: env.tenant.clone(),
+            table: TableKind::Events.to_proto() as i32,
+            target_tier: 1,
+            input_files: too_many,
+            output_dt: "2026-01-01".into(),
+            output_hr: 0,
+            key_version: 0,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::ResourceExhausted);
+
+    // Deleting dataset rejected with FailedPrecondition.
+    env.datasets
+        .datasets
+        .lock()
+        .unwrap()
+        .get_mut(&env.dataset_id)
+        .unwrap()
+        .state = DatasetState::Deleting as i32;
+    let err = env
+        .service
+        .compact(Request::new(CompactRequest {
+            dataset_id: env.dataset_id.clone(),
+            owner: env.tenant.clone(),
+            table: TableKind::Events.to_proto() as i32,
+            target_tier: 1,
+            input_files: vec![valid_input],
+            output_dt: "2026-01-01".into(),
+            output_hr: 0,
+            key_version: 0,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+}
+
+#[tokio::test]
+async fn caller_allowlist_rejects_unauthorized_service() {
+    let env = setup_env(AnalyticsQueryConfig::default()).await;
+    let bad_caller = Caller {
+        service: "quicksilver".into(),
+        cell: "eu-c1".into(),
+        node_id: "qs-1".into(),
+        hosts: Vec::new(),
+    };
+
+    let mut q_req = Request::new(QueryRequest {
+        dataset_id: env.dataset_id.clone(),
+        owner: env.tenant.clone(),
+        sql: "SELECT * FROM events".into(),
+        ..Default::default()
+    });
+    q_req.extensions_mut().insert(bad_caller.clone());
+    assert_eq!(
+        env.service.query(q_req).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+
+    let mut c_req = Request::new(CompactRequest {
+        dataset_id: env.dataset_id.clone(),
+        owner: env.tenant.clone(),
+        table: TableKind::Events.to_proto() as i32,
+        target_tier: 1,
+        output_dt: "2026-01-01".into(),
+        output_hr: 0,
+        ..Default::default()
+    });
+    c_req.extensions_mut().insert(bad_caller);
+    assert_eq!(
+        env.service.compact(c_req).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+}
+
+#[cfg(all(unix, not(madsim)))]
+#[test]
+fn scrub_duckdb_stderr_redacts_urls_signatures_and_ext_dir() {
+    let raw = "HTTP error reading 'https://s3.eu.internal/bucket/file.parquet?X-Amz-Signature=deadbeef&X-Amz-Credential=AKIA123%2Ffoo' from /opt/duckdb/ext; trailing X-Amz-Signature=cafebabe";
+    let scrubbed = scrub_duckdb_stderr(raw, Some("/opt/duckdb/ext"));
+    assert!(!scrubbed.contains("s3.eu.internal"));
+    assert!(!scrubbed.contains("deadbeef"));
+    assert!(!scrubbed.contains("AKIA123"));
+    assert!(!scrubbed.contains("/opt/duckdb/ext"));
+    assert!(!scrubbed.contains("cafebabe"));
+    assert!(scrubbed.contains("<redacted-url>"));
+    assert!(scrubbed.contains("<redacted-ext-dir>"));
+    assert!(scrubbed.contains("X-Amz-Signature=<redacted>"));
 }
