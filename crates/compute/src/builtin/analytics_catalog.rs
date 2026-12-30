@@ -31,6 +31,7 @@ const MIN_COMPACTION_FILES: usize = 4;
 const MAX_COMPACTION_INPUTS: usize = 64;
 const MAX_COMPACTION_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_BATCH_FILES: usize = 4096;
+const MAX_EXPIRY_PER_TICK: usize = 1000;
 const MAX_STATS_JSON_BYTES: usize = 64 * 1024;
 const MS_PER_DAY: i64 = 86_400_000;
 const NS_PER_MS: i64 = 1_000_000;
@@ -663,13 +664,19 @@ fn plan_maintenance(
     if let Some(cutoff_ns) = params.retention_cutoff_ns {
         tx.execute(
             "UPDATE files SET state = ?1, replaced_at_ms = ?2, gc_after_ms = ?3
-             WHERE state = ?4 AND max_ts_ns < ?5",
+             WHERE file_id IN (
+                 SELECT file_id FROM files
+                 WHERE state = ?4 AND max_ts_ns < ?5
+                 ORDER BY max_ts_ns ASC, file_id ASC
+                 LIMIT ?6
+             )",
             params![
                 STATE_REPLACED,
                 req.now_ms,
                 params.gc_after_ms,
                 STATE_ACTIVE,
-                cutoff_ns
+                cutoff_ns,
+                MAX_EXPIRY_PER_TICK as i64
             ],
         )?;
     }

@@ -1302,3 +1302,77 @@ fn retention_boundary_keeps_overlapping_and_equal_cutoff_active() {
     assert_eq!(row_state(&db, "equal"), Some((STATE_ACTIVE, None, None)));
     assert_eq!(row_state(&db, "spans"), Some((STATE_ACTIVE, None, None)));
 }
+
+#[test]
+fn retention_expiry_is_bounded_oldest_first_per_tick() {
+    let mut db = open_db();
+    let day10_ms: i64 = 1_768_003_200_000; // 2026-01-10 00:00:00 UTC
+    let retention_days = 5u32;
+    let cutoff_ns = (day10_ms - i64::from(retention_days) * MS_PER_DAY) * NS_PER_MS;
+
+    let extra = 5usize;
+    let total_expired = MAX_EXPIRY_PER_TICK + extra;
+    let mut files: Vec<_> = (0..total_expired)
+        .rev()
+        .map(|i| {
+            let max_ts = cutoff_ns - (total_expired - i) as i64;
+            plain_file(&format!("exp-{i:04}"), "2026-01-04", 0, max_ts - 1, max_ts)
+        })
+        .collect();
+    files.push(plain_file(
+        "fresh",
+        "2026-01-05",
+        0,
+        cutoff_ns,
+        cutoff_ns + 10,
+    ));
+
+    let reg = RegisterFileRequest {
+        source_id: "eu:0".into(),
+        start_seq: 1,
+        end_seq: 1,
+        epoch: 1,
+        files,
+    };
+    run(&mut db, |tx| register_file(tx, &reg)).unwrap();
+
+    let count_state = |db: &Connection, state: u32| -> i64 {
+        db.query_row(
+            "SELECT count(*) FROM files WHERE state = ?1",
+            [state],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+
+    let maint = PlanMaintenanceRequest {
+        now_ms: day10_ms,
+        grace_ms: 1_000,
+        retention_days,
+    };
+    let params = validate_maintenance_request(&maint).unwrap();
+
+    // Tick 1 expires exactly MAX_EXPIRY_PER_TICK oldest files; newest expired and fresh remain ACTIVE.
+    run(&mut db, |tx| plan_maintenance(tx, &maint, &params)).unwrap();
+    assert_eq!(count_state(&db, STATE_REPLACED), MAX_EXPIRY_PER_TICK as i64);
+    assert_eq!(count_state(&db, STATE_ACTIVE), (extra + 1) as i64);
+    assert_eq!(
+        row_state(&db, "exp-0000"),
+        Some((STATE_REPLACED, Some(day10_ms), Some(day10_ms + 1_000)))
+    );
+    assert_eq!(
+        row_state(&db, &format!("exp-{:04}", MAX_EXPIRY_PER_TICK - 1)),
+        Some((STATE_REPLACED, Some(day10_ms), Some(day10_ms + 1_000)))
+    );
+    assert_eq!(
+        row_state(&db, &format!("exp-{MAX_EXPIRY_PER_TICK:04}")),
+        Some((STATE_ACTIVE, None, None))
+    );
+    assert_eq!(row_state(&db, "fresh"), Some((STATE_ACTIVE, None, None)));
+
+    // Tick 2 expires the remaining expired files; fresh stays ACTIVE.
+    run(&mut db, |tx| plan_maintenance(tx, &maint, &params)).unwrap();
+    assert_eq!(count_state(&db, STATE_REPLACED), total_expired as i64);
+    assert_eq!(count_state(&db, STATE_ACTIVE), 1);
+    assert_eq!(row_state(&db, "fresh"), Some((STATE_ACTIVE, None, None)));
+}
