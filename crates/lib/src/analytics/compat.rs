@@ -799,7 +799,7 @@ fn rewrite_tokens_inner(
     let mut out = String::new();
     let mut i = 0;
     let mut prev_sig: Option<Token<'_>> = None;
-    let mut in_from_clause = false;
+    let mut in_from_clause = initial_expect_table;
     let mut expect_table = initial_expect_table;
 
     while i < tokens.len() {
@@ -928,7 +928,7 @@ fn rewrite_tokens_inner(
         }
 
         if tok.kind == TokenKind::Word {
-            if tok.text.eq_ignore_ascii_case("FROM") {
+            if !prev_is_dot && !prev_is_as && tok.text.eq_ignore_ascii_case("FROM") {
                 out.push_str(tok.text);
                 in_from_clause = true;
                 expect_table = true;
@@ -936,7 +936,7 @@ fn rewrite_tokens_inner(
                 i += 1;
                 continue;
             }
-            if tok.text.eq_ignore_ascii_case("JOIN") {
+            if !prev_is_dot && !prev_is_as && tok.text.eq_ignore_ascii_case("JOIN") {
                 out.push_str(tok.text);
                 in_from_clause = true;
                 expect_table = true;
@@ -944,14 +944,14 @@ fn rewrite_tokens_inner(
                 i += 1;
                 continue;
             }
-            if tok.text.eq_ignore_ascii_case("TABLE") {
+            if !prev_is_dot && !prev_is_as && tok.text.eq_ignore_ascii_case("TABLE") {
                 out.push_str(tok.text);
                 expect_table = true;
                 prev_sig = Some(tok);
                 i += 1;
                 continue;
             }
-            if in_from_clause && is_from_clause_end(tok.text) {
+            if !prev_is_dot && in_from_clause && is_from_clause_end(tok.text) {
                 in_from_clause = false;
             }
 

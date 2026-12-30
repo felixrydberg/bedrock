@@ -620,6 +620,12 @@ fn rewrite_ae_sql_rewrites_supported_syntax_and_preserves_context() {
     .unwrap();
     assert!(non_shadowed.contains("FROM events"));
     assert!(non_shadowed.ends_with("FROM c"));
+
+    // Qualified column names matching SQL keywords (e.g. `d.table`) must not trigger FROM/JOIN/TABLE state.
+    assert_eq!(
+        rewrite_ae_sql("SELECT d.table FROM ds d", "ds").unwrap(),
+        "SELECT d.table FROM events d"
+    );
 }
 
 #[test]
@@ -651,7 +657,10 @@ fn rewrite_ae_sql_rejects_dangerous_and_malformed_queries() {
         "SELECT * FROM ds JOIN 's3://bucket/key' ON 1=1",
         "SELECT * FROM ds JOIN \"s3://bucket/key\" ON 1=1",
         "SELECT * FROM ds JOIN ds2 ON 1=1, '/etc/passwd'",
+        "SELECT * FROM ds JOIN ds2 d2 ON d.group = d2.id, '/etc/passwd'",
         "SELECT * FROM ds, '/etc/passwd'",
+        "SELECT * FROM (ds, '/etc/passwd')",
+        "SELECT d.table FROM '/etc/passwd' d",
         "SELECT * FROM ds -- comment\rDROP TABLE ds",
         "SELECT U&\"read\\005ftext\"('x') FROM ds",
         "SELECT u&'abc' FROM ds",
@@ -1474,6 +1483,14 @@ mod native_checks {
                 .await,
             Err(CryptoError::RegionDenied { region, .. }) if region == "us"
         ));
+        assert!(
+            !store
+                .lock()
+                .unwrap()
+                .seen_min_revs
+                .iter()
+                .any(|(k, _)| k.starts_with(b"tenants/"))
+        );
 
         // rewrap_kek in home_region checks tenant revocation at dataset revision 7, then commits 8.
         store.lock().unwrap().seen_min_revs.clear();
