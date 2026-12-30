@@ -16,6 +16,7 @@ pub const MAX_TENANT: usize = 32;
 pub const MAX_RETENTION_DAYS: u32 = 3650;
 /// Current protobuf format version.
 pub const FORMAT_VERSION: u32 = 1;
+const PLANS: u32 = 16;
 const YEAR_10000_MS: u64 = 253_402_300_800_000;
 
 /// How a dataset shards its `analytics_catalog` SQLite actor(s).
@@ -178,12 +179,6 @@ pub async fn create_system(
     let regions = [(region.to_owned(), topology)].into();
     let id = system_dataset_id(&regions, region).map_err(|e| cdn::Error::Invalid(e.to_string()))?;
     let record_key = key(&id).map_err(|e| cdn::Error::Invalid(e.message().to_owned()))?;
-    if let (Some(existing), _) = read(client, &id, 0)
-        .await
-        .map_err(|e| cdn::Error::Unavailable(e.to_string()))?
-    {
-        return Ok((id, existing));
-    }
     let record = AnalyticsDataset {
         version: FORMAT_VERSION,
         tenant: SYSTEM_TENANT.into(),
@@ -201,8 +196,38 @@ pub async fn create_system(
         ));
     }
     let change = vec![(record_key, Some(record.encode_to_vec()))];
-    retry(|| bulks.commit(actors::DATASET, actors::NAMESPACE, change.clone(), None)).await?;
-    Ok((id, record))
+    let mut at = bulks
+        .head(actors::DATASET, actors::NAMESPACE)
+        .await?
+        .unwrap_or(0);
+    for _ in 0..PLANS {
+        let (existing, read_rev) = retry(|| async {
+            read(client, &id, at)
+                .await
+                .map_err(|e| cdn::Error::Unavailable(e.to_string()))
+        })
+        .await?;
+        if let Some(existing) = existing {
+            return Ok((id, existing));
+        }
+        match retry(|| {
+            bulks.commit(
+                actors::DATASET,
+                actors::NAMESPACE,
+                change.clone(),
+                Some(read_rev),
+            )
+        })
+        .await
+        {
+            Err(cdn::Error::Conflict(head)) => at = head,
+            Err(err) => return Err(err),
+            Ok(_) => return Ok((id, record)),
+        }
+    }
+    Err(cdn::Error::Unavailable(format!(
+        "infrastructure changed under {PLANS} plans in a row"
+    )))
 }
 
 /// Transitions dataset `id` to `DatasetState::Deleting` without changing immutable residency fields.

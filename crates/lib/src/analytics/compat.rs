@@ -1070,11 +1070,17 @@ pub fn parse_otlp_logs(body: &[u8], committed_at_ms: i64) -> Result<RowBatch, St
                     for lr in log_records {
                         let lr_obj = expect_object(lr, "logRecords entry")?;
                         check_row_limit(rows.len())?;
-                        let timestamp_ns = parse_ts_ns(
-                            lr_obj
-                                .get("timeUnixNano")
-                                .or_else(|| lr_obj.get("observedTimeUnixNano")),
-                        )?;
+                        let time_unix_nano = parse_ts_ns(lr_obj.get("timeUnixNano"))?;
+                        let timestamp_ns = if time_unix_nano != 0 {
+                            time_unix_nano
+                        } else {
+                            let observed = parse_ts_ns(lr_obj.get("observedTimeUnixNano"))?;
+                            if observed != 0 {
+                                observed
+                            } else {
+                                committed_at_ms.saturating_mul(1_000_000)
+                            }
+                        };
                         let severity_number =
                             parse_i32_field(lr_obj.get("severityNumber"), "severityNumber")?;
                         let severity_text = lr_obj

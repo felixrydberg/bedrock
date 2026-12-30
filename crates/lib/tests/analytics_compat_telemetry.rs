@@ -790,6 +790,23 @@ fn otlp_parsers_decode_logs_traces_metrics_and_enforce_limits() {
     assert_eq!(attrs["lib"], "sdk");
     assert_eq!(attrs["code"], 500);
 
+    // timeUnixNano == "0" falls back to observedTimeUnixNano, then committed_at_ms * 1_000_000.
+    let fallback_logs = br#"{
+      "resourceLogs": [{
+        "scopeLogs": [{
+          "logRecords": [
+            { "timeUnixNano": "0", "observedTimeUnixNano": "123456789" },
+            { "timeUnixNano": "0", "observedTimeUnixNano": "0" }
+          ]
+        }]
+      }]
+    }"#;
+    let RowBatch::Logs(fallback_rows) = parse_otlp_logs(fallback_logs, 42).unwrap() else {
+        panic!("expected logs batch");
+    };
+    assert_eq!(fallback_rows[0].timestamp_ns, 123_456_789);
+    assert_eq!(fallback_rows[1].timestamp_ns, 42_000_000);
+
     let traces_json = br#"{
       "resourceSpans": [{
         "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "edge" } }] },
@@ -1524,13 +1541,20 @@ mod native_checks {
         );
 
         // Stale Ok(GetReply { revision < min_revision }) retries and fails closed as Unavailable.
+        // Use a fresh resolver so sticky observed_revoked state from the prior call does not short-circuit.
+        let stale_resolver = AnalyticsKeyResolver::new(
+            client.clone(),
+            Arc::new(DekCache::new(DekCacheConfig::default())),
+            providers.clone(),
+            "eu",
+        );
         store
             .lock()
             .unwrap()
             .always_stale_tenant
             .store(true, Ordering::SeqCst);
         assert!(matches!(
-            resolver.resolve("eu-ds1", None, cur_rev).await,
+            stale_resolver.resolve("eu-ds1", None, cur_rev).await,
             Err(CryptoError::Unavailable(_))
         ));
         assert!(

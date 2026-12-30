@@ -440,6 +440,29 @@ async fn e05_dataset_keys_pinning_and_revocation() {
         Err(CryptoError::Revoked { .. })
     ));
     assert!(cache.is_empty());
+
+    // Sticky revocation: even if a stale holder/store reports Active again, resolve must stay Revoked.
+    tenants.lock().unwrap().insert(
+        ("t1".into(), "eu".into()),
+        TenantKeyRecord {
+            tenant_id: "t1".into(),
+            region: "eu".into(),
+            active_version: 1,
+            state: RecordState::Active as i32,
+            versions: vec![KeyVersionEntry {
+                key_version: 1,
+                kek_ref: eu_kek.as_str().into(),
+                wrapped_dek: vec![],
+                created_at_ms: 1,
+            }],
+            updated_at_ms: 3,
+        },
+    );
+    assert!(matches!(
+        eu_resolver.resolve(&ds_id, None, 0).await,
+        Err(CryptoError::Revoked { .. })
+    ));
+    assert!(cache.is_empty());
 }
 
 #[test]
@@ -461,6 +484,397 @@ fn metrics_use_only_low_cardinality_labels() {
     assert!(text.contains("outcome=\"ok\""));
     assert!(!text.contains("tenant="));
     assert!(!text.contains("dataset="));
+}
+
+#[cfg(not(madsim))]
+mod cas_tests {
+    use std::collections::BTreeMap;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use bedrock_lib::actors::{self, ActorId};
+    use bedrock_lib::admin::Admin;
+    use bedrock_lib::analytics::dataset::{
+        AnalyticsDataset, CatalogSharding, DatasetState, FORMAT_VERSION, SYSTEM_TENANT,
+        create_system, key as dataset_key, system_dataset_id,
+    };
+    use bedrock_lib::cdn::{self, Bulks, Changes};
+    use bedrock_lib::client::Client;
+    use bedrock_lib::crypto::analytics::{AnalyticsKeyManager, DatasetKeyProvisionRequest};
+    use bedrock_lib::crypto::sim::SimKeyProvider;
+    use bedrock_lib::crypto::{CryptoError, KekRef, KeyProvider, RegionKeyProviders, WrappedDek};
+    use bedrock_lib::datasets::capabilities::QUICKSILVER;
+    use bedrock_lib::replication::pb;
+    use bedrock_lib::replication::writer::{Persistence, Writer};
+    use bedrock_lib::storage::sim::MemoryFactory;
+    use bedrock_lib::transport::Peers;
+    use prost::Message;
+    use tokio_stream::Stream;
+    use tonic::{Request, Response, Status, Streaming};
+
+    use super::test_regions;
+
+    #[derive(Default)]
+    struct StoreState {
+        revision: u64,
+        entries: BTreeMap<Vec<u8>, Vec<u8>>,
+    }
+
+    struct TestHolder {
+        state: Arc<Mutex<StoreState>>,
+    }
+
+    #[tonic::async_trait]
+    impl pb::reads_server::Reads for TestHolder {
+        async fn get(
+            &self,
+            request: Request<pb::GetRequest>,
+        ) -> Result<Response<pb::GetReply>, Status> {
+            let req = request.into_inner();
+            let state = self.state.lock().unwrap();
+            if state.revision < req.min_revision {
+                return Err(Status::aborted("behind"));
+            }
+            Ok(Response::new(pb::GetReply {
+                revision: state.revision,
+                value: state.entries.get(&req.key).cloned(),
+            }))
+        }
+
+        async fn list(
+            &self,
+            request: Request<pb::ListRequest>,
+        ) -> Result<Response<pb::ListReply>, Status> {
+            let req = request.into_inner();
+            let state = self.state.lock().unwrap();
+            if state.revision < req.min_revision {
+                return Err(Status::aborted("behind"));
+            }
+            let entries = state
+                .entries
+                .iter()
+                .filter(|(k, _)| k.starts_with(&req.prefix) && **k > req.start_after)
+                .take(req.limit as usize)
+                .map(|(k, v)| pb::StateEntry {
+                    key: k.clone(),
+                    value: v.clone(),
+                })
+                .collect();
+            Ok(Response::new(pb::ListReply {
+                revision: state.revision,
+                entries,
+                more: false,
+            }))
+        }
+    }
+
+    type Frames = Pin<Box<dyn Stream<Item = Result<pb::RelayFrame, Status>> + Send>>;
+
+    #[derive(Clone)]
+    struct TestRelay {
+        table: pb::RoutesReply,
+    }
+
+    #[tonic::async_trait]
+    impl pb::relay_server::Relay for TestRelay {
+        type SessionStream = Frames;
+
+        async fn session(
+            &self,
+            _: Request<Streaming<pb::RelayRequest>>,
+        ) -> Result<Response<Frames>, Status> {
+            Err(Status::unimplemented("routes only"))
+        }
+
+        async fn routes(
+            &self,
+            _: Request<pb::RoutesRequest>,
+        ) -> Result<Response<pb::RoutesReply>, Status> {
+            Ok(Response::new(self.table.clone()))
+        }
+
+        async fn cells(
+            &self,
+            _: Request<pb::CellsRequest>,
+        ) -> Result<Response<pb::CellsReply>, Status> {
+            Err(Status::unimplemented("routes only"))
+        }
+    }
+
+    type PendingWrite = Option<(Vec<u8>, Vec<u8>)>;
+
+    #[derive(Clone)]
+    struct TestBulks {
+        writer: Arc<Writer>,
+        state: Arc<Mutex<StoreState>>,
+        before_commit: Arc<Mutex<PendingWrite>>,
+        report_head: bool,
+    }
+
+    #[async_trait]
+    impl Bulks for TestBulks {
+        async fn commit(
+            &self,
+            dataset: &str,
+            namespace: &str,
+            changes: Changes,
+            expected: Option<u64>,
+        ) -> Result<u64, cdn::Error> {
+            let before = self.before_commit.lock().unwrap().take();
+            if let Some((k, v)) = before {
+                let rev = Bulks::commit(
+                    &self.writer,
+                    dataset,
+                    namespace,
+                    vec![(k.clone(), Some(v.clone()))],
+                    None,
+                )
+                .await?;
+                let mut state = self.state.lock().unwrap();
+                state.revision = rev;
+                state.entries.insert(k, v);
+            }
+            let rev =
+                Bulks::commit(&self.writer, dataset, namespace, changes.clone(), expected).await?;
+            let mut state = self.state.lock().unwrap();
+            state.revision = rev;
+            for (k, v) in changes {
+                match v {
+                    Some(val) => {
+                        state.entries.insert(k, val);
+                    }
+                    None => {
+                        state.entries.remove(&k);
+                    }
+                }
+            }
+            Ok(rev)
+        }
+
+        async fn head(&self, dataset: &str, namespace: &str) -> Result<Option<u64>, cdn::Error> {
+            if !self.report_head {
+                return Ok(None);
+            }
+            Bulks::head(&self.writer, dataset, namespace).await
+        }
+    }
+
+    async fn serve(router: tonic::transport::server::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        tokio::spawn(
+            router.serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        address
+    }
+
+    async fn setup_cluster(report_head: bool) -> (Arc<Client>, TestBulks, Arc<Mutex<StoreState>>) {
+        let state = Arc::new(Mutex::new(StoreState::default()));
+        let holder_addr = serve(tonic::transport::Server::builder().add_service(
+            pb::reads_server::ReadsServer::new(TestHolder {
+                state: state.clone(),
+            }),
+        ))
+        .await;
+        let range = pb::Range {
+            owners: vec![pb::range::Owner {
+                generation: 0,
+                node_id: "qs-1".into(),
+                state: pb::range::owner::State::Ready as i32,
+            }],
+        };
+        let member = pb::Member {
+            node_id: "qs-1".into(),
+            service: QUICKSILVER.into(),
+            cell: "c1".into(),
+            address: holder_addr,
+            datasets: vec![QUICKSILVER.into()],
+            ..Default::default()
+        };
+        let table = pb::RoutesReply {
+            current: true,
+            revision: 1,
+            entries: vec![
+                pb::StateEntry {
+                    key: format!("range/{QUICKSILVER}/{:016x}", 0u64).into_bytes(),
+                    value: range.encode_to_vec(),
+                },
+                pb::StateEntry {
+                    key: b"qs-1".to_vec(),
+                    value: member.encode_to_vec(),
+                },
+            ],
+            cell: "c1".into(),
+        };
+        let relay_addr = serve(
+            tonic::transport::Server::builder()
+                .add_service(pb::relay_server::RelayServer::new(TestRelay { table })),
+        )
+        .await;
+        let admin = Admin::new();
+        let client = Arc::new(Client::new(
+            &admin,
+            Arc::new(Peers::new(&admin)),
+            vec![relay_addr],
+            String::new(),
+        ));
+        let writer = Writer::open(
+            || 0,
+            Persistence {
+                factory: Arc::new(MemoryFactory::default()),
+                retention: Default::default(),
+                metrics: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        let bulks = TestBulks {
+            writer,
+            state: state.clone(),
+            before_commit: Arc::new(Mutex::new(None)),
+            report_head,
+        };
+        (client, bulks, state)
+    }
+
+    #[tokio::test]
+    async fn create_system_does_not_overwrite_concurrent_writer_record() {
+        let (client, bulks, state) = setup_cluster(false).await;
+        let regions = test_regions();
+        let eu_topology = regions.get("eu").unwrap().clone();
+        let topo_key = actors::topology_key("eu");
+        let topo_rev = Bulks::commit(
+            &bulks.writer,
+            actors::DATASET,
+            actors::NAMESPACE,
+            vec![(topo_key.clone(), Some(eu_topology.encode_to_vec()))],
+            None,
+        )
+        .await
+        .unwrap();
+        {
+            let mut guard = state.lock().unwrap();
+            guard.revision = topo_rev;
+            guard.entries.insert(topo_key, eu_topology.encode_to_vec());
+        }
+
+        let sys_id = system_dataset_id(&regions, "eu").unwrap();
+        let sys_key = dataset_key(&sys_id).unwrap();
+        let competing = AnalyticsDataset {
+            version: FORMAT_VERSION,
+            tenant: SYSTEM_TENANT.into(),
+            name: SYSTEM_TENANT.into(),
+            home_region: "eu".into(),
+            jurisdiction_pinned: true,
+            retention_days: 7,
+            catalog_sharding: CatalogSharding::Monthly as i32,
+            state: DatasetState::Deleting as i32,
+            created_at_ms: 1_767_000_000_000,
+        };
+        *bulks.before_commit.lock().unwrap() = Some((sys_key.clone(), competing.encode_to_vec()));
+
+        let (returned_id, returned) = create_system(&client, &bulks, "eu", 30).await.unwrap();
+        assert_eq!(returned_id, sys_id);
+        assert_eq!(returned, competing);
+
+        let stored = state
+            .lock()
+            .unwrap()
+            .entries
+            .get(&sys_key)
+            .cloned()
+            .unwrap();
+        assert_eq!(AnalyticsDataset::decode_record(&stored).unwrap(), competing);
+    }
+
+    #[tokio::test]
+    async fn rewrap_kek_skips_versions_without_region_and_updates_matching_versions() {
+        let (client, bulks, _state) = setup_cluster(true).await;
+        let regions = test_regions();
+        let ds_id = ActorId::unique(&regions, "eu").unwrap().to_string();
+
+        let eu_provider = Arc::new(SimKeyProvider::new("sim-eu"));
+        let us_provider = Arc::new(SimKeyProvider::new("sim-us"));
+        let ap_provider = Arc::new(SimKeyProvider::new("sim-ap"));
+        let providers = RegionKeyProviders::new()
+            .with_region("eu", eu_provider.clone())
+            .with_region("us", us_provider.clone())
+            .with_region("ap", ap_provider);
+
+        let eu_kek = KekRef::new("sim://eu/transit/kek-1").unwrap();
+        let us_kek_v1 = KekRef::new("sim://us/transit/kek-1").unwrap();
+        let us_kek_v2 = KekRef::new("sim://us/transit/kek-2").unwrap();
+        let ap_kek = KekRef::new("sim://ap/transit/kek-1").unwrap();
+
+        let manager = AnalyticsKeyManager::new(client, bulks);
+        let v1_keks = BTreeMap::from([("eu".into(), eu_kek.clone())]);
+        let provisioned = manager
+            .provision(
+                &providers,
+                DatasetKeyProvisionRequest {
+                    tenant_id: "t1",
+                    dataset_id: &ds_id,
+                    home_region: "eu",
+                    jurisdiction_pinned: false,
+                    region_keks: &v1_keks,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(provisioned.versions.len(), 1);
+        let v1_before = provisioned.versions[0].clone();
+
+        let v2_keks = BTreeMap::from([
+            ("eu".into(), eu_kek.clone()),
+            ("us".into(), us_kek_v1.clone()),
+        ]);
+        let rotated = manager
+            .rotate_dek(&ds_id, &v2_keks, &providers)
+            .await
+            .unwrap();
+        assert_eq!(rotated.versions.len(), 2);
+        let v2_before = rotated.versions[1].clone();
+        let v2_dek_before = us_provider
+            .unwrap(
+                &us_kek_v1,
+                &WrappedDek::new(v2_before.wrapped_deks["us"].clone()).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let rewrapped = manager
+            .rewrap_kek(&ds_id, "us", &us_kek_v2, &providers)
+            .await
+            .unwrap();
+        assert_eq!(rewrapped.versions.len(), 2);
+
+        // v1 had no "us" wrap and must be left completely untouched.
+        assert_eq!(rewrapped.versions[0], v1_before);
+        assert!(!rewrapped.versions[0].wrapped_deks.contains_key("us"));
+        assert!(!rewrapped.versions[0].kek_refs.contains_key("us"));
+
+        // v2 keeps its "eu" wrap untouched and updates "us" to us_kek_v2 with the same DEK.
+        let v2_after = &rewrapped.versions[1];
+        assert_eq!(v2_after.wrapped_deks["eu"], v2_before.wrapped_deks["eu"]);
+        assert_eq!(v2_after.kek_refs["eu"], eu_kek.as_str());
+        assert_eq!(v2_after.kek_refs["us"], us_kek_v2.as_str());
+        assert_ne!(v2_after.wrapped_deks["us"], v2_before.wrapped_deks["us"]);
+        let v2_dek_after = us_provider
+            .unwrap(
+                &us_kek_v2,
+                &WrappedDek::new(v2_after.wrapped_deks["us"].clone()).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(v2_dek_after.as_bytes(), v2_dek_before.as_bytes());
+
+        // A region absent from every retained version still returns RegionDenied.
+        assert!(matches!(
+            manager.rewrap_kek(&ds_id, "ap", &ap_kek, &providers).await,
+            Err(CryptoError::RegionDenied { .. })
+        ));
+    }
 }
 
 #[cfg(not(madsim))]
