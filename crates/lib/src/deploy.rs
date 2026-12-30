@@ -1301,19 +1301,22 @@ impl Deployer {
         let mut secret_keys = Vec::new();
         let mut start_after = Vec::new();
         loop {
-            let page = self
-                .client
-                .list(
-                    QUICKSILVER,
-                    QUICKSILVER,
-                    NAMESPACE,
-                    &secrets_prefix,
-                    &start_after,
-                    0,
-                    revision,
-                )
-                .await
-                .map_err(|s| Error::Unavailable(s.to_string()))?;
+            // Retried, as `revision` was committed just now: its owners may still be behind it.
+            let page = retry(|| async {
+                self.client
+                    .list(
+                        QUICKSILVER,
+                        QUICKSILVER,
+                        NAMESPACE,
+                        &secrets_prefix,
+                        &start_after,
+                        0,
+                        revision,
+                    )
+                    .await
+                    .map_err(unavailable)
+            })
+            .await?;
             if let Some((last, _)) = page.entries.last() {
                 start_after = last.clone();
             }

@@ -37,6 +37,8 @@ struct StoreState {
     entries: BTreeMap<Vec<u8>, Vec<u8>>,
     infra_revision: u64,
     infra_entries: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// The next list finds the holder behind.
+    list_behind: bool,
 }
 
 struct TestHolder {
@@ -70,7 +72,10 @@ impl pb::reads_server::Reads for TestHolder {
         request: Request<pb::ListRequest>,
     ) -> Result<Response<pb::ListReply>, Status> {
         let req = request.into_inner();
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        if std::mem::take(&mut state.list_behind) {
+            return Err(Status::aborted("behind"));
+        }
         let (revision, entries_map) = if req.namespace == INFRASTRUCTURE_NAMESPACE {
             (state.infra_revision, &state.infra_entries)
         } else {
@@ -1761,6 +1766,8 @@ async fn delete_worker_batches_secret_tombstones_and_resumes_on_retry() {
         .bulks
         .fail_secret_deletes
         .store(false, Ordering::SeqCst);
+    // The only holder has not applied the delete's first commit when the bundles are listed.
+    cluster.state.lock().unwrap().list_behind = true;
     deployer.delete_worker("w-del").await.unwrap();
     for version in 1..=4 {
         assert!(!present(version), "secret version {version} must be gone");
