@@ -500,6 +500,23 @@ fn aws_kms_json_helpers_and_error_mapping() {
         map_aws_kms_error(503, b"service unavailable"),
         CryptoError::Unavailable(_)
     ));
+    // Only AWS's own codes revoke a key: a proxy's 403 and refused node credentials pass.
+    for body in [
+        "<html>Forbidden</html>",
+        r#"{"__type":"InvalidClientTokenId","message":"invalid token"}"#,
+    ] {
+        assert!(matches!(
+            map_aws_kms_error(403, body.as_bytes()),
+            CryptoError::Unavailable(_)
+        ));
+    }
+    assert!(matches!(
+        map_aws_kms_error(
+            403,
+            br#"{"__type":"AccessDeniedException","message":"denied"}"#
+        ),
+        CryptoError::Revoked { .. }
+    ));
 }
 
 #[test]

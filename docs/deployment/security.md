@@ -398,6 +398,9 @@ starts; already-loaded Worker sandboxes retain their injected `env` until restar
 cell value cache can continue serving previously cached values until its cache TTL (60 s) expires, while cache misses
 and writes fail immediately at the KV actor.
 
+Of AWS's 403 answers, only `AccessDeniedException` counts as revoked. Any other, such as a proxy's or one about the
+node's own credentials, is an outage and is retried.
+
 ### Encryption metrics
 
 All crypto metrics use only the low-cardinality labels `cell`, `dc`, `provider`, and `outcome` (never tenant, worker,

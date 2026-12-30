@@ -442,12 +442,9 @@ pub fn map_aws_kms_error(status: u16, body: &[u8]) -> CryptoError {
     }
     let detail = sanitize_detail(&String::from_utf8_lossy(body));
     match status {
-        403 => CryptoError::Revoked {
-            tenant: "aws-kms".into(),
-            region: "unknown".into(),
-        },
         404 => CryptoError::NotFound(format!("AWS KMS key not found: {detail}")),
-        429 | 500..=599 => {
+        // A 403 without a code above is a proxy's or about the node's credentials, not about the key.
+        403 | 429 | 500..=599 => {
             CryptoError::Unavailable(format!("AWS KMS returned HTTP {status}: {detail}"))
         }
         400..=499 => CryptoError::InvalidInput(format!("AWS KMS returned HTTP {status}: {detail}")),
