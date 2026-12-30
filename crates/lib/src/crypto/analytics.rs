@@ -458,6 +458,18 @@ impl<B: Bulks> AnalyticsKeyManager<B> {
                     .insert(region.to_owned(), new_kek_ref.as_str().to_owned());
             }
             if matched == 0 {
+                if verified_head.is_none() {
+                    let changes = vec![(key.clone(), Some(record.encode_record()))];
+                    match commit_with_retry(&self.bulks, changes, rev).await {
+                        Ok(_) => {}
+                        Err(CommitStepError::Conflict(head)) => {
+                            at = head;
+                            verified_head = Some(head);
+                            continue;
+                        }
+                        Err(CommitStepError::Crypto(err)) => return Err(err),
+                    }
+                }
                 return Err(CryptoError::RegionDenied {
                     worker: dataset_id.to_owned(),
                     region: region.to_owned(),
@@ -704,6 +716,29 @@ impl AnalyticsKeyResolver {
                 || async { provider.unwrap(&kek_ref, &wrapped).await },
             )
             .await?;
+        let revoked_region = {
+            let revoked = self.observed_revoked.lock().unwrap();
+            if revoked.contains(&(record.tenant_id.clone(), self.local_region.clone())) {
+                Some(self.local_region.clone())
+            } else if record.home_region != self.local_region
+                && revoked.contains(&(record.tenant_id.clone(), record.home_region.clone()))
+            {
+                Some(record.home_region.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(region) = revoked_region {
+            self.cache
+                .evict_tenant_region(&record.tenant_id, &self.local_region);
+            if region != self.local_region {
+                self.cache.evict_tenant_region(&record.tenant_id, &region);
+            }
+            return Err(CryptoError::Revoked {
+                tenant: record.tenant_id,
+                region,
+            });
+        }
         Ok((target_version, dek))
     }
 
