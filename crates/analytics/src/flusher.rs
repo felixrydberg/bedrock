@@ -378,296 +378,364 @@ impl Flusher {
     where
         F: FnOnce(Option<&str>) -> Arc<dyn CatalogClient>,
     {
+        const MAX_OVERLAP_RETRIES: usize = 4;
         let started = bedrock_lib::monotonic_now();
-
-        // Rule 5 (`flush_uncommitted`): strictly keep contiguous entries with flushed < seq <= committed.
-        let mut eligible: Vec<&pb::WalEntry> = entries
-            .iter()
-            .filter(|e| e.seq > flushed && e.seq <= committed)
-            .collect();
-        eligible.sort_by_key(|e| e.seq);
-
-        let mut contiguous = Vec::new();
-        let mut expected = flushed.saturating_add(1);
-        for entry in eligible {
-            if entry.seq == expected {
-                contiguous.push(entry);
-                expected = expected.saturating_add(1);
-            } else if entry.seq > expected {
-                break;
-            }
-        }
-        if contiguous.is_empty() {
-            return Ok(None);
-        }
-
-        let start_seq = contiguous[0].seq;
-        let end_seq = contiguous[contiguous.len() - 1].seq;
-        let flush_epoch = contiguous[contiguous.len() - 1].epoch;
-
-        // Group decrypted rows by (table, key_version) so every output Parquet file uses one schema
-        // and one exact key version.
-        let mut events: BTreeMap<u32, Vec<EventRow>> = BTreeMap::new();
-        let mut logs: BTreeMap<u32, Vec<LogRow>> = BTreeMap::new();
-        let mut spans: BTreeMap<u32, Vec<SpanRow>> = BTreeMap::new();
-        let mut metrics_rows: BTreeMap<u32, Vec<MetricRow>> = BTreeMap::new();
-        let mut oldest_committed_at_ms: Option<u64> = None;
-
-        for entry in &contiguous {
-            let kind = pb::wal_entry::Kind::try_from(entry.kind)
-                .map_err(|_| Status::data_loss("unknown WAL entry kind"))?;
-            if kind == pb::wal_entry::Kind::Noop {
-                continue;
-            }
-            let version = KeyVersion::new(entry.key_version)
-                .map_err(|e| Status::data_loss(format!("invalid WAL key version: {e}")))?;
-            let (_, dek) = self
-                .keys
-                .resolve(dataset_id, Some(version), self.min_revision)
-                .await
-                .map_err(|e| Status::failed_precondition(format!("analytics key resolve: {e}")))?;
-            let plaintext = decrypt_wal_batch(
-                &dek,
-                &dataset.tenant,
-                dataset_id,
-                source_id,
-                entry.epoch,
-                entry.seq,
-                version,
-                &entry.ciphertext,
-            )
-            .map_err(|e| {
-                self.keys.record_aead_failure(&e);
-                Status::data_loss(format!("analytics WAL decryption failed: {e}"))
-            })?;
-            let proto = pb::RowBatchProto::decode(plaintext.as_slice())
-                .map_err(|e| Status::data_loss(format!("invalid WAL RowBatchProto: {e}")))?;
-            let batch = RowBatch::from_proto(proto)?;
-            // Always preserve the writer's `committed_at_ms`; never trust client-supplied values.
-            let writer_committed_ms = entry.committed_at_ms as i64;
-            let observe_committed = |oldest: &mut Option<u64>, val: u64| {
-                *oldest = Some(oldest.map_or(val, |c| c.min(val)));
-            };
-            match batch {
-                RowBatch::Events(mut rows) => {
-                    for row in &mut rows {
-                        row.committed_at_ms = writer_committed_ms;
-                        observe_committed(&mut oldest_committed_at_ms, entry.committed_at_ms);
-                    }
-                    events.entry(version.get()).or_default().extend(rows);
-                }
-                RowBatch::Logs(mut rows) => {
-                    for row in &mut rows {
-                        row.committed_at_ms = writer_committed_ms;
-                        observe_committed(&mut oldest_committed_at_ms, entry.committed_at_ms);
-                    }
-                    logs.entry(version.get()).or_default().extend(rows);
-                }
-                RowBatch::Spans(mut rows) => {
-                    for row in &mut rows {
-                        row.committed_at_ms = writer_committed_ms;
-                        observe_committed(&mut oldest_committed_at_ms, entry.committed_at_ms);
-                    }
-                    spans.entry(version.get()).or_default().extend(rows);
-                }
-                RowBatch::Metrics(mut rows) => {
-                    for row in &mut rows {
-                        row.committed_at_ms = writer_committed_ms;
-                        observe_committed(&mut oldest_committed_at_ms, entry.committed_at_ms);
-                    }
-                    metrics_rows.entry(version.get()).or_default().extend(rows);
-                }
-            }
-        }
-
+        let is_monthly = dataset.sharding()? == bedrock_lib::analytics::CatalogSharding::Monthly;
         let bucket = bucket_name(&dataset.home_region)?;
-        let mut manifest_files = Vec::new();
-        let mut total_bytes = 0u64;
+        let mut catalog_factory = Some(catalog_for_month);
+        let mut cached_catalog: Option<Arc<dyn CatalogClient>> = None;
+        let mut cur_flushed = flushed;
+        let mut last_truncated_to: Option<u64> = None;
 
-        let mut grouped: Vec<(u32, RowBatch)> = Vec::new();
-        for (v, rows) in events {
-            grouped.push((v, RowBatch::Events(rows)));
-        }
-        for (v, rows) in logs {
-            grouped.push((v, RowBatch::Logs(rows)));
-        }
-        for (v, rows) in spans {
-            grouped.push((v, RowBatch::Spans(rows)));
-        }
-        for (v, rows) in metrics_rows {
-            grouped.push((v, RowBatch::Metrics(rows)));
-        }
+        for _attempt in 0..=MAX_OVERLAP_RETRIES {
+            // Rule 5 (`flush_uncommitted`): strictly keep contiguous entries with cur_flushed < seq <= committed.
+            let mut eligible: Vec<&pb::WalEntry> = entries
+                .iter()
+                .filter(|e| e.seq > cur_flushed && e.seq <= committed)
+                .collect();
+            eligible.sort_by_key(|e| e.seq);
 
-        // Validate single calendar month for `CatalogSharding::Monthly` BEFORE writing/uploading
-        // any encrypted Parquet object so multi-month flushes never leave orphan S3 objects.
-        let mut target_month: Option<String> = None;
-        if dataset.sharding()? == bedrock_lib::analytics::CatalogSharding::Monthly {
-            for (_, batch) in &grouped {
-                let stats = batch.stats();
-                if stats.row_count == 0 {
+            let mut contiguous = Vec::new();
+            let mut expected = cur_flushed.saturating_add(1);
+            for entry in eligible {
+                if entry.seq == expected {
+                    contiguous.push(entry);
+                    expected = expected.saturating_add(1);
+                } else if entry.seq > expected {
+                    break;
+                }
+            }
+            if contiguous.is_empty() {
+                return Ok(None);
+            }
+
+            // Decrypt contiguous entries, grouping by (table, key_version). For monthly-sharded
+            // datasets, split the flush at the first calendar-month boundary so combined
+            // single-month batches flush in order without deadlocking.
+            let mut events: BTreeMap<u32, Vec<EventRow>> = BTreeMap::new();
+            let mut logs: BTreeMap<u32, Vec<LogRow>> = BTreeMap::new();
+            let mut spans: BTreeMap<u32, Vec<SpanRow>> = BTreeMap::new();
+            let mut metrics_rows: BTreeMap<u32, Vec<MetricRow>> = BTreeMap::new();
+            let mut oldest_committed_at_ms: Option<u64> = None;
+            let mut target_month: Option<String> = None;
+            let mut prefix_end_seq = contiguous[0].seq;
+            let mut prefix_epoch = contiguous[0].epoch;
+            let mut included_any = false;
+
+            for entry in &contiguous {
+                let kind = pb::wal_entry::Kind::try_from(entry.kind)
+                    .map_err(|_| Status::data_loss("unknown WAL entry kind"))?;
+                if kind == pb::wal_entry::Kind::Noop {
+                    prefix_end_seq = entry.seq;
+                    prefix_epoch = entry.epoch;
+                    included_any = true;
                     continue;
                 }
-                let min_m = bedrock_lib::analytics::month_partition(stats.min_ts_ns);
-                let max_m = bedrock_lib::analytics::month_partition(stats.max_ts_ns);
-                if min_m != max_m {
-                    return Err(Status::failed_precondition(
-                        "flush spans multiple calendar months on a monthly-sharded dataset",
-                    ));
-                }
-                match &target_month {
-                    Some(expected) if expected != &min_m => {
-                        return Err(Status::failed_precondition(
-                            "flush spans multiple calendar months on a monthly-sharded dataset",
-                        ));
+                let version = KeyVersion::new(entry.key_version)
+                    .map_err(|e| Status::data_loss(format!("invalid WAL key version: {e}")))?;
+                let (_, dek) = self
+                    .keys
+                    .resolve(dataset_id, Some(version), self.min_revision)
+                    .await
+                    .map_err(|e| {
+                        Status::failed_precondition(format!("analytics key resolve: {e}"))
+                    })?;
+                let plaintext = decrypt_wal_batch(
+                    &dek,
+                    &dataset.tenant,
+                    dataset_id,
+                    source_id,
+                    entry.epoch,
+                    entry.seq,
+                    version,
+                    &entry.ciphertext,
+                )
+                .map_err(|e| {
+                    self.keys.record_aead_failure(&e);
+                    Status::data_loss(format!("analytics WAL decryption failed: {e}"))
+                })?;
+                let proto = pb::RowBatchProto::decode(plaintext.as_slice())
+                    .map_err(|e| Status::data_loss(format!("invalid WAL RowBatchProto: {e}")))?;
+                let batch = RowBatch::from_proto(proto)?;
+
+                if is_monthly {
+                    let stats = batch.stats();
+                    if stats.row_count > 0 {
+                        let min_m = bedrock_lib::analytics::month_partition(stats.min_ts_ns);
+                        let max_m = bedrock_lib::analytics::month_partition(stats.max_ts_ns);
+                        if min_m != max_m {
+                            return Err(Status::failed_precondition(
+                                "flush spans multiple calendar months on a monthly-sharded dataset",
+                            ));
+                        }
+                        match &target_month {
+                            Some(expected_m) if expected_m != &min_m => {
+                                // Stop before this entry so the earlier month prefix flushes first.
+                                break;
+                            }
+                            None => target_month = Some(min_m),
+                            _ => {}
+                        }
                     }
-                    None => target_month = Some(min_m),
-                    _ => {}
                 }
+
+                // Always preserve the writer's `committed_at_ms`; never trust client-supplied values.
+                let writer_committed_ms = entry.committed_at_ms as i64;
+                let observe_committed = |oldest: &mut Option<u64>, val: u64| {
+                    *oldest = Some(oldest.map_or(val, |c| c.min(val)));
+                };
+                match batch {
+                    RowBatch::Events(mut rows) => {
+                        for row in &mut rows {
+                            row.committed_at_ms = writer_committed_ms;
+                            observe_committed(&mut oldest_committed_at_ms, entry.committed_at_ms);
+                        }
+                        events.entry(version.get()).or_default().extend(rows);
+                    }
+                    RowBatch::Logs(mut rows) => {
+                        for row in &mut rows {
+                            row.committed_at_ms = writer_committed_ms;
+                            observe_committed(&mut oldest_committed_at_ms, entry.committed_at_ms);
+                        }
+                        logs.entry(version.get()).or_default().extend(rows);
+                    }
+                    RowBatch::Spans(mut rows) => {
+                        for row in &mut rows {
+                            row.committed_at_ms = writer_committed_ms;
+                            observe_committed(&mut oldest_committed_at_ms, entry.committed_at_ms);
+                        }
+                        spans.entry(version.get()).or_default().extend(rows);
+                    }
+                    RowBatch::Metrics(mut rows) => {
+                        for row in &mut rows {
+                            row.committed_at_ms = writer_committed_ms;
+                            observe_committed(&mut oldest_committed_at_ms, entry.committed_at_ms);
+                        }
+                        metrics_rows.entry(version.get()).or_default().extend(rows);
+                    }
+                }
+                prefix_end_seq = entry.seq;
+                prefix_epoch = entry.epoch;
+                included_any = true;
             }
-            if target_month.is_none() {
+
+            if !included_any {
+                return Ok(None);
+            }
+
+            let start_seq = contiguous[0].seq;
+            let end_seq = prefix_end_seq;
+            let flush_epoch = prefix_epoch;
+
+            if is_monthly && target_month.is_none() {
                 let fallback_ms = contiguous[0].committed_at_ms as i64;
                 target_month = Some(bedrock_lib::analytics::month_partition(
                     fallback_ms.saturating_mul(1_000_000),
                 ));
             }
-        }
 
-        for (raw_version, batch) in grouped {
-            let version = KeyVersion::new(raw_version)
-                .map_err(|e| Status::data_loss(format!("invalid key version: {e}")))?;
-            let (_, dek) = self
-                .keys
-                .resolve(dataset_id, Some(version), self.min_revision)
-                .await
-                .map_err(|e| Status::failed_precondition(format!("analytics key resolve: {e}")))?;
-            let parquet_key = derive_parquet_key(&dek, dataset_id, version);
-            let table = batch.table();
-            for ((dt, hr), hour_batch) in batch.partition_by_hour() {
-                let file_id = bedrock_lib::uuidv7();
-                let (ciphertext, stats) =
-                    write_encrypted_parquet(&hour_batch, &parquet_key, &file_id)
-                        .map_err(|e| Status::internal(format!("parquet encryption failed: {e}")))?;
-                let s3_path = object_path(&dataset.tenant, dataset_id, stats.min_ts_ns, &file_id)?;
-                let byte_size = ciphertext.len() as u64;
-                self.parquet
-                    .put_object(&bucket, &s3_path, ciphertext)
-                    .await?;
-                total_bytes += byte_size;
-                manifest_files.push(pb::ManifestFileInput {
-                    file_id,
-                    table: table.to_proto() as i32,
-                    dt,
-                    hr,
-                    s3_path,
-                    tier: 0,
-                    key_version: version.get(),
-                    row_count: stats.row_count,
-                    byte_size,
-                    min_ts_ns: stats.min_ts_ns,
-                    max_ts_ns: stats.max_ts_ns,
-                    stats_json: stats.to_json(),
-                    committed_at_min_ms: stats.committed_at_min_ms,
-                    created_at_ms: bedrock_lib::wall_ms() as i64,
-                });
+            let mut grouped: Vec<(u32, RowBatch)> = Vec::new();
+            for (v, rows) in events {
+                grouped.push((v, RowBatch::Events(rows)));
             }
-        }
+            for (v, rows) in logs {
+                grouped.push((v, RowBatch::Logs(rows)));
+            }
+            for (v, rows) in spans {
+                grouped.push((v, RowBatch::Spans(rows)));
+            }
+            for (v, rows) in metrics_rows {
+                grouped.push((v, RowBatch::Metrics(rows)));
+            }
 
-        let owned_catalog = fixed_catalog
-            .is_none()
-            .then(|| catalog_for_month(target_month.as_deref()));
-        let catalog: &dyn CatalogClient = match (fixed_catalog, &owned_catalog) {
-            (Some(c), _) => c,
-            (None, Some(c)) => c.as_ref(),
-            (None, None) => unreachable!(),
-        };
+            let mut manifest_files = Vec::new();
+            let mut total_bytes = 0u64;
+            for (raw_version, batch) in grouped {
+                let version = KeyVersion::new(raw_version)
+                    .map_err(|e| Status::data_loss(format!("invalid key version: {e}")))?;
+                let (_, dek) = self
+                    .keys
+                    .resolve(dataset_id, Some(version), self.min_revision)
+                    .await
+                    .map_err(|e| {
+                        Status::failed_precondition(format!("analytics key resolve: {e}"))
+                    })?;
+                let parquet_key = derive_parquet_key(&dek, dataset_id, version);
+                let table = batch.table();
+                for ((dt, hr), hour_batch) in batch.partition_by_hour() {
+                    let file_id = bedrock_lib::uuidv7();
+                    let (ciphertext, stats) =
+                        write_encrypted_parquet(&hour_batch, &parquet_key, &file_id).map_err(
+                            |e| Status::internal(format!("parquet encryption failed: {e}")),
+                        )?;
+                    let s3_path =
+                        object_path(&dataset.tenant, dataset_id, stats.min_ts_ns, &file_id)?;
+                    let byte_size = ciphertext.len() as u64;
+                    self.parquet
+                        .put_object(&bucket, &s3_path, ciphertext)
+                        .await?;
+                    total_bytes += byte_size;
+                    manifest_files.push(pb::ManifestFileInput {
+                        file_id,
+                        table: table.to_proto() as i32,
+                        dt,
+                        hr,
+                        s3_path,
+                        tier: 0,
+                        key_version: version.get(),
+                        row_count: stats.row_count,
+                        byte_size,
+                        min_ts_ns: stats.min_ts_ns,
+                        max_ts_ns: stats.max_ts_ns,
+                        stats_json: stats.to_json(),
+                        committed_at_min_ms: stats.committed_at_min_ms,
+                        created_at_ms: bedrock_lib::wall_ms() as i64,
+                    });
+                }
+            }
 
-        // Rule 6 (`register_per_file`): register ALL hour-partition files of [start_seq, end_seq]
-        // in ONE catalog transaction.
-        let files_written = manifest_files.len();
-        let response = catalog
-            .register_file(pb::RegisterFileRequest {
-                source_id: source_id.to_owned(),
-                start_seq,
-                end_seq,
-                epoch: flush_epoch,
-                files: manifest_files,
-            })
-            .await?;
+            if fixed_catalog.is_none()
+                && cached_catalog.is_none()
+                && let Some(factory) = catalog_factory.take()
+            {
+                cached_catalog = Some(factory(target_month.as_deref()));
+            }
+            let catalog: &dyn CatalogClient = match (fixed_catalog, &cached_catalog) {
+                (Some(c), _) => c,
+                (None, Some(c)) => c.as_ref(),
+                (None, None) => unreachable!(),
+            };
 
-        let status = RegisterStatus::try_from(response.status)
-            .map_err(|_| Status::data_loss("unknown RegisterFile status"))?;
+            // Rule 6 (`register_per_file`): register ALL hour-partition files of [start_seq, end_seq]
+            // in ONE catalog transaction.
+            let files_written = manifest_files.len();
+            let response = catalog
+                .register_file(pb::RegisterFileRequest {
+                    source_id: source_id.to_owned(),
+                    start_seq,
+                    end_seq,
+                    epoch: flush_epoch,
+                    files: manifest_files,
+                })
+                .await?;
 
-        // Rule 10 (`truncate_before_register`): truncate ONLY after Registered/AlreadyRegistered,
-        // and never past catalog_watermark. Report `truncated_to` only if at least one slot
-        // actually accepted the truncation.
-        let mut truncated_to = None;
-        if matches!(
-            status,
-            RegisterStatus::Registered | RegisterStatus::AlreadyRegistered
-        ) {
-            let target = end_seq.min(response.watermark);
-            if target > flushed {
+            let status = RegisterStatus::try_from(response.status)
+                .map_err(|_| Status::data_loss("unknown RegisterFile status"))?;
+
+            // Reconcile lost-reply Overlap: truncate through `watermark.min(committed)` and retry
+            // only the unregistered suffix `(watermark + 1..=end_seq)`.
+            if status == RegisterStatus::Overlap && response.watermark > cur_flushed {
+                let target = response.watermark.min(committed);
                 let mut truncated_any = false;
-                for slot in slots {
-                    let req = pb::TruncateRequest {
-                        dataset_id: dataset_id.to_owned(),
-                        source_id: source_id.to_owned(),
-                        through_seq: target,
-                    };
-                    match self.slot_client.truncate(slot, req).await {
-                        Ok(ans)
-                            if ans.refused == pb::SlotRefusal::None as i32
-                                && ans.slot.as_ref().is_some_and(|s| s.flushed >= target) =>
+                if target > cur_flushed {
+                    for slot in slots {
+                        let req = pb::TruncateRequest {
+                            dataset_id: dataset_id.to_owned(),
+                            source_id: source_id.to_owned(),
+                            through_seq: target,
+                        };
+                        if let Ok(ans) = self.slot_client.truncate(slot, req).await
+                            && ans.refused == pb::SlotRefusal::None as i32
+                            && ans.slot.as_ref().is_some_and(|s| s.flushed >= target)
                         {
                             truncated_any = true;
                         }
-                        Ok(ans) => {
-                            tracing::debug!(
-                                host = %slot.host,
-                                refused = ans.refused,
-                                target,
-                                "analytics slot truncate did not reach target"
-                            );
-                        }
-                        Err(err) => {
-                            tracing::warn!(%err, host = %slot.host, target, "analytics slot truncate failed");
-                        }
+                    }
+                    if truncated_any {
+                        last_truncated_to = Some(target);
                     }
                 }
-                if truncated_any {
-                    truncated_to = Some(target);
+                if target < end_seq {
+                    cur_flushed = target;
+                    continue;
+                }
+                return Ok(Some(FlushOutcome {
+                    start_seq,
+                    end_seq,
+                    files_written,
+                    bytes_written: total_bytes,
+                    status,
+                    catalog_watermark: response.watermark,
+                    truncated_to: last_truncated_to,
+                }));
+            }
+
+            // Rule 10 (`truncate_before_register`): truncate ONLY after Registered/AlreadyRegistered,
+            // and never past catalog_watermark. Report `truncated_to` only if at least one slot
+            // actually accepted the truncation.
+            let mut truncated_to = last_truncated_to;
+            if matches!(
+                status,
+                RegisterStatus::Registered | RegisterStatus::AlreadyRegistered
+            ) {
+                let target = end_seq.min(response.watermark);
+                if target > cur_flushed {
+                    let mut truncated_any = false;
+                    for slot in slots {
+                        let req = pb::TruncateRequest {
+                            dataset_id: dataset_id.to_owned(),
+                            source_id: source_id.to_owned(),
+                            through_seq: target,
+                        };
+                        match self.slot_client.truncate(slot, req).await {
+                            Ok(ans)
+                                if ans.refused == pb::SlotRefusal::None as i32
+                                    && ans.slot.as_ref().is_some_and(|s| s.flushed >= target) =>
+                            {
+                                truncated_any = true;
+                            }
+                            Ok(ans) => {
+                                tracing::debug!(
+                                    host = %slot.host,
+                                    refused = ans.refused,
+                                    target,
+                                    "analytics slot truncate did not reach target"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(%err, host = %slot.host, target, "analytics slot truncate failed");
+                            }
+                        }
+                    }
+                    if truncated_any {
+                        truncated_to = Some(target);
+                    }
                 }
             }
-        }
 
-        if let Some(metrics) = &self.metrics {
-            let outcome = match status {
-                RegisterStatus::Registered => "registered",
-                RegisterStatus::AlreadyRegistered => "already_registered",
-                RegisterStatus::Gap => "gap",
-                RegisterStatus::Overlap => "overlap",
-                RegisterStatus::Unspecified => "unspecified",
-            };
-            metrics.record_flush("l0", outcome, total_bytes, started.elapsed().as_secs_f64());
-            if let Some(oldest) = oldest_committed_at_ms
-                && matches!(
-                    status,
-                    RegisterStatus::Registered | RegisterStatus::AlreadyRegistered
-                )
-            {
-                let lag_secs = bedrock_lib::wall_ms().saturating_sub(oldest) as f64 / 1000.0;
-                metrics.record_queryable_lag("l0", outcome, lag_secs);
+            if let Some(metrics) = &self.metrics {
+                let outcome = match status {
+                    RegisterStatus::Registered => "registered",
+                    RegisterStatus::AlreadyRegistered => "already_registered",
+                    RegisterStatus::Gap => "gap",
+                    RegisterStatus::Overlap => "overlap",
+                    RegisterStatus::Unspecified => "unspecified",
+                };
+                metrics.record_flush("l0", outcome, total_bytes, started.elapsed().as_secs_f64());
+                if let Some(oldest) = oldest_committed_at_ms
+                    && matches!(
+                        status,
+                        RegisterStatus::Registered | RegisterStatus::AlreadyRegistered
+                    )
+                {
+                    let lag_secs = bedrock_lib::wall_ms().saturating_sub(oldest) as f64 / 1000.0;
+                    metrics.record_queryable_lag("l0", outcome, lag_secs);
+                }
             }
+
+            return Ok(Some(FlushOutcome {
+                start_seq,
+                end_seq,
+                files_written,
+                bytes_written: total_bytes,
+                status,
+                catalog_watermark: response.watermark,
+                truncated_to,
+            }));
         }
 
-        Ok(Some(FlushOutcome {
-            start_seq,
-            end_seq,
-            files_written,
-            bytes_written: total_bytes,
-            status,
-            catalog_watermark: response.watermark,
-            truncated_to,
-        }))
+        Err(Status::aborted(
+            "analytics flush overlap reconciliation exceeded retry limit",
+        ))
     }
 }

@@ -27,6 +27,8 @@ use crate::repair::CONFIRMED;
 const STRIPES: usize = 64;
 /// Maximum entries returned by one `Log` or `Repair` page.
 pub const MAX_LIMIT: u32 = 1000;
+/// Maximum encoded bytes returned by one `Log` or `Repair` page (always emits at least 1 item).
+pub const MAX_PAGE_BYTES: usize = 16 * 1024 * 1024;
 
 const HELD: &[u8] = b"m/held";
 const SEALED: &[u8] = b"m/sealed";
@@ -264,6 +266,7 @@ pub struct Store {
     marks: RwLock<Marks>,
     confirmed: RwLock<Option<Confirmed>>,
     dirty: Mutex<BTreeSet<(String, String)>>,
+    max_page_bytes: usize,
 }
 
 impl Store {
@@ -274,7 +277,14 @@ impl Store {
             marks: RwLock::default(),
             confirmed: RwLock::default(),
             dirty: Mutex::default(),
+            max_page_bytes: MAX_PAGE_BYTES,
         }
+    }
+
+    /// Overrides the encoded-byte page budget used by `log` and `records`.
+    pub fn with_max_page_bytes(mut self, max_page_bytes: usize) -> Self {
+        self.max_page_bytes = max_page_bytes;
+        self
     }
 
     pub fn health(&self) -> StorageResult<()> {
@@ -656,15 +666,21 @@ impl Store {
         let limit = limit.clamp(1, MAX_LIMIT) as usize;
         let range = key.log_range(start, record.end_seq);
         let mut entries = Vec::new();
+        let mut page_bytes = 0usize;
         let mut more = false;
         for item in self.engine.scan(&range)? {
             let (_, bytes) = item?;
-            if entries.len() >= limit {
+            let entry = pb::WalEntry::decode(bytes.as_slice())
+                .map_err(|e| corrupt(format!("WAL entry decode: {e}")))?;
+            let entry_bytes = entry.encoded_len();
+            if !entries.is_empty()
+                && (entries.len() >= limit
+                    || page_bytes.saturating_add(entry_bytes) > self.max_page_bytes)
+            {
                 more = true;
                 break;
             }
-            let entry = pb::WalEntry::decode(bytes.as_slice())
-                .map_err(|e| corrupt(format!("WAL entry decode: {e}")))?;
+            page_bytes = page_bytes.saturating_add(entry_bytes);
             entries.push(entry);
         }
         Ok((entries, more))
@@ -744,13 +760,19 @@ impl Store {
         };
         let limit = limit.clamp(1, MAX_LIMIT) as usize;
         let mut records = Vec::new();
+        let mut page_bytes = 0usize;
         let mut more = false;
         for item in self.engine.scan(&scan_range)? {
             let (key, value) = item?;
-            if records.len() >= limit {
+            let rec_bytes = key.len().saturating_add(value.len());
+            if !records.is_empty()
+                && (records.len() >= limit
+                    || page_bytes.saturating_add(rec_bytes) > self.max_page_bytes)
+            {
                 more = true;
                 break;
             }
+            page_bytes = page_bytes.saturating_add(rec_bytes);
             records.push(pb::RepairRecord { key, value });
         }
         Ok((records, more))

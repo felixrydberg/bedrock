@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bedrock_lib::actors::{Regions, Topology};
-use bedrock_lib::analytics::{AnalyticsDataset, AnalyticsMetrics, RowBatch, pb, source_id};
+use bedrock_lib::analytics::{AnalyticsDataset, AnalyticsMetrics, RowBatch, pb};
 use bedrock_lib::client::Client;
 use bedrock_lib::crypto::CryptoConfig;
 use bedrock_lib::crypto::analytics::AnalyticsKeyResolver;
@@ -85,6 +85,22 @@ impl fmt::Debug for AnalyticsConfig {
             .field("shard_index", &self.shard_index)
             .finish()
     }
+}
+
+/// Builds a DC-scoped WAL `source_id` (`{region}:{dc}:{shard_index}`) so multiple DCs in one
+/// region never collide on the same catalog watermark.
+pub fn dc_source_id(region: &str, dc: &str, shard_index: u32) -> Result<String, ConfigError> {
+    if region.is_empty() || region.contains(':') {
+        return Err(ConfigError(
+            "location.region must be non-empty and must not contain ':'".into(),
+        ));
+    }
+    if dc.is_empty() || dc.contains(':') {
+        return Err(ConfigError(
+            "location.dc must be non-empty and must not contain ':'".into(),
+        ));
+    }
+    Ok(format!("{region}:{dc}:{shard_index}"))
 }
 
 /// Runs the `bedrock-analytics` node until Ctrl-C or SIGTERM.
@@ -198,7 +214,7 @@ pub async fn run(config: impl Into<AnalyticsConfig>) -> Result<(), ConfigError> 
         0,
     ));
 
-    let local_source = source_id(&node.location.region, shard_index);
+    let local_source = dc_source_id(&node.location.region, &node.location.dc, shard_index)?;
     let router = Arc::new(RuntimeIngestRouter {
         client: client.clone(),
         repair_cells: repair_cells.clone(),
@@ -490,77 +506,95 @@ async fn flush_loop(
         last_flush.retain(|k, _| dirty_set.contains(k));
         let now = bedrock_lib::monotonic_now();
         for (dataset_id, src_id) in dirty {
-            // Only the designated leader replica (`slots[0]`) uploads to avoid duplicate S3 PUTs.
-            let Ok(slots) = resolve_slots(&cells, &region, &dc, &dataset_id).await else {
-                continue;
-            };
-            if slots[0].cell != cell || slots[0].host != node {
-                continue;
-            }
-            let elapsed = last_flush
-                .get(&(dataset_id.clone(), src_id.clone()))
-                .map_or(policy.quiet_interval, |t| now.duration_since(*t));
-            let Ok(key) = SlotKey::new(&dataset_id, &src_id) else {
-                continue;
-            };
-            let read_store = store.clone();
-            let Ok(Ok((record, entries, _))) =
-                serve::blocking(move || read_store.committed_entries(&key, store::MAX_LIMIT)).await
-            else {
-                continue;
-            };
-            // Ensure NOOP-only dirty slots still count as non-empty and flush after `quiet_interval`.
-            let buffered_bytes: u64 = entries
-                .iter()
-                .map(|e| (e.encoded_len() as u64).max(1))
-                .sum();
-            if !policy.should_flush(buffered_bytes, elapsed, 0.0) {
-                continue;
-            }
-            let Ok((Some(dataset), _)) =
-                bedrock_lib::analytics::dataset::read(&client, &dataset_id, 0).await
-            else {
-                continue;
-            };
-            let Ok(sharding) = dataset.sharding() else {
-                continue;
-            };
-            let Ok(topology) = cells.lookup().topology(&region, 0).await else {
-                continue;
-            };
-            let regions: Regions = [(region.clone(), (*topology).clone())].into();
-            match flusher
-                .flush_entries_with_catalog(
-                    &dataset_id,
-                    &dataset,
-                    &src_id,
-                    record.flushed,
-                    record.committed,
-                    &entries,
-                    |month| {
-                        Arc::new(ActorCatalogClient::new(
-                            client.clone(),
-                            &dataset_id,
-                            sharding,
-                            month.map(str::to_owned),
-                            regions,
-                        )) as Arc<dyn flusher::CatalogClient>
-                    },
-                    &slots,
-                )
-                .await
-            {
-                Ok(Some(out))
-                    if matches!(
-                        out.status,
-                        RegisterStatus::Registered | RegisterStatus::AlreadyRegistered
-                    ) =>
-                {
-                    last_flush.insert((dataset_id, src_id), bedrock_lib::monotonic_now());
+            let mut draining = false;
+            loop {
+                // Only the designated leader replica (`slots[0]`) uploads to avoid duplicate S3 PUTs.
+                let Ok(slots) = resolve_slots(&cells, &region, &dc, &dataset_id).await else {
+                    break;
+                };
+                if slots[0].cell != cell || slots[0].host != node {
+                    break;
                 }
-                Ok(Some(_)) | Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(%error, %dataset_id, %src_id, "analytics flush failed");
+                let elapsed = last_flush
+                    .get(&(dataset_id.clone(), src_id.clone()))
+                    .map_or(policy.quiet_interval, |t| now.duration_since(*t));
+                let Ok(key) = SlotKey::new(&dataset_id, &src_id) else {
+                    break;
+                };
+                let read_store = store.clone();
+                let Ok(Ok((record, entries, more))) =
+                    serve::blocking(move || read_store.committed_entries(&key, store::MAX_LIMIT))
+                        .await
+                else {
+                    break;
+                };
+                // Ensure NOOP-only dirty slots still count as non-empty and flush after `quiet_interval`.
+                let buffered_bytes: u64 = entries
+                    .iter()
+                    .map(|e| (e.encoded_len() as u64).max(1))
+                    .sum();
+                if !draining && !policy.should_flush(buffered_bytes, elapsed, 0.0) {
+                    break;
+                }
+                let Ok((Some(dataset), _)) =
+                    bedrock_lib::analytics::dataset::read(&client, &dataset_id, 0).await
+                else {
+                    break;
+                };
+                let Ok(sharding) = dataset.sharding() else {
+                    break;
+                };
+                let Ok(topology) = cells.lookup().topology(&region, 0).await else {
+                    break;
+                };
+                let regions: Regions = [(region.clone(), (*topology).clone())].into();
+                match flusher
+                    .flush_entries_with_catalog(
+                        &dataset_id,
+                        &dataset,
+                        &src_id,
+                        record.flushed,
+                        record.committed,
+                        &entries,
+                        |month| {
+                            Arc::new(ActorCatalogClient::new(
+                                client.clone(),
+                                &dataset_id,
+                                sharding,
+                                month.map(str::to_owned),
+                                regions,
+                            )) as Arc<dyn flusher::CatalogClient>
+                        },
+                        &slots,
+                    )
+                    .await
+                {
+                    Ok(Some(out))
+                        if matches!(
+                            out.status,
+                            RegisterStatus::Registered | RegisterStatus::AlreadyRegistered
+                        ) =>
+                    {
+                        last_flush.insert(
+                            (dataset_id.clone(), src_id.clone()),
+                            bedrock_lib::monotonic_now(),
+                        );
+                        // Keep draining immediately while more committed pages or later-month
+                        // entries remain and this flush actually advanced slot truncation.
+                        let split_prefix =
+                            entries.last().is_some_and(|last| out.end_seq < last.seq);
+                        if (more || split_prefix) && out.truncated_to.is_some() {
+                            draining = true;
+                            tokio::task::yield_now().await;
+                            continue;
+                        }
+                        break;
+                    }
+                    Ok(Some(_)) | Ok(None) => break,
+                    Err(error) => {
+                        tracing::warn!(%error, %dataset_id, %src_id, "analytics flush failed");
+                        break;
+                    }
                 }
             }
         }
@@ -699,19 +733,35 @@ impl IngestRouter for RuntimeIngestRouter {
             writer
         };
 
-        match writer
-            .append_batch_at(batch, committed_at_ms, min_revision)
-            .await
-        {
-            Ok(seq) => Ok(IngestOutcome::Committed {
-                seq,
-                source_id: self.source_id.clone(),
-            }),
-            Err(err) => {
-                // Evict wedged writer so the next request re-resolves slots and re-claims.
-                *guard = None;
-                Err(err)
+        // Evict the cached writer if this future is dropped/cancelled mid-append so the next
+        // request re-claims a new epoch instead of reusing `(seq, epoch)`.
+        struct EvictOnDrop<'a, 'g> {
+            guard: &'a mut tokio::sync::MutexGuard<'g, Option<CachedWriter>>,
+            disarm: bool,
+        }
+        impl Drop for EvictOnDrop<'_, '_> {
+            fn drop(&mut self) {
+                if !self.disarm {
+                    **self.guard = None;
+                }
             }
+        }
+        let mut evict_guard = EvictOnDrop {
+            guard: &mut guard,
+            disarm: false,
+        };
+        let result = writer
+            .append_batch_at(batch, committed_at_ms, min_revision)
+            .await;
+        match result {
+            Ok(seq) => {
+                evict_guard.disarm = true;
+                Ok(IngestOutcome::Committed {
+                    seq,
+                    source_id: self.source_id.clone(),
+                })
+            }
+            Err(err) => Err(err),
         }
     }
 }

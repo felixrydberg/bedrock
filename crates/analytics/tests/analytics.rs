@@ -1909,3 +1909,466 @@ async fn quorum_log_gap_steps_back_across_multiple_diverging_entries() {
     assert_eq!(entries.len(), 3);
     assert!(entries.iter().all(|e| e.epoch == epoch));
 }
+
+// --- CodeRabbit Major review regression tests ---
+
+#[tokio::test]
+async fn cancelled_append_future_resets_claimed_and_forces_new_epoch() {
+    let s0 = make_store();
+    let s1 = make_store();
+    let s2 = make_store();
+    let key = SlotKey::new(DATASET, SOURCE).unwrap();
+
+    struct CancelAfterSlot0 {
+        inner: InMemoryCluster,
+        notify_slot0_written: Arc<tokio::sync::Notify>,
+        hang_slot1: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl SlotClient for CancelAfterSlot0 {
+        async fn reserve(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::ReserveRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            self.inner.reserve(slot, req).await
+        }
+        async fn claim(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::ClaimRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            self.inner.claim(slot, req).await
+        }
+        async fn append(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::AppendRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            if slot.host == "slot-1" && self.hang_slot1.load(std::sync::atomic::Ordering::SeqCst) {
+                self.notify_slot0_written.notify_waiters();
+                std::future::pending::<()>().await;
+            }
+            self.inner.append(slot, req).await
+        }
+        async fn log(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::LogRequest,
+        ) -> Result<pb::LogReply, Status> {
+            SlotClient::log(&self.inner, slot, req).await
+        }
+        async fn truncate(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::TruncateRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            self.inner.truncate(slot, req).await
+        }
+    }
+
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let hang = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let client = Arc::new(CancelAfterSlot0 {
+        inner: InMemoryCluster::new([s0.clone(), s1, s2]),
+        notify_slot0_written: notify.clone(),
+        hang_slot1: hang.clone(),
+    });
+    let writer = Arc::new(QuorumWriter::new(
+        DATASET,
+        TENANT,
+        SOURCE,
+        leader("slot-0"),
+        slot_endpoints(),
+        client,
+        Arc::new(StubCatalog::new(0)),
+        make_resolver(REGION).await,
+        0,
+    ));
+    let epoch1 = writer.claim_leadership().await.unwrap(); // NOOP at seq=1
+
+    // Hang slot-1 AFTER slot-0 persists seq=2, then cancel/drop the append future!
+    hang.store(true, std::sync::atomic::Ordering::SeqCst);
+    let batch_a = event_batch(1_700_000_000_000_000_000, "batch-a", 100);
+    let notified = notify.notified();
+    tokio::select! {
+        _ = writer.append_batch(&batch_a, 100) => panic!("append should have been cancelled"),
+        _ = notified => {}
+    }
+    hang.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // slot-0 persisted seq=2 in epoch1; writer MUST have cleared `claimed` on drop.
+    assert!(!writer.snapshot().await.claimed);
+    assert_eq!(s0.read_slot(&key).unwrap().end_seq, 2);
+
+    // Next append MUST fail until re-claim.
+    let batch_b = event_batch(1_700_000_000_000_001_000, "batch-b", 200);
+    assert_eq!(
+        writer.append_batch(&batch_b, 200).await.unwrap_err().code(),
+        Code::FailedPrecondition
+    );
+
+    // Re-claiming MUST pick a strictly newer epoch so (seq=2, epoch1) is never reused.
+    let epoch2 = writer.claim_leadership().await.unwrap();
+    assert!(epoch2 > epoch1);
+    let seq_b = writer.append_batch(&batch_b, 200).await.unwrap();
+    assert!(seq_b > 2);
+}
+
+#[tokio::test]
+async fn flusher_reconciles_overlap_by_truncating_and_retrying_suffix() {
+    let s0 = make_store();
+    let s1 = make_store();
+    let s2 = make_store();
+    let cluster = Arc::new(InMemoryCluster::new([s0.clone(), s1, s2]));
+    let keys = make_resolver(REGION).await;
+
+    struct OverlapOnceCatalog {
+        calls: Mutex<Vec<(u64, u64)>>,
+    }
+    #[async_trait]
+    impl CatalogClient for OverlapOnceCatalog {
+        async fn get_watermark(&self, _source_id: &str) -> Result<u64, Status> {
+            Ok(0)
+        }
+        async fn register_file(
+            &self,
+            req: pb::RegisterFileRequest,
+        ) -> Result<pb::RegisterFileResponse, Status> {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push((req.start_seq, req.end_seq));
+            if calls.len() == 1 {
+                // Simulate lost reply for seq 1..=2: catalog reports Overlap with watermark=2.
+                Ok(pb::RegisterFileResponse {
+                    status: RegisterStatus::Overlap as i32,
+                    watermark: 2,
+                })
+            } else {
+                Ok(pb::RegisterFileResponse {
+                    status: RegisterStatus::Registered as i32,
+                    watermark: req.end_seq,
+                })
+            }
+        }
+    }
+
+    let catalog = Arc::new(OverlapOnceCatalog {
+        calls: Mutex::new(Vec::new()),
+    });
+    let writer = QuorumWriter::new(
+        DATASET,
+        TENANT,
+        SOURCE,
+        leader("slot-0"),
+        slot_endpoints(),
+        cluster.clone(),
+        catalog.clone(),
+        keys.clone(),
+        0,
+    );
+    writer.claim_leadership().await.unwrap(); // seq=1 NOOP
+    writer
+        .append_batch(&event_batch(1_700_000_000_000_000_000, "e2", 100), 100)
+        .await
+        .unwrap(); // seq=2
+    writer
+        .append_batch(&event_batch(1_700_000_000_000_001_000, "e3", 200), 200)
+        .await
+        .unwrap(); // seq=3
+
+    let key = SlotKey::new(DATASET, SOURCE).unwrap();
+    let entries = s0.committed_entries(&key, 100).unwrap().1;
+    let flusher = Flusher::new(Arc::new(MemoryParquetStore::new()), keys, cluster, None, 0);
+    let dataset = sample_dataset(REGION, true, DatasetState::Active);
+
+    let out = flusher
+        .flush_entries(
+            DATASET,
+            &dataset,
+            SOURCE,
+            0,
+            3,
+            &entries,
+            catalog.as_ref(),
+            &slot_endpoints(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out.status, RegisterStatus::Registered);
+    assert_eq!(out.start_seq, 3);
+    assert_eq!(out.end_seq, 3);
+    assert_eq!(out.truncated_to, Some(3));
+    assert_eq!(s0.read_slot(&key).unwrap().flushed, 3);
+    assert_eq!(*catalog.calls.lock().unwrap(), vec![(1, 3), (3, 3)]);
+}
+
+#[tokio::test]
+async fn monthly_rejects_multi_month_ingest_and_splits_combined_batches_on_flush() {
+    use pb::analytics_ingest_server::AnalyticsIngest;
+
+    let nov_ns = 1_701_388_799_000_000_000i64; // 2023-11-30T23:59:59Z
+    let dec_ns = 1_701_388_801_000_000_000i64; // 2023-12-01T00:00:01Z
+    let mut monthly = sample_dataset(REGION, true, DatasetState::Active);
+    monthly.catalog_sharding = CatalogSharding::Monthly as i32;
+
+    // 1. Ingest rejects a single batch spanning Nov and Dec before touching WAL.
+    let router = Arc::new(CountingRouter {
+        calls: Mutex::new(0),
+    });
+    let svc = IngestService::new(
+        REGION,
+        Arc::new(StubDatasetReader {
+            dataset: Some(monthly.clone()),
+        }),
+        router.clone(),
+        None,
+    );
+    let spanning = RowBatch::Events(vec![
+        EventRow {
+            timestamp_ns: nov_ns,
+            committed_at_ms: 0,
+            event_name: "nov".into(),
+            index_key: None,
+            value: None,
+            attributes_json: None,
+        },
+        EventRow {
+            timestamp_ns: dec_ns,
+            committed_at_ms: 0,
+            event_name: "dec".into(),
+            index_key: None,
+            value: None,
+            attributes_json: None,
+        },
+    ]);
+    let err = svc
+        .ingest(Request::new(pb::IngestRequest {
+            dataset_id: DATASET.into(),
+            table: pb::TableKind::Events as i32,
+            rows: Some(spanning.to_proto()),
+            min_revision: 0,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert_eq!(*router.calls.lock().unwrap(), 0, "WAL must not be touched");
+
+    // 2. Flusher splits separate single-month batches (Nov then Dec) cleanly at month boundary.
+    let s0 = make_store();
+    let s1 = make_store();
+    let s2 = make_store();
+    let cluster = Arc::new(InMemoryCluster::new([s0.clone(), s1, s2]));
+    let catalog = Arc::new(StubCatalog::new(0));
+    let keys = make_resolver(REGION).await;
+    let writer = QuorumWriter::new(
+        DATASET,
+        TENANT,
+        SOURCE,
+        leader("slot-0"),
+        slot_endpoints(),
+        cluster.clone(),
+        catalog.clone(),
+        keys.clone(),
+        0,
+    );
+    writer.claim_leadership().await.unwrap(); // seq=1 NOOP
+    writer
+        .append_batch(&event_batch(nov_ns, "nov-only", 100), 100)
+        .await
+        .unwrap(); // seq=2
+    writer
+        .append_batch(&event_batch(dec_ns, "dec-only", 200), 200)
+        .await
+        .unwrap(); // seq=3
+
+    let key = SlotKey::new(DATASET, SOURCE).unwrap();
+    let entries = s0.committed_entries(&key, 100).unwrap().1;
+    let flusher = Flusher::new(Arc::new(MemoryParquetStore::new()), keys, cluster, None, 0);
+
+    let out1 = flusher
+        .flush_entries(
+            DATASET,
+            &monthly,
+            SOURCE,
+            0,
+            3,
+            &entries,
+            catalog.as_ref(),
+            &slot_endpoints(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((out1.start_seq, out1.end_seq), (1, 2));
+    assert_eq!(out1.truncated_to, Some(2));
+
+    let out2 = flusher
+        .flush_entries(
+            DATASET,
+            &monthly,
+            SOURCE,
+            2,
+            3,
+            &entries,
+            catalog.as_ref(),
+            &slot_endpoints(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((out2.start_seq, out2.end_seq), (3, 3));
+    assert_eq!(out2.truncated_to, Some(3));
+}
+
+#[test]
+fn dc_source_id_distinguishes_dcs_and_rejects_invalid() {
+    let a = bedrock_analytics::dc_source_id("eu", "arn1", 0).unwrap();
+    let b = bedrock_analytics::dc_source_id("eu", "fra1", 0).unwrap();
+    assert_ne!(a, b);
+    assert_eq!(a, "eu:arn1:0");
+    assert_eq!(b, "eu:fra1:0");
+    assert!(bedrock_analytics::dc_source_id("eu", "", 0).is_err());
+    assert!(bedrock_analytics::dc_source_id("eu:1", "arn1", 0).is_err());
+    assert!(bedrock_analytics::dc_source_id("", "arn1", 0).is_err());
+}
+
+#[test]
+fn store_log_and_records_enforce_encoded_byte_budget_with_single_item_progress() {
+    let key = SlotKey::new(DATASET, SOURCE).unwrap();
+    // Tiny byte budget forces pagination while guaranteeing at least 1 item per page.
+    let store = Store::new(Arc::new(MemoryEngine::new("analytics"))).with_max_page_bytes(32);
+    store.reserve(&key, 1).unwrap();
+    store.claim(&key, &leader("slot-0"), 1).unwrap();
+    let entries: Vec<pb::WalEntry> = (1..=4)
+        .map(|seq| pb::WalEntry {
+            seq,
+            epoch: 1,
+            committed_at_ms: 100 + seq,
+            kind: pb::wal_entry::Kind::Data as i32,
+            ciphertext: vec![seq as u8; 24].into(),
+            key_version: 1,
+        })
+        .collect();
+    store
+        .append(
+            &key,
+            &pb::AppendRequest {
+                dataset_id: DATASET.into(),
+                source_id: SOURCE.into(),
+                leader: Some(leader("slot-0")),
+                epoch: 1,
+                prev_seq: 0,
+                prev_epoch: 0,
+                entries,
+                commit_seq: 4,
+            },
+        )
+        .unwrap();
+
+    // `log` returns 1 entry with `more = true` even though limit is 100.
+    let (_, page, more) = store.log(&key, &leader("slot-0"), 1, 1, 100).unwrap();
+    assert_eq!(page.len(), 1);
+    assert!(more, "log must stop when encoded-byte budget is exceeded");
+
+    // `records` likewise emits 1 record with `more = true` and advances cleanly.
+    let (recs, rmore) = store.records(0, 0, &[], 100).unwrap();
+    assert_eq!(recs.len(), 1);
+    assert!(
+        rmore,
+        "records must stop when encoded-byte budget is exceeded"
+    );
+}
+
+#[tokio::test]
+async fn quorum_catches_up_lagging_slot_after_history_eviction_via_durable_log() {
+    let key = SlotKey::new(DATASET, SOURCE).unwrap();
+    let s0 = make_store();
+    let s1 = make_store();
+    let s2 = make_store();
+
+    struct CountingLogClient {
+        inner: InMemoryCluster,
+        log_calls: Arc<Mutex<Vec<(String, u64)>>>,
+    }
+    #[async_trait]
+    impl SlotClient for CountingLogClient {
+        async fn reserve(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::ReserveRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            self.inner.reserve(slot, req).await
+        }
+        async fn claim(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::ClaimRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            self.inner.claim(slot, req).await
+        }
+        async fn append(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::AppendRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            self.inner.append(slot, req).await
+        }
+        async fn log(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::LogRequest,
+        ) -> Result<pb::LogReply, Status> {
+            self.log_calls
+                .lock()
+                .unwrap()
+                .push((slot.host.clone(), req.from_seq));
+            SlotClient::log(&self.inner, slot, req).await
+        }
+        async fn truncate(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::TruncateRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            self.inner.truncate(slot, req).await
+        }
+    }
+
+    let log_calls = Arc::new(Mutex::new(Vec::new()));
+    let client = Arc::new(CountingLogClient {
+        inner: InMemoryCluster::new([s0.clone(), s1, s2.clone()]),
+        log_calls: log_calls.clone(),
+    });
+    let writer = QuorumWriter::new(
+        DATASET,
+        TENANT,
+        SOURCE,
+        leader("slot-0"),
+        slot_endpoints(),
+        client.clone(),
+        Arc::new(StubCatalog::new(0)),
+        make_resolver(REGION).await,
+        0,
+    );
+    let epoch = writer.claim_leadership().await.unwrap(); // NOOP at seq=1 on all 3 slots.
+
+    // Take slot-2 offline while appending seq=2 and seq=3, then evict seq <= 3 from in-memory history.
+    client.inner.set_offline("slot-2", true);
+    writer.append_noop().await.unwrap(); // seq=2
+    writer.append_noop().await.unwrap(); // seq=3
+    writer.trim_history(4).await;
+    log_calls.lock().unwrap().clear();
+
+    // Bring slot-2 back online and append seq=4: leader must reload evicted seq 2..=3 via SlotClient::log!
+    client.inner.set_offline("slot-2", false);
+    writer.append_noop().await.unwrap(); // seq=4
+
+    let fetches = log_calls.lock().unwrap().clone();
+    assert!(
+        fetches.iter().any(|(_, from)| *from == 2),
+        "leader must fetch evicted seq 2..=3 via durable SlotClient::log; got {fetches:?}"
+    );
+    let s2_entries = s2.log(&key, &leader("slot-0"), epoch, 1, 10).unwrap().1;
+    assert_eq!(s2_entries.len(), 4, "slot-2 must catch up seq 2..=4");
+}

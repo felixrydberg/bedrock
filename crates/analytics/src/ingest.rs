@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bedrock_lib::analytics::dataset::{self, check_ingest_region};
-use bedrock_lib::analytics::{AnalyticsDataset, AnalyticsMetrics, RowBatch, TableKind, pb};
+use bedrock_lib::analytics::{
+    AnalyticsDataset, AnalyticsMetrics, CatalogSharding, RowBatch, TableKind, month_partition, pb,
+};
 use bedrock_lib::client::Client;
 use bedrock_lib::datasets::capabilities::{ANALYTICS, COMPUTE, GATEWAY};
 use bedrock_lib::transport::Caller;
@@ -135,6 +137,21 @@ impl pb::analytics_ingest_server::AnalyticsIngest for IngestService {
         }
 
         let batch = RowBatch::from_proto(rows_proto)?;
+        // Reject multi-month batches on monthly-sharded datasets BEFORE touching WAL so the
+        // flusher never deadlocks on an unflushable single entry.
+        if dataset.sharding()? == CatalogSharding::Monthly {
+            let stats = batch.stats();
+            if stats.row_count > 0
+                && month_partition(stats.min_ts_ns) != month_partition(stats.max_ts_ns)
+            {
+                if let Some(metrics) = &self.metrics {
+                    metrics.record_ingest("wal", "denied", started.elapsed().as_secs_f64());
+                }
+                return Err(Status::invalid_argument(
+                    "batch spans multiple calendar months on a monthly-sharded dataset",
+                ));
+            }
+        }
         let committed_at_ms = bedrock_lib::wall_ms();
         let result = self
             .router
