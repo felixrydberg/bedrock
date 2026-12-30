@@ -1129,7 +1129,17 @@ fn kek_and_dek_rotation_preserve_reads_and_upgrade_writes() {
                 assert_eq!(host1.evict_tenant_region("tenant-rot", "eu").await, 1);
 
                 // KEK rotation re-wraps DEKs without rewriting any Volume data.
-                let before_kek_rotate = volumes.snapshot_all();
+                // Only the values, from any slot: the evicted actor's release may still be reaching the slots.
+                let values = || -> BTreeSet<_> {
+                    let slots = volumes.snapshot_all().into_iter().flatten();
+                    slots
+                        .filter(|(k, _)| {
+                            prefix_len(k).is_some_and(|len| k[len..].starts_with(b"data/"))
+                        })
+                        .collect()
+                };
+                let before_kek_rotate = values();
+                assert!(!before_kek_rotate.is_empty());
                 let rotate_providers = RegionKeyProviders::new()
                     .with_region("eu", sim.clone() as Arc<dyn KeyProvider>);
                 let rotated_kek = manager
@@ -1138,7 +1148,7 @@ fn kek_and_dek_rotation_preserve_reads_and_upgrade_writes() {
                     .unwrap();
                 assert_eq!(rotated_kek.active_version, 1);
                 assert_eq!(rotated_kek.versions[0].kek_ref, kek2.as_str());
-                assert_eq!(volumes.snapshot_all(), before_kek_rotate);
+                assert_eq!(values(), before_kek_rotate);
                 sim.destroy_kek(&kek1);
 
                 let rust2 = Arc::new(RustExecutor::new([(

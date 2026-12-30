@@ -242,9 +242,12 @@ identifiers under `r/`) remain plaintext and are not concealed by storage encryp
 
 **Explicit RAM boundary:** While an actor or Worker runs, the unwrapped DEK and plaintext data live in `bedrock-compute`
 RAM (analytics plaintext handling during WAL flush or queries awaits `bedrock-analytics`). They are zeroized on
-eviction and never written to disk, logs, or metrics. Protecting live RAM from a compromised root operator requires
-Confidential VMs (AMD SEV-SNP or Intel TDX) with attested KMS unwrap; that deployment upgrade keeps the on-disk and S3
-format unchanged.
+eviction, and Bedrock itself never writes them to disk, logs, or metrics, nor the secrets while it injects them into a
+Worker. That does not cover what Worker code prints: code can log an `env` secret, and workerd's stdout and stderr go to
+a plaintext `log` file in the process's directory under `[workerd] dir`, which is removed when the process stops. The
+end of that file can also reach the host's own log when a process dies. Treat both as able to hold secrets. Protecting
+live RAM from a compromised root operator requires Confidential VMs (AMD SEV-SNP or Intel TDX) with attested KMS unwrap;
+that deployment upgrade keeps the on-disk and S3 format unchanged.
 
 ### Upgrading from a build without encryption
 
@@ -255,7 +258,42 @@ no in-place migration and no plaintext fallback.
 Reset alpha actor storage before starting this build, which deletes all actor data (KV, D1, Durable Objects, Queues, Cron
 and Workflows): start the cluster anew, with an empty `data_dir` on every node, API and relays included, and an empty S3
 bucket. Emptying only the volume nodes is not enough: relays still assign them their ranges, so they count as having lost
-data and do not vote. For the local stack, run `docker compose -f deploy/local/compose.yml down -v`.
+data and do not vote. For the local stack, run `docker compose -f deploy/local/compose.yml down -v`; its start script
+does the steps below.
+
+After the reset and before the first start, give every `bedrock-compute` a KMS for its own region, or it does not start.
+The table is named for the Bedrock region in the node's `location.region`:
+
+```toml
+# OpenBao Transit
+[crypto.openbao.eu]
+addr = "https://openbao.eu.internal:8200"
+mount = "transit"
+token_file = "/run/bedrock/openbao-token"
+tls_ca_file = "/etc/bedrock/openbao-ca.crt"
+
+# or AWS KMS
+[crypto.aws_kms.eu]
+aws_region = "eu-central-1"   # when AWS names the region differently
+access_key_id = "..."
+secret_access_key = "..."
+```
+
+The write API creates the tenant keys, so every `bedrock-api` needs a `control_token`, its cell's `relays` and a
+`crypto` table for each region it creates keys in; it does not start with a `control_token` and without the other two,
+or without `[tls]`.
+
+Once the cluster runs, and before a tenant's actors wake, create a key for each tenant in each region it uses: an actor
+whose tenant has no key does not start. The KEK must exist already; for OpenBao, create it as below. Its region must be
+the one in the path; an AWS ARN may name that region's `aws_region` instead. Send the request to the leader: another
+voter answers 503, with the leader's address in the `bedrock-leader` header when `raft.writes` lists it. Repeating it is
+safe.
+
+```sh
+curl --cacert ca.crt -X POST -H "authorization: Bearer $CONTROL_TOKEN" -H 'content-type: application/json' \
+  -d '{"kek_ref":"openbao://eu/transit/bedrock-kek"}' \
+  "https://$WRITE_API/control/tenants/$TENANT_ID/keys/eu"
+```
 
 ### Compute hosts: core dumps
 
@@ -307,6 +345,10 @@ path "transit/rewrap/bedrock-kek" {
 }
 ```
 
+An OpenBao 403 is an outage to Bedrock, not a revocation: an expired token and a missing policy look alike. Requests
+that need an unwrap fail as unavailable until the token or policy is repaired, and awake actors keep the keys they hold.
+Only the tenant's key record revokes a tenant (see below).
+
 Rotate the KEK in place with:
 
 ```sh
@@ -345,13 +387,16 @@ Revoking or disabling the key causes future AWS KMS unwrap requests to return `D
 unwrap. Cached DEKs or derived subkeys can still serve access without calling KMS, so disabling the key stops access at
 the next required unwrap (such as a cold wake or after DEK cache expiry). Disabling an AWS KMS key alone does not
 immediately evict already-awake actors or live Worker sandboxes; to stop already-awake actors, revoke the tenant key
-record in Quicksilver via `POST /control/tenants/{tenant_id}/keys/{region}/revoke`. Within the revocation poll interval
-(default 250 ms), Compute evicts the tenant's derived subkeys and cached SQLite pages and stops awake actors from
-accepting new events; a request already running inside an actor fails on its next encrypt/decrypt operation and drains
-to completion before the actor stops. Cold Worker loads and new secret publishes for a revoked tenant are refused;
-already-loaded Worker sandboxes retain their injected `env` until restarted or evicted. `bedrock-kv`'s in-memory cell
-value cache can continue serving previously cached values until its cache TTL (60 s) expires, while cache misses and
-writes fail immediately at the KV actor.
+record in Quicksilver via `POST /control/tenants/{tenant_id}/keys/{region}/revoke`. Compute polls that record every
+250 ms, also for actors that finish their events while the host shuts down. The first poll that reads the revocation evicts
+the tenant's derived subkeys and cached SQLite pages and stops awake actors from accepting new events. There is no fixed
+deadline: a poll that fails, or reads a replica that is behind, evicts nothing, and the next one tries again. A request
+already running inside an actor fails on its next encrypt/decrypt operation and drains to completion before the actor
+stops. New secret publishes for a revoked tenant are refused, and so are cold loads of Workers that have secrets. A
+Worker without secrets (`secrets_version` 0) needs no key, so its load does not check the revocation and it still
+starts; already-loaded Worker sandboxes retain their injected `env` until restarted or evicted. `bedrock-kv`'s in-memory
+cell value cache can continue serving previously cached values until its cache TTL (60 s) expires, while cache misses
+and writes fail immediately at the KV actor.
 
 ### Encryption metrics
 

@@ -538,7 +538,7 @@ pub fn crypto_error_to_runtime(err: CryptoError) -> Error {
 pub fn crypto_error_to_volume(err: CryptoError) -> volume::Error {
     match err {
         CryptoError::Corruption(detail) => volume::Error::Rpc(Status::data_loss(detail)),
-        CryptoError::Unavailable(detail) => volume::Error::Unavailable(detail),
+        CryptoError::Unavailable(detail) => volume::Error::NoKey(detail),
         CryptoError::Revoked { .. } | CryptoError::RegionDenied { .. } => {
             volume::Error::Rpc(Status::permission_denied(err.to_string()))
         }

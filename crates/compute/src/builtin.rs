@@ -486,7 +486,7 @@ impl Kv {
                     valid_key(key).map_err(|_| Status::data_loss("invalid stored customer key"))?;
                     let raw = match self.decrypt_row(key, bytes).await {
                         Ok(raw) => raw,
-                        Err(Failure::Volume(volume::Error::Unavailable(_))) => {
+                        Err(Failure::Volume(volume::Error::NoKey(_))) => {
                             self.cleanup[index] = entry.key.clone();
                             return Ok(changes);
                         }
@@ -505,7 +505,7 @@ impl Kv {
                 } else {
                     let raw = match self.decrypt_meta(&entry.key, bytes).await {
                         Ok(raw) => raw,
-                        Err(Failure::Volume(volume::Error::Unavailable(_))) => {
+                        Err(Failure::Volume(volume::Error::NoKey(_))) => {
                             self.cleanup[index] = entry.key.clone();
                             return Ok(changes);
                         }

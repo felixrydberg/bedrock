@@ -251,10 +251,11 @@ pub fn map_openbao_status(status: u16, body: &str) -> CryptoError {
     let summary = summarize_error_body(body);
     let lower = summary.to_ascii_lowercase();
     match status {
-        403 => CryptoError::Revoked {
-            tenant: "openbao".into(),
-            region: "unknown".into(),
-        },
+        // An expired token and a policy denial look alike here, and neither is about one tenant: only the tenant's key
+        // record revokes its key.
+        403 => CryptoError::Unavailable(format!(
+            "openbao denied the request; check the node's token and policy: {summary}"
+        )),
         404 => CryptoError::NotFound(format!("openbao key not found: {summary}")),
         400 if lower.contains("encryption key not found") => {
             CryptoError::NotFound(format!("openbao key not found: {summary}"))
@@ -724,14 +725,7 @@ mod client {
             }
             if !status.is_success() {
                 let text = String::from_utf8_lossy(&bytes);
-                let err = map_openbao_status(status.as_u16(), &text);
-                return Err(match err {
-                    CryptoError::Revoked { .. } => CryptoError::Revoked {
-                        tenant: key_ref.key_name.clone(),
-                        region: self.region.clone(),
-                    },
-                    other => other,
-                });
+                return Err(map_openbao_status(status.as_u16(), &text));
             }
             Ok(bytes)
         }

@@ -3523,3 +3523,124 @@ async fn wake_crypto_failure_bounds_writer_release_and_returns_crypto_error() {
         Ok(_) => panic!("expected PermissionDenied from revoked key, got Ok"),
     }
 }
+
+/// The actor's event holds its input gate, so the stopping host's watcher holds its wake lock, which the host's own poll
+/// skips.
+#[tokio::test]
+async fn a_revocation_reaches_an_actor_that_drains_at_shutdown() {
+    let env = Env::new("tenant-a", "eu").await;
+    let (_states, placement) = start_volume_slots().await;
+    let crypto = Arc::new(ActorCrypto::new(
+        env.resolver.clone(),
+        Arc::new(StaticTenant {
+            tenant_id: "tenant-a".into(),
+            region: "eu".into(),
+        }),
+    ));
+    let actor = pb::Actor {
+        namespace: "ns".into(),
+        id: "eu_iiiiiiiiiiiiiiiiiiiiiiiiia".into(),
+        kind: Kind::Do as i32,
+    };
+    let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let exec = Arc::new(BlockingExecutor {
+        block_actor_id: actor.id.clone(),
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+    let host = make_host(&env.qs.admin, placement, crypto, exec.clone(), exec);
+    let awake = host.acquire(&actor).await.unwrap();
+    let running = tokio::spawn({
+        let awake = awake.clone();
+        async move { awake.invoke(b"slow".to_vec()).await }
+    });
+    entered.notified().await;
+
+    let stopping = tokio::spawn({
+        let host = host.clone();
+        async move { host.stop().await }
+    });
+    // Until the watcher holds the wake lock.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(awake.serving(), "the event drains");
+    env.manager.revoke("tenant-a", "eu").await.unwrap();
+    assert_eq!(host.poll_revocations().await, 0);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while awake.serving() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a revocation must reach an actor that drains");
+    assert!(env.cache.is_empty());
+
+    release.notify_one();
+    let error = running.await.unwrap().unwrap_err();
+    assert!(
+        matches!(error, Error::Volume(volume::Error::Fenced(_))),
+        "{error:?}"
+    );
+    stopping.await.unwrap();
+    assert_eq!(host.awake().await, 0);
+}
+
+/// As when OpenBao refuses the node's token: the actor needs a key version it has not cached.
+#[tokio::test]
+async fn an_unavailable_kms_fails_an_event_but_keeps_the_actor_awake() {
+    let env = Env::new("tenant-a", "eu").await;
+    let actor = seed_kv_namespace(
+        &env.qs,
+        "88888888888888889999999999999999",
+        "tenant-a",
+        "eu",
+    );
+    let (_states, placement) = start_volume_slots().await;
+    let directory = Arc::new(kv::DirectoryView::new(env.qs.client.clone()));
+    let crypto = Arc::new(ActorCrypto::new(
+        env.resolver.clone(),
+        Arc::new(QuicksilverTenantResolver::new(env.qs.client.clone())),
+    ));
+    let rust = Arc::new(RustExecutor::new([(
+        Kind::Kv,
+        kv_handler(&env.qs.admin, directory),
+    )]));
+    let host = make_host(&env.qs.admin, placement, crypto, rust.clone(), rust);
+    let request = |operation| {
+        kv::Request {
+            tenant: "tenant-a".into(),
+            operation: Some(operation),
+            ..Default::default()
+        }
+        .encode_to_vec()
+    };
+    let put = request(kv::request::Operation::Write(kv::Write {
+        changes: vec![kv::put("k", b"v".to_vec(), None, None, None).unwrap()],
+        ..Default::default()
+    }));
+    let get = request(kv::request::Operation::Get(kv::Get {
+        keys: vec![b"k".to_vec()],
+        min_revision: 0,
+    }));
+    let awake = host.acquire(&actor).await.unwrap();
+    awake.invoke(put).await.unwrap();
+
+    // It wakes with version 2, and its rows need version 1.
+    env.manager
+        .rotate_dek("tenant-a", "eu", &env.kek, env.sim.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(host.evict_tenant_region("tenant-a", "eu").await, 1);
+    let awake = host.acquire(&actor).await.unwrap();
+    env.sim.set_unavailable(true);
+    let error = awake.invoke(get.clone()).await.unwrap_err();
+    assert!(
+        matches!(error, Error::Volume(volume::Error::NoKey(_))),
+        "{error:?}"
+    );
+    assert!(awake.serving());
+
+    env.sim.set_unavailable(false);
+    let reply = awake.invoke(get).await.unwrap();
+    let reply = kv::Reply::decode(reply.as_slice()).unwrap();
+    assert_eq!(reply.items[0].value.as_ref().unwrap().value, b"v");
+}

@@ -327,7 +327,7 @@ fn openbao_json_helpers_and_status_mapping() {
 
     assert!(matches!(
         map_openbao_status(403, r#"{"errors":["permission denied"]}"#),
-        CryptoError::Revoked { .. }
+        CryptoError::Unavailable(_)
     ));
     assert!(matches!(
         map_openbao_status(404, r#"{"errors":["key not found"]}"#),
@@ -973,8 +973,7 @@ mod http_tests {
         *state.mode.lock().unwrap() = "403";
         assert!(matches!(
             provider.unwrap(&kek, &wrapped).await,
-            Err(CryptoError::Revoked { ref tenant, ref region })
-                if tenant == "bedrock-kek" && region == "eu-central-1"
+            Err(CryptoError::Unavailable(_))
         ));
 
         *state.mode.lock().unwrap() = "404";

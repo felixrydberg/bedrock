@@ -10,7 +10,7 @@
 //!   withheld once the holder stops serving, so an answer from memory never outlives the lease.
 //! - **Leases.** The volume client's lease fences a holder cut off from its slots within 4 s; the host then drops the
 //!   instance and counts a lease expiry. A volume error drops the instance too, so pages of a commit that failed are
-//!   never read again.
+//!   never read again. A key the KMS cannot unwrap for now fails only its event.
 //! - **Sleep.** An actor with no event for [`IDLE`] appends `Release` and stops. Neither sleep nor wake touches S3.
 //! - **Stop.** A host that stops releases its awake actors ([`ActorHost::stop`]) and redirects to no host in particular,
 //!   so their next event wakes them elsewhere without a lease wait (#288).
@@ -104,6 +104,9 @@ impl Metrics {
         metrics
     }
 }
+
+/// How often a host asks whether the keys of its awake actors were revoked.
+pub const REVOCATION_POLL: Duration = Duration::from_millis(250);
 
 /// An actor's wake lock and its awake instance, if any.
 type Cell = Arc<tokio::sync::Mutex<Option<Arc<Awake>>>>;
@@ -613,7 +616,7 @@ async fn watch(
                 if stop {
                     // The gate is first come, first served: the events already waiting run first. It opens again only
                     // once the actor no longer serves, so that every later event is redirected.
-                    let _gate = awake.instance.lock().await;
+                    let _gate = awake.unless_revoked(&storage, awake.instance.lock()).await;
                     let _ = awake.moved.set(host.elsewhere());
                     drop(awake.take());
                 }
@@ -651,9 +654,12 @@ async fn cleanup(awake: &Awake, storage: Storage, timer: AlarmTimer) {
     drop(awake.stop().await);
     // A workflow's calls beside the gate hold the storage until they are answered (#281). Every other event is refused at
     // the gate by now.
-    while awake.busy.load(Ordering::Relaxed) > 0 {
-        sleep(Duration::from_millis(10)).await;
-    }
+    let answered = async {
+        while awake.busy.load(Ordering::Relaxed) > 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    awake.unless_revoked(&storage, answered).await;
     storage.evict_crypto_state();
     // A healthy writer releases even after a local handler failed. A fenced writer refuses.
     release(storage).await;
@@ -1079,7 +1085,7 @@ impl Awake {
             };
             finished = result.is_ok() && instance.as_ref().is_some_and(|i| i.finished());
             // Before the gate opens: a queued event must not run on an instance a stopped handler may still change.
-            if matches!(result, Err(Error::Volume(_) | Error::Limit(_))) {
+            if stops(&result) {
                 drop(self.take());
             }
             match result {
@@ -1092,7 +1098,7 @@ impl Awake {
         busy.armed = false;
         drop(busy);
         // A handler stopped by a limit may still be changing the instance, so its wake ends too.
-        if matches!(result, Err(Error::Volume(_) | Error::Limit(_))) {
+        if stops(&result) {
             self.stop().await;
         }
         // Its own task: the delete stops this actor, which waits for its timer. Nothing leaves that state, so whoever
@@ -1108,6 +1114,35 @@ impl Awake {
         result
     }
 
+    /// Waits for `done`, polling meanwhile whether the actor's key was revoked, as the host's own poll skips an actor
+    /// whose wake lock is held. A revoked actor loses its keys and storage at once, under the event still running.
+    async fn unless_revoked<T>(&self, storage: &Storage, done: impl Future<Output = T>) -> T {
+        tokio::pin!(done);
+        let revoked = async {
+            loop {
+                sleep(REVOCATION_POLL).await;
+                let Some(host) = self.host.upgrade() else {
+                    continue;
+                };
+                let (tenant, region) = (self.actor_keys.tenant_id(), self.actor_keys.region());
+                if let Ok(true) | Err(CryptoError::Revoked { .. }) =
+                    host.crypto.is_revoked(tenant, region).await
+                {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            out = &mut done => return out,
+            () = revoked => {}
+        }
+        drop(self.take());
+        storage.evict_crypto_state();
+        self.stopped.notify_waiters();
+        done.await
+    }
+
     /// Drops the instance and returns the storage, once no event runs.
     async fn stop(&self) -> Option<Storage> {
         // Stop serving before cancellation: a timer finishing its own failed event may abort itself at the gate.
@@ -1120,6 +1155,16 @@ impl Awake {
         let instance = self.instance.lock().await.take();
         drop(instance);
         storage
+    }
+}
+
+/// Whether an event that ended with `result` ends the actor's wake: its instance may be ahead of or behind its commits.
+/// Not for want of a key: nothing was read or written then, and another wake needs the same KMS.
+fn stops<T>(result: &Result<T, Error>) -> bool {
+    match result {
+        Err(Error::Volume(error)) => !matches!(error, volume::Error::NoKey(_)),
+        Err(Error::Limit(_)) => true,
+        _ => false,
     }
 }
 

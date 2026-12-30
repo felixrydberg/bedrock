@@ -30,7 +30,7 @@ use bedrock_lib::node::{self, ConfigError, NodeConfig};
 use bedrock_lib::volume as pb;
 use serde::Deserialize;
 
-use actors::host::{ActorHost, Placement};
+use actors::host::{ActorHost, Placement, REVOCATION_POLL};
 use actors::volume::{self, Slot};
 use runtime::{Error, Executor, RustExecutor};
 
@@ -376,7 +376,7 @@ async fn serve(
     )
     .with_sockets(&admin, client.clone(), config.sockets.clone())
     .map_err(|e| ConfigError(e.to_string()))?;
-    let revocation_watch = host.spawn_revocation_watch(Duration::from_millis(250));
+    let revocation_watch = host.spawn_revocation_watch(REVOCATION_POLL);
     let (members, target) = membership::View::new(COMPUTE, cell);
     let session = bedrock_lib::relays::client::Session::join(
         peers.clone(),
@@ -422,7 +422,6 @@ async fn serve(
         }
     };
     admin.set_ready(false);
-    revocation_watch.abort();
     let leave = async {
         actors.stop().await;
         session.drain().await;
@@ -431,6 +430,8 @@ async fn serve(
     };
     server.serve_while(leave).await;
     server.close().await;
+    // Not before: the actors still finish events until here, and those left then end with the process.
+    revocation_watch.abort();
     tracing::info!("shutting down");
     result
 }
