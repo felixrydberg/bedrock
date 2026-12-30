@@ -23,6 +23,7 @@ use super::pb;
 use super::schema::{FileStats, TableKind};
 use super::validate_path_segment;
 use crate::crypto::CryptoError;
+use crate::crypto::KeyVersion;
 use crate::crypto::aead;
 use crate::crypto::analytics::{
     AnalyticsKeyResolver, decrypt_catalog_object, encrypt_catalog_object,
@@ -162,6 +163,35 @@ fn manifest_id_from_path<'a>(
     })?;
     validate_path_segment("manifest_id", id)?;
     Ok(id)
+}
+
+/// Validates that `s3_path` is strictly inside `{tenant_id}/{dataset_id}/`, outside `_catalog/`,
+/// and contains only valid path segments (no empty, `.`, `..`, `\`, `\0`, or control chars).
+fn validate_data_path(
+    tenant_id: &str,
+    dataset_id: &str,
+    s3_path: &str,
+) -> Result<(), CatalogError> {
+    let prefix = dataset_prefix(tenant_id, dataset_id)?;
+    let rest = s3_path.strip_prefix(&prefix).ok_or_else(|| {
+        CatalogError::InvalidInput(format!(
+            "s3_path {s3_path:?} escapes dataset prefix {prefix:?}"
+        ))
+    })?;
+    if rest.is_empty() {
+        return Err(CatalogError::InvalidInput(
+            "s3_path must name an object under the dataset prefix".into(),
+        ));
+    }
+    if rest == "_catalog" || rest.starts_with("_catalog/") {
+        return Err(CatalogError::InvalidInput(format!(
+            "s3_path {s3_path:?} must not reference _catalog/"
+        )));
+    }
+    for segment in rest.split('/') {
+        validate_path_segment("s3_path segment", segment)?;
+    }
+    Ok(())
 }
 
 /// Native `object_store` adapter using S3 conditional puts (`PutMode::Create` / `ETagMatch`).
@@ -562,7 +592,14 @@ pub struct GcReport {
 #[derive(Clone)]
 struct CachedRoot {
     etag: String,
+    key_version: KeyVersion,
     root: pb::CatalogRoot,
+}
+
+#[derive(Clone)]
+struct CachedManifest {
+    key_version: KeyVersion,
+    manifest: Arc<pb::CatalogManifest>,
 }
 
 enum CasDecision<T> {
@@ -584,7 +621,7 @@ pub struct S3Catalog {
     keys: Arc<AnalyticsKeyResolver>,
     config: S3CatalogConfig,
     root_cache: Mutex<LruCache<(String, String), CachedRoot>>,
-    manifest_cache: Mutex<LruCache<(String, String, String), Arc<pb::CatalogManifest>>>,
+    manifest_cache: Mutex<LruCache<(String, String, String), CachedManifest>>,
 }
 
 impl S3Catalog {
@@ -676,7 +713,7 @@ impl S3Catalog {
         let mut grouped: BTreeMap<(i32, u32), Vec<pb::ManifestFile>> = BTreeMap::new();
         for input in files {
             let table = TableKind::from_proto(input.table)?;
-            validate_manifest_file_input(&input)?;
+            validate_manifest_file_input(tenant_id, dataset_id, &input)?;
             if !seen_ids.insert(input.file_id.clone()) {
                 return Err(CatalogError::InvalidInput(format!(
                     "duplicate file_id {} in register_file batch",
@@ -705,6 +742,28 @@ impl S3Catalog {
             });
         }
 
+        // Pre-check current watermark before writing child manifests to avoid unnecessary orphan writes.
+        let initial_wm = self
+            .load_root(tenant_id, dataset_id)
+            .await?
+            .and_then(|(root, _)| root.watermarks.get(source_id).copied())
+            .unwrap_or(0);
+        if end_seq <= initial_wm {
+            return Ok(RegisterOutcome::AlreadyRegistered {
+                watermark: initial_wm,
+            });
+        }
+        if start_seq > initial_wm {
+            return Ok(RegisterOutcome::Gap {
+                watermark: initial_wm,
+            });
+        }
+        if start_seq < initial_wm {
+            return Ok(RegisterOutcome::Overlap {
+                watermark: initial_wm,
+            });
+        }
+
         // Write immutable child manifests before the root CAS commit.
         let mut new_manifests = Vec::with_capacity(grouped.len());
         let mut summaries = Vec::with_capacity(grouped.len());
@@ -727,15 +786,18 @@ impl S3Catalog {
             };
             let summary = summarize_manifest(&manifest)?;
             let path = catalog_manifest_path(tenant_id, dataset_id, &manifest_id)?;
-            if let Err(err) = self.write_manifest(tenant_id, dataset_id, &manifest).await {
-                // Only clean up paths we know were definitely created before this failure.
-                self.cleanup_orphans(&written_paths).await;
-                return Err(err);
-            }
+            let key_version = match self.write_manifest(tenant_id, dataset_id, &manifest).await {
+                Ok((_, key_version)) => key_version,
+                Err(err) => {
+                    // Only clean up paths we know were definitely created before this failure.
+                    self.cleanup_orphans(&written_paths).await;
+                    return Err(err);
+                }
+            };
             written_paths.push(path);
             manifest_ids.push(manifest_id);
             summaries.push(summary);
-            new_manifests.push(manifest);
+            new_manifests.push((manifest, key_version));
         }
 
         let cas_res = self
@@ -805,7 +867,7 @@ impl S3Catalog {
             return Ok(Vec::new());
         };
         let target_table = req.table.to_proto() as i32;
-        let matching_summaries: Vec<String> = root
+        let matching_summaries: Vec<&pb::ManifestSummary> = root
             .manifests
             .iter()
             .filter(|s| {
@@ -813,13 +875,12 @@ impl S3Catalog {
                     && s.max_ts_ns >= req.start_ts_ns
                     && s.min_ts_ns <= req.end_ts_ns
             })
-            .map(|s| s.manifest_id.clone())
             .collect();
 
         let mut files = Vec::new();
-        for manifest_id in matching_summaries {
+        for summary in matching_summaries {
             let manifest = self
-                .load_manifest(tenant_id, dataset_id, &manifest_id)
+                .load_manifest_for_summary(tenant_id, dataset_id, summary)
                 .await?;
             for file in &manifest.files {
                 if file.table != target_table {
@@ -863,7 +924,7 @@ impl S3Catalog {
         let min_files = self.config.compaction_min_files.max(2);
 
         // Group eligible closed raw/hourly manifests deterministically.
-        type CompactionGroup = (BTreeSet<String>, Vec<pb::CompactFileInput>);
+        type CompactionGroup = Vec<(String, pb::CompactFileInput)>;
         let mut hourly_groups: BTreeMap<(i32, String, u32), CompactionGroup> = BTreeMap::new();
         let mut daily_groups: BTreeMap<(i32, String), CompactionGroup> = BTreeMap::new();
 
@@ -875,7 +936,7 @@ impl S3Catalog {
                 continue;
             }
             let manifest = self
-                .load_manifest(tenant_id, dataset_id, &summary.manifest_id)
+                .load_manifest_for_summary(tenant_id, dataset_id, summary)
                 .await?;
             for file in &manifest.files {
                 let input = pb::CompactFileInput {
@@ -885,29 +946,30 @@ impl S3Catalog {
                     byte_size: file.byte_size,
                 };
                 if file.tier == 0 {
-                    let entry = hourly_groups
+                    hourly_groups
                         .entry((file.table, file.dt.clone(), file.hr))
-                        .or_default();
-                    entry.0.insert(summary.manifest_id.clone());
-                    entry.1.push(input);
+                        .or_default()
+                        .push((summary.manifest_id.clone(), input));
                 } else if file.tier == 1 {
-                    let entry = daily_groups
+                    daily_groups
                         .entry((file.table, file.dt.clone()))
-                        .or_default();
-                    entry.0.insert(summary.manifest_id.clone());
-                    entry.1.push(input);
+                        .or_default()
+                        .push((summary.manifest_id.clone(), input));
                 }
             }
         }
 
         let mut plans = Vec::new();
-        for ((table, dt, hr), (manifest_ids, mut inputs)) in hourly_groups {
-            if inputs.len() < min_files {
+        for ((table, dt, hr), mut entries) in hourly_groups {
+            if entries.len() < min_files {
                 continue;
             }
-            inputs.sort_by(|a, b| a.file_id.cmp(&b.file_id));
-            let chunk = take_compaction_batch(inputs, self.config.compaction_target_bytes);
+            entries.sort_by(|a, b| a.1.file_id.cmp(&b.1.file_id));
+            let chunk = take_compaction_batch(entries, self.config.compaction_target_bytes);
             if chunk.len() >= min_files {
+                let manifest_ids: BTreeSet<String> =
+                    chunk.iter().map(|(mid, _)| mid.clone()).collect();
+                let input_files = chunk.into_iter().map(|(_, f)| f).collect();
                 plans.push(pb::CompactionPlan {
                     job_id: uuidv7(),
                     table,
@@ -915,17 +977,20 @@ impl S3Catalog {
                     dt,
                     hr,
                     input_manifest_ids: manifest_ids.into_iter().collect(),
-                    input_files: chunk,
+                    input_files,
                 });
             }
         }
-        for ((table, dt), (manifest_ids, mut inputs)) in daily_groups {
-            if inputs.len() < min_files {
+        for ((table, dt), mut entries) in daily_groups {
+            if entries.len() < min_files {
                 continue;
             }
-            inputs.sort_by(|a, b| a.file_id.cmp(&b.file_id));
-            let chunk = take_compaction_batch(inputs, self.config.compaction_target_bytes);
+            entries.sort_by(|a, b| a.1.file_id.cmp(&b.1.file_id));
+            let chunk = take_compaction_batch(entries, self.config.compaction_target_bytes);
             if chunk.len() >= min_files {
+                let manifest_ids: BTreeSet<String> =
+                    chunk.iter().map(|(mid, _)| mid.clone()).collect();
+                let input_files = chunk.into_iter().map(|(_, f)| f).collect();
                 plans.push(pb::CompactionPlan {
                     job_id: uuidv7(),
                     table,
@@ -933,7 +998,7 @@ impl S3Catalog {
                     dt,
                     hr: 0,
                     input_manifest_ids: manifest_ids.into_iter().collect(),
-                    input_files: chunk,
+                    input_files,
                 });
             }
         }
@@ -981,23 +1046,30 @@ impl S3Catalog {
         let Some((initial_root, _)) = self.load_root(tenant_id, dataset_id).await? else {
             return Ok(false);
         };
-        let active_ids: BTreeSet<&str> = initial_root
+        let active_summaries: BTreeMap<&str, &pb::ManifestSummary> = initial_root
             .manifests
             .iter()
-            .map(|m| m.manifest_id.as_str())
+            .map(|m| (m.manifest_id.as_str(), m))
             .collect();
         if !input_manifest_set
             .iter()
-            .all(|id| active_ids.contains(id.as_str()))
+            .all(|id| active_summaries.contains_key(id.as_str()))
         {
             return Ok(false);
         }
 
         let mut all_input_files = Vec::new();
         for manifest_id in &input_manifest_set {
-            let manifest = self
-                .load_manifest(tenant_id, dataset_id, manifest_id)
-                .await?;
+            let summary = active_summaries[manifest_id.as_str()];
+            let manifest = match self
+                .load_manifest_for_summary(tenant_id, dataset_id, summary)
+                .await
+            {
+                Ok(manifest) => manifest,
+                // A concurrent GC or compaction removed this manifest after our root snapshot.
+                Err(CatalogError::NotFound(_)) => return Ok(false),
+                Err(err) => return Err(err),
+            };
             all_input_files.extend(manifest.files.iter().cloned());
         }
 
@@ -1022,9 +1094,53 @@ impl S3Catalog {
             ));
         }
 
+        let replaced_path_set: BTreeSet<String> = replaced_paths.iter().cloned().collect();
+        let mut live_file_ids = BTreeSet::new();
+        let mut live_s3_paths = BTreeSet::new();
+        for mfiles in grouped.values() {
+            for file in mfiles {
+                if !live_file_ids.insert(file.file_id.clone()) {
+                    return Err(CatalogError::InvalidInput(format!(
+                        "duplicate surviving file_id {}",
+                        file.file_id
+                    )));
+                }
+                if replaced_path_set.contains(&file.s3_path) {
+                    return Err(CatalogError::InvalidInput(format!(
+                        "surviving file s3_path {:?} collides with replaced file",
+                        file.s3_path
+                    )));
+                }
+                if !live_s3_paths.insert(file.s3_path.clone()) {
+                    return Err(CatalogError::InvalidInput(format!(
+                        "duplicate surviving s3_path {:?}",
+                        file.s3_path
+                    )));
+                }
+            }
+        }
+
         for output in req.output_files {
             let table = TableKind::from_proto(output.table)?;
-            validate_manifest_file_input(&output)?;
+            validate_manifest_file_input(tenant_id, dataset_id, &output)?;
+            if !live_file_ids.insert(output.file_id.clone()) {
+                return Err(CatalogError::InvalidInput(format!(
+                    "duplicate file_id {} in commit_compaction outputs",
+                    output.file_id
+                )));
+            }
+            if replaced_path_set.contains(&output.s3_path) {
+                return Err(CatalogError::InvalidInput(format!(
+                    "compaction output s3_path {:?} collides with replaced file",
+                    output.s3_path
+                )));
+            }
+            if !live_s3_paths.insert(output.s3_path.clone()) {
+                return Err(CatalogError::InvalidInput(format!(
+                    "duplicate s3_path {:?} in commit_compaction outputs",
+                    output.s3_path
+                )));
+            }
             grouped
                 .entry((table.to_proto() as i32, output.tier))
                 .or_default()
@@ -1068,13 +1184,16 @@ impl S3Catalog {
             };
             let summary = summarize_manifest(&manifest)?;
             let path = catalog_manifest_path(tenant_id, dataset_id, &manifest_id)?;
-            if let Err(err) = self.write_manifest(tenant_id, dataset_id, &manifest).await {
-                self.cleanup_orphans(&written_paths).await;
-                return Err(err);
-            }
+            let key_version = match self.write_manifest(tenant_id, dataset_id, &manifest).await {
+                Ok((_, key_version)) => key_version,
+                Err(err) => {
+                    self.cleanup_orphans(&written_paths).await;
+                    return Err(err);
+                }
+            };
             written_paths.push(path);
             new_summaries.push(summary);
-            new_manifests.push(manifest);
+            new_manifests.push((manifest, key_version));
         }
 
         let gc_after_ms = req.now_ms.saturating_add(req.grace_ms);
@@ -1184,21 +1303,30 @@ impl S3Catalog {
         let Some((initial_root, _)) = self.load_root(tenant_id, dataset_id).await? else {
             return Ok(None);
         };
-        let active_ids: BTreeSet<&str> = initial_root
+        let active_summaries: BTreeMap<&str, &pb::ManifestSummary> = initial_root
             .manifests
             .iter()
-            .map(|m| m.manifest_id.as_str())
+            .map(|m| (m.manifest_id.as_str(), m))
             .collect();
-        if !source_set.iter().all(|id| active_ids.contains(id.as_str())) {
+        if !source_set
+            .iter()
+            .all(|id| active_summaries.contains_key(id.as_str()))
+        {
             return Ok(None);
         }
 
         let mut table_tier: Option<(i32, u32)> = None;
         let mut merged_files = Vec::new();
         for manifest_id in &source_set {
-            let manifest = self
-                .load_manifest(tenant_id, dataset_id, manifest_id)
-                .await?;
+            let summary = active_summaries[manifest_id.as_str()];
+            let manifest = match self
+                .load_manifest_for_summary(tenant_id, dataset_id, summary)
+                .await
+            {
+                Ok(manifest) => manifest,
+                Err(CatalogError::NotFound(_)) => return Ok(None),
+                Err(err) => return Err(err),
+            };
             match table_tier {
                 None => table_tier = Some((manifest.table, manifest.tier)),
                 Some(expected) if expected != (manifest.table, manifest.tier) => {
@@ -1227,7 +1355,7 @@ impl S3Catalog {
         };
         let merged_summary = summarize_manifest(&merged)?;
         let merged_path = catalog_manifest_path(tenant_id, dataset_id, &new_id)?;
-        self.write_manifest(tenant_id, dataset_id, &merged).await?;
+        let (_, merged_key_version) = self.write_manifest(tenant_id, dataset_id, &merged).await?;
 
         let gc_after_ms = now_ms.saturating_add(grace_ms);
         let mut gc_entries = Vec::with_capacity(source_set.len());
@@ -1266,7 +1394,7 @@ impl S3Catalog {
 
         match cas_res {
             Ok((_, Some(summary))) => {
-                self.cache_manifests(tenant_id, dataset_id, vec![merged]);
+                self.cache_manifests(tenant_id, dataset_id, vec![(merged, merged_key_version)]);
                 Ok(Some(summary))
             }
             Ok((_, None)) => {
@@ -1383,9 +1511,13 @@ impl S3Catalog {
                 let manifest_id = manifest_id_from_path(tenant_id, dataset_id, &entry.s3_path)?;
                 match self.store.get_if_none_match(&entry.s3_path, None).await? {
                     CatalogGet::Found { bytes, .. } => {
-                        let manifest = self
+                        let (manifest, _) = self
                             .decrypt_manifest(tenant_id, dataset_id, manifest_id, &bytes)
                             .await?;
+                        // Defensively validate every path before issuing any delete.
+                        for file in &manifest.files {
+                            validate_data_path(tenant_id, dataset_id, &file.s3_path)?;
+                        }
                         // Delete all referenced Parquet objects BEFORE deleting the manifest itself.
                         for file in &manifest.files {
                             self.store.delete(&file.s3_path).await?;
@@ -1400,10 +1532,12 @@ impl S3Catalog {
                 }
                 self.evict_manifest(tenant_id, dataset_id, manifest_id);
             } else {
+                let is_manifest = manifest_id_from_path(tenant_id, dataset_id, &entry.s3_path);
+                if is_manifest.is_err() {
+                    validate_data_path(tenant_id, dataset_id, &entry.s3_path)?;
+                }
                 self.store.delete(&entry.s3_path).await?;
-                if let Ok(manifest_id) =
-                    manifest_id_from_path(tenant_id, dataset_id, &entry.s3_path)
-                {
+                if let Ok(manifest_id) = is_manifest {
                     self.evict_manifest(tenant_id, dataset_id, manifest_id);
                     report.deleted_manifest_objects += 1;
                 } else {
@@ -1482,6 +1616,40 @@ impl S3Catalog {
         Ok(deleted)
     }
 
+    async fn check_key_active(
+        &self,
+        tenant_id: &str,
+        dataset_id: &str,
+        version: KeyVersion,
+    ) -> Result<(), CatalogError> {
+        match self.keys.resolve(dataset_id, Some(version), 0).await {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                if matches!(err, CryptoError::Revoked { .. }) {
+                    self.evict_dataset(tenant_id, dataset_id);
+                }
+                Err(err.into())
+            }
+        }
+    }
+
+    async fn resolve_key_evicting(
+        &self,
+        tenant_id: &str,
+        dataset_id: &str,
+        version: Option<KeyVersion>,
+    ) -> Result<(KeyVersion, Arc<crate::crypto::Dek>), CatalogError> {
+        match self.keys.resolve(dataset_id, version, 0).await {
+            Ok(resolved) => Ok(resolved),
+            Err(err) => {
+                if matches!(err, CryptoError::Revoked { .. }) {
+                    self.evict_dataset(tenant_id, dataset_id);
+                }
+                Err(err.into())
+            }
+        }
+    }
+
     async fn load_root(
         &self,
         tenant_id: &str,
@@ -1498,7 +1666,13 @@ impl S3Catalog {
         let if_none_match = cached.as_ref().map(|c| c.etag.as_str());
         match self.store.get_if_none_match(&path, if_none_match).await? {
             CatalogGet::NotModified => {
-                let entry = cached.expect("NotModified only returned when cached ETag was sent");
+                let Some(entry) = cached else {
+                    return Err(CatalogError::Unavailable(format!(
+                        "unexpected NotModified without cached ETag for {path}"
+                    )));
+                };
+                self.check_key_active(tenant_id, dataset_id, entry.key_version)
+                    .await?;
                 Ok(Some((entry.root, entry.etag)))
             }
             CatalogGet::NotFound => {
@@ -1509,7 +1683,7 @@ impl S3Catalog {
                 Ok(None)
             }
             CatalogGet::Found { bytes, etag } => {
-                let root = self.decrypt_root(tenant_id, dataset_id, &bytes).await?;
+                let (root, key_version) = self.decrypt_root(tenant_id, dataset_id, &bytes).await?;
                 self.root_cache
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -1517,12 +1691,31 @@ impl S3Catalog {
                         cache_key,
                         CachedRoot {
                             etag: etag.clone(),
+                            key_version,
                             root: root.clone(),
                         },
                     );
                 Ok(Some((root, etag)))
             }
         }
+    }
+
+    async fn load_manifest_for_summary(
+        &self,
+        tenant_id: &str,
+        dataset_id: &str,
+        summary: &pb::ManifestSummary,
+    ) -> Result<Arc<pb::CatalogManifest>, CatalogError> {
+        let manifest = self
+            .load_manifest(tenant_id, dataset_id, &summary.manifest_id)
+            .await?;
+        if manifest.table != summary.table || manifest.tier != summary.tier {
+            return Err(CatalogError::Corruption(format!(
+                "manifest {} metadata ({}, tier {}) disagrees with summary ({}, tier {})",
+                summary.manifest_id, manifest.table, manifest.tier, summary.table, summary.tier
+            )));
+        }
+        Ok(manifest)
     }
 
     async fn load_manifest(
@@ -1536,28 +1729,36 @@ impl S3Catalog {
             dataset_id.to_owned(),
             manifest_id.to_owned(),
         );
-        if let Some(hit) = self
+        let hit = self
             .manifest_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&cache_key)
-            .cloned()
-        {
-            return Ok(hit);
+            .cloned();
+        if let Some(entry) = hit {
+            self.check_key_active(tenant_id, dataset_id, entry.key_version)
+                .await?;
+            return Ok(entry.manifest);
         }
         let path = catalog_manifest_path(tenant_id, dataset_id, manifest_id)?;
         let CatalogGet::Found { bytes, .. } = self.store.get_if_none_match(&path, None).await?
         else {
             return Err(CatalogError::NotFound(path));
         };
-        let manifest = Arc::new(
-            self.decrypt_manifest(tenant_id, dataset_id, manifest_id, &bytes)
-                .await?,
-        );
+        let (manifest, key_version) = self
+            .decrypt_manifest(tenant_id, dataset_id, manifest_id, &bytes)
+            .await?;
+        let manifest = Arc::new(manifest);
         self.manifest_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .put(cache_key, Arc::clone(&manifest));
+            .put(
+                cache_key,
+                CachedManifest {
+                    key_version,
+                    manifest: Arc::clone(&manifest),
+                },
+            );
         Ok(manifest)
     }
 
@@ -1566,9 +1767,11 @@ impl S3Catalog {
         tenant_id: &str,
         dataset_id: &str,
         manifest: &pb::CatalogManifest,
-    ) -> Result<String, CatalogError> {
+    ) -> Result<(String, KeyVersion), CatalogError> {
         let path = catalog_manifest_path(tenant_id, dataset_id, &manifest.manifest_id)?;
-        let (key_version, dek) = self.keys.resolve(dataset_id, None, 0).await?;
+        let (key_version, dek) = self
+            .resolve_key_evicting(tenant_id, dataset_id, None)
+            .await?;
         let plaintext = manifest.encode_to_vec();
         let ciphertext = encrypt_catalog_object(
             &dek,
@@ -1579,9 +1782,11 @@ impl S3Catalog {
             key_version,
             &plaintext,
         )?;
-        self.store
+        let etag = self
+            .store
             .put_if(&path, Bytes::from(ciphertext), CatalogPutMode::Create)
-            .await
+            .await?;
+        Ok((etag, key_version))
     }
 
     async fn decrypt_root(
@@ -1589,9 +1794,11 @@ impl S3Catalog {
         tenant_id: &str,
         dataset_id: &str,
         ciphertext: &[u8],
-    ) -> Result<pb::CatalogRoot, CatalogError> {
-        let version = aead::key_version(ciphertext)?;
-        let (_, dek) = self.keys.resolve(dataset_id, Some(version), 0).await?;
+    ) -> Result<(pb::CatalogRoot, KeyVersion), CatalogError> {
+        let version = aead::peek_key_version(ciphertext)?;
+        let (_, dek) = self
+            .resolve_key_evicting(tenant_id, dataset_id, Some(version))
+            .await?;
         let (_, plaintext) = decrypt_catalog_object(
             &dek,
             tenant_id,
@@ -1608,7 +1815,7 @@ impl S3Catalog {
                 root.format_version
             )));
         }
-        Ok(root)
+        Ok((root, version))
     }
 
     async fn decrypt_manifest(
@@ -1617,9 +1824,11 @@ impl S3Catalog {
         dataset_id: &str,
         manifest_id: &str,
         ciphertext: &[u8],
-    ) -> Result<pb::CatalogManifest, CatalogError> {
-        let version = aead::key_version(ciphertext)?;
-        let (_, dek) = self.keys.resolve(dataset_id, Some(version), 0).await?;
+    ) -> Result<(pb::CatalogManifest, KeyVersion), CatalogError> {
+        let version = aead::peek_key_version(ciphertext)?;
+        let (_, dek) = self
+            .resolve_key_evicting(tenant_id, dataset_id, Some(version))
+            .await?;
         let (_, plaintext) = decrypt_catalog_object(
             &dek,
             tenant_id,
@@ -1642,7 +1851,7 @@ impl S3Catalog {
                 manifest.manifest_id
             )));
         }
-        Ok(manifest)
+        Ok((manifest, version))
     }
 
     async fn cas_update_root<T>(
@@ -1686,10 +1895,9 @@ impl S3Catalog {
             new_root.updated_at_ms = wall_ms();
 
             let (key_version, dek) = self
-                .keys
-                .resolve(dataset_id, None, 0)
+                .resolve_key_evicting(tenant_id, dataset_id, None)
                 .await
-                .map_err(|e| CasError::Fatal(e.into()))?;
+                .map_err(CasError::Fatal)?;
             let plaintext = new_root.encode_to_vec();
             let ciphertext = encrypt_catalog_object(
                 &dek,
@@ -1715,6 +1923,7 @@ impl S3Catalog {
                             cache_key,
                             CachedRoot {
                                 etag: new_etag,
+                                key_version,
                                 root: new_root.clone(),
                             },
                         );
@@ -1744,19 +1953,25 @@ impl S3Catalog {
         &self,
         tenant_id: &str,
         dataset_id: &str,
-        manifests: Vec<pb::CatalogManifest>,
+        manifests: Vec<(pb::CatalogManifest, KeyVersion)>,
     ) {
         let mut cache = self
             .manifest_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        for manifest in manifests {
+        for (manifest, key_version) in manifests {
             let key = (
                 tenant_id.to_owned(),
                 dataset_id.to_owned(),
                 manifest.manifest_id.clone(),
             );
-            cache.put(key, Arc::new(manifest));
+            cache.put(
+                key,
+                CachedManifest {
+                    key_version,
+                    manifest: Arc::new(manifest),
+                },
+            );
         }
     }
 
@@ -1807,11 +2022,16 @@ fn empty_root() -> pb::CatalogRoot {
     }
 }
 
-fn validate_manifest_file_input(input: &pb::ManifestFileInput) -> Result<(), CatalogError> {
+fn validate_manifest_file_input(
+    tenant_id: &str,
+    dataset_id: &str,
+    input: &pb::ManifestFileInput,
+) -> Result<(), CatalogError> {
     validate_path_segment("file_id", &input.file_id)?;
-    if input.s3_path.is_empty() {
+    validate_data_path(tenant_id, dataset_id, &input.s3_path)?;
+    if input.key_version == 0 {
         return Err(CatalogError::InvalidInput(
-            "manifest file s3_path must not be empty".into(),
+            "manifest file key_version must be >= 1".into(),
         ));
     }
     if input.hr > 23 {
@@ -1824,6 +2044,44 @@ fn validate_manifest_file_input(input: &pb::ManifestFileInput) -> Result<(), Cat
         return Err(CatalogError::InvalidInput(
             "manifest file min_ts_ns must be <= max_ts_ns".into(),
         ));
+    }
+    let stats = FileStats::from_json(&input.stats_json)
+        .map_err(|s| CatalogError::InvalidInput(s.message().to_owned()))?;
+    if stats.min_ts_ns > stats.max_ts_ns {
+        return Err(CatalogError::InvalidInput(
+            "file stats min_ts_ns must be <= max_ts_ns".into(),
+        ));
+    }
+    for (label, lo, hi) in [
+        (
+            "service",
+            stats.min_service.as_deref(),
+            stats.max_service.as_deref(),
+        ),
+        (
+            "index_key",
+            stats.min_index_key.as_deref(),
+            stats.max_index_key.as_deref(),
+        ),
+        (
+            "trace_id",
+            stats.min_trace_id.as_deref(),
+            stats.max_trace_id.as_deref(),
+        ),
+    ] {
+        match (lo, hi) {
+            (Some(min), Some(max)) if min > max => {
+                return Err(CatalogError::InvalidInput(format!(
+                    "file stats min_{label} must be <= max_{label}"
+                )));
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(CatalogError::InvalidInput(format!(
+                    "file stats min_{label} and max_{label} must both be present or both absent"
+                )));
+            }
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -1901,17 +2159,17 @@ fn stats_match_filters(stats: &FileStats, req: &QueryPlanRequest) -> bool {
 }
 
 fn take_compaction_batch(
-    inputs: Vec<pb::CompactFileInput>,
+    inputs: Vec<(String, pb::CompactFileInput)>,
     target_bytes: u64,
-) -> Vec<pb::CompactFileInput> {
+) -> Vec<(String, pb::CompactFileInput)> {
     let mut out = Vec::new();
     let mut bytes = 0u64;
-    for item in inputs {
-        if !out.is_empty() && bytes.saturating_add(item.byte_size) > target_bytes {
+    for entry in inputs {
+        if !out.is_empty() && bytes.saturating_add(entry.1.byte_size) > target_bytes {
             break;
         }
-        bytes = bytes.saturating_add(item.byte_size);
-        out.push(item);
+        bytes = bytes.saturating_add(entry.1.byte_size);
+        out.push(entry);
     }
     out
 }

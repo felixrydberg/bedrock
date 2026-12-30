@@ -240,11 +240,6 @@ pub fn decrypt(
 }
 
 /// Validates the envelope header and length and returns its [`KeyVersion`] without decrypting.
-pub fn key_version(ciphertext: &[u8]) -> Result<KeyVersion, CryptoError> {
-    parse_header(ciphertext)
-}
-
-/// Validates the envelope header and length and returns its [`KeyVersion`] without decrypting.
 pub fn peek_key_version(ciphertext: &[u8]) -> Result<KeyVersion, CryptoError> {
     parse_header(ciphertext)
 }

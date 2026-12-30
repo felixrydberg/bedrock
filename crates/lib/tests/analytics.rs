@@ -772,7 +772,7 @@ mod cas_tests {
         let us_provider = Arc::new(SimKeyProvider::new("sim-us"));
         let providers = RegionKeyProviders::new()
             .with_region("eu", eu_provider.clone())
-            .with_region("us", us_provider);
+            .with_region("us", us_provider.clone());
 
         let eu_kek_v1 = KekRef::new("sim://eu/transit/kek-1").unwrap();
         let eu_kek_v2 = KekRef::new("sim://eu/transit/kek-2").unwrap();
@@ -815,11 +815,13 @@ mod cas_tests {
             .await
             .unwrap();
 
-        // Foreign region is rejected with RegionDenied.
+        // Foreign region is rejected with RegionDenied and zero cross-region KMS calls.
         assert!(matches!(
             manager.rewrap_kek(&ds_id, "us", &us_kek, &providers).await,
             Err(CryptoError::RegionDenied { .. })
         ));
+        assert_eq!(us_provider.unwrap_count(), 0);
+        assert_eq!(us_provider.wrap_count(), 0);
 
         let rewrapped = manager
             .rewrap_kek(&ds_id, "eu", &eu_kek_v2, &providers)
@@ -946,8 +948,8 @@ async fn catalog_crypto_domain_separation_rotation_and_aad_tampering() {
     let ct_v2 =
         encrypt_catalog_object(&dek, "t1", "eu_ds1", "root", "current", v2, plaintext).unwrap();
 
-    assert_eq!(aead::key_version(&ct_v1).unwrap(), v1);
-    assert_eq!(aead::key_version(&ct_v2).unwrap(), v2);
+    assert_eq!(aead::peek_key_version(&ct_v1).unwrap(), v1);
+    assert_eq!(aead::peek_key_version(&ct_v2).unwrap(), v2);
     assert!(
         !ct_v1
             .windows(b"secret_manifest_id_xyz".len())
@@ -998,7 +1000,9 @@ mod s3_catalog_tests {
     };
     use bedrock_lib::crypto::cache::{DekCache, DekCacheConfig};
     use bedrock_lib::crypto::sim::SimKeyProvider;
-    use bedrock_lib::crypto::{Dek, KekRef, KeyProvider, KeyVersion, RegionKeyProviders};
+    use bedrock_lib::crypto::{
+        CryptoError, Dek, KekRef, KeyProvider, KeyVersion, RegionKeyProviders,
+    };
     use prost::Message;
 
     use super::test_regions;
@@ -1191,8 +1195,9 @@ mod s3_catalog_tests {
             .list_prefix(&format!("{tenant}/{ds_id}/"))
             .await
             .unwrap();
+        let deletes_before = store.deleted_order().len();
 
-        // Rule 7 & 8: AlreadyRegistered, Gap, Overlap are no-ops and clean up orphan manifests.
+        // Rule 7 & 8: AlreadyRegistered, Gap, Overlap are no-ops and pre-check avoids writing child manifests.
         let dup = make_file(
             &tenant,
             &ds_id,
@@ -1233,6 +1238,11 @@ mod s3_catalog_tests {
         assert_eq!(
             objects_before, objects_after,
             "orphan manifests must be deleted"
+        );
+        assert_eq!(
+            store.deleted_order().len(),
+            deletes_before,
+            "pre-check must avoid writing orphan manifests on AlreadyRegistered/Gap/Overlap"
         );
 
         // Rule 9: second DC source WAL has an independent watermark.
@@ -1707,16 +1717,36 @@ mod s3_catalog_tests {
             .unwrap();
         let root_ct = store.get_raw(&root_path).unwrap();
         assert_eq!(
-            aead::key_version(&root_ct).unwrap(),
+            aead::peek_key_version(&root_ct).unwrap(),
             KeyVersion::new(2).unwrap()
         );
 
-        // LRU manifest cache stays bounded at capacity 2 after registering 3 manifests.
+        // LRU manifest cache stays bounded at exactly capacity 2 after registering 3 manifests.
         catalog
             .register_file(&tenant, &ds_id, &dc1, 2, 3, vec![f3])
             .await
             .unwrap();
-        assert!(catalog.manifest_cache_len() <= 2);
+        assert_eq!(catalog.manifest_cache_len(), 2);
+
+        // After rotating to v2 and evicting f1 from the LRU manifest cache, plan_query must
+        // reload and decrypt f1's v1 manifest from S3.
+        let reloaded_v1 = catalog
+            .plan_query(
+                &tenant,
+                &ds_id,
+                QueryPlanRequest {
+                    table: TableKind::Logs,
+                    start_ts_ns: t0,
+                    end_ts_ns: t0 + 1_000,
+                    service_name: Some("alpha".into()),
+                    index_key: None,
+                    trace_id: Some("trace-1".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(reloaded_v1.len(), 1);
+        assert_eq!(reloaded_v1[0].file_id, "f1");
 
         // Stats pruning returns only matching file.
         let matched = catalog
@@ -1794,5 +1824,632 @@ mod s3_catalog_tests {
         );
         assert_eq!(catalog.root_cache_len(), 0);
         assert_eq!(catalog.manifest_cache_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn validation_compaction_collisions_and_plan_compactions_chunk_ids() {
+        let (tenant, ds_id, store, catalog, _, _, _, _) = setup_catalog(S3CatalogConfig {
+            compaction_target_bytes: 150,
+            compaction_min_files: 2,
+            ..S3CatalogConfig::default()
+        })
+        .await;
+        let t0 = 1_767_000_000_000_000_000i64;
+        let dc1 = source_id("eu", "eu-dc1", 0);
+
+        let valid = make_file(
+            &tenant,
+            &ds_id,
+            "f-valid",
+            TableKind::Events,
+            t0,
+            0,
+            60,
+            None,
+            Some("k1"),
+            None,
+        );
+
+        // Reject cross-tenant, traversal, and _catalog/ s3_paths, key_version == 0, and bad FileStats.
+        let mut cross_tenant = valid.clone();
+        cross_tenant.s3_path = format!("other/{ds_id}/dt=2025-12-29/hr=09/f.parquet");
+        let mut traversal = valid.clone();
+        traversal.s3_path = format!("{tenant}/{ds_id}/dt=2025-12-29/../f.parquet");
+        let mut catalog_path = valid.clone();
+        catalog_path.s3_path = format!("{tenant}/{ds_id}/_catalog/current.bin");
+        let mut bad_kv = valid.clone();
+        bad_kv.key_version = 0;
+        let mut bad_stats_order = valid.clone();
+        bad_stats_order.stats_json = serde_json::to_string(&FileStats {
+            row_count: 1,
+            min_ts_ns: t0,
+            max_ts_ns: t0 + 1,
+            committed_at_min_ms: 0,
+            min_service: Some("z".into()),
+            max_service: Some("a".into()),
+            min_index_key: None,
+            max_index_key: None,
+            min_trace_id: None,
+            max_trace_id: None,
+        })
+        .unwrap();
+        let mut bad_stats_half = valid.clone();
+        bad_stats_half.stats_json = serde_json::to_string(&FileStats {
+            row_count: 1,
+            min_ts_ns: t0,
+            max_ts_ns: t0 + 1,
+            committed_at_min_ms: 0,
+            min_service: Some("a".into()),
+            max_service: None,
+            min_index_key: None,
+            max_index_key: None,
+            min_trace_id: None,
+            max_trace_id: None,
+        })
+        .unwrap();
+
+        for bad in [
+            cross_tenant,
+            traversal,
+            catalog_path.clone(),
+            bad_kv,
+            bad_stats_order,
+            bad_stats_half,
+        ] {
+            assert!(
+                matches!(
+                    catalog
+                        .register_file(&tenant, &ds_id, &dc1, 0, 1, vec![bad])
+                        .await,
+                    Err(CatalogError::InvalidInput(_))
+                ),
+                "expected InvalidInput"
+            );
+        }
+
+        // Register three manifests: f1 (60B), f2 (60B), f3 (100B). With target 150B,
+        // plan_compactions must pick only [f1, f2] and exclude f3's manifest_id!
+        let f1 = make_file(
+            &tenant,
+            &ds_id,
+            "f1",
+            TableKind::Events,
+            t0,
+            0,
+            60,
+            None,
+            None,
+            None,
+        );
+        let f2 = make_file(
+            &tenant,
+            &ds_id,
+            "f2",
+            TableKind::Events,
+            t0 + 1000,
+            0,
+            60,
+            None,
+            None,
+            None,
+        );
+        let f3 = make_file(
+            &tenant,
+            &ds_id,
+            "f3",
+            TableKind::Events,
+            t0 + 2000,
+            0,
+            100,
+            None,
+            None,
+            None,
+        );
+        let f_keep = make_file(
+            &tenant,
+            &ds_id,
+            "f-keep",
+            TableKind::Events,
+            t0 + 3_600_000_000_000,
+            0,
+            10,
+            None,
+            None,
+            None,
+        );
+        let RegisterOutcome::Registered {
+            manifest_ids: m1_ids,
+            ..
+        } = catalog
+            .register_file(
+                &tenant,
+                &ds_id,
+                &dc1,
+                0,
+                1,
+                vec![f1.clone(), f_keep.clone()],
+            )
+            .await
+            .unwrap()
+        else {
+            panic!();
+        };
+        let RegisterOutcome::Registered {
+            manifest_ids: m2_ids,
+            ..
+        } = catalog
+            .register_file(&tenant, &ds_id, &dc1, 1, 2, vec![f2.clone()])
+            .await
+            .unwrap()
+        else {
+            panic!();
+        };
+        let RegisterOutcome::Registered {
+            manifest_ids: m3_ids,
+            ..
+        } = catalog
+            .register_file(&tenant, &ds_id, &dc1, 2, 3, vec![f3.clone()])
+            .await
+            .unwrap()
+        else {
+            panic!();
+        };
+        let m1 = m1_ids[0].clone();
+        let m2 = m2_ids[0].clone();
+        let m3 = m3_ids[0].clone();
+
+        let now_ms = (t0 / 1_000_000) + 10_000_000;
+        let plans = catalog
+            .plan_compactions(&tenant, &ds_id, now_ms, 60_000)
+            .await
+            .unwrap();
+        assert_eq!(plans.len(), 1);
+        let ids: Vec<&str> = plans[0]
+            .input_files
+            .iter()
+            .map(|f| f.file_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["f1", "f2"]);
+        assert!(plans[0].input_manifest_ids.contains(&m1));
+        assert!(plans[0].input_manifest_ids.contains(&m2));
+        assert!(!plans[0].input_manifest_ids.contains(&m3));
+
+        // commit_compaction rejects:
+        // - replaced_file_ids not in input_manifest_ids
+        // - output s3_path escaping dataset prefix / _catalog/
+        // - output colliding with replaced s3_path or surviving file_id/s3_path
+        // - duplicate output file_id or s3_path
+        let out_ok = make_file(
+            &tenant,
+            &ds_id,
+            "f-out",
+            TableKind::Events,
+            t0,
+            1,
+            80,
+            None,
+            None,
+            None,
+        );
+        assert!(matches!(
+            catalog
+                .commit_compaction(
+                    &tenant,
+                    &ds_id,
+                    CommitCompactionRequest {
+                        input_manifest_ids: vec![m1.clone(), m2.clone()],
+                        replaced_file_ids: vec!["not-present".into()],
+                        output_files: vec![out_ok.clone()],
+                        now_ms,
+                        grace_ms: 60_000,
+                    },
+                )
+                .await,
+            Err(CatalogError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            catalog
+                .commit_compaction(
+                    &tenant,
+                    &ds_id,
+                    CommitCompactionRequest {
+                        input_manifest_ids: vec![m1.clone(), m2.clone()],
+                        replaced_file_ids: vec!["f1".into(), "f2".into()],
+                        output_files: vec![catalog_path],
+                        now_ms,
+                        grace_ms: 60_000,
+                    },
+                )
+                .await,
+            Err(CatalogError::InvalidInput(_))
+        ));
+        let mut collides_replaced = out_ok.clone();
+        collides_replaced.s3_path = f1.s3_path.clone();
+        let mut collides_surviving_id = out_ok.clone();
+        collides_surviving_id.file_id = f_keep.file_id.clone();
+        let mut collides_surviving_path = out_ok.clone();
+        collides_surviving_path.s3_path = f_keep.s3_path.clone();
+        for bad_out in [
+            collides_replaced,
+            collides_surviving_id,
+            collides_surviving_path,
+        ] {
+            assert!(matches!(
+                catalog
+                    .commit_compaction(
+                        &tenant,
+                        &ds_id,
+                        CommitCompactionRequest {
+                            input_manifest_ids: vec![m1.clone(), m2.clone()],
+                            replaced_file_ids: vec!["f1".into(), "f2".into()],
+                            output_files: vec![bad_out],
+                            now_ms,
+                            grace_ms: 60_000,
+                        },
+                    )
+                    .await,
+                Err(CatalogError::InvalidInput(_))
+            ));
+        }
+        let mut dup_out_path = out_ok.clone();
+        dup_out_path.file_id = "f-out-2".into();
+        for outputs in [
+            vec![out_ok.clone(), out_ok.clone()],
+            vec![out_ok, dup_out_path],
+        ] {
+            assert!(matches!(
+                catalog
+                    .commit_compaction(
+                        &tenant,
+                        &ds_id,
+                        CommitCompactionRequest {
+                            input_manifest_ids: vec![m1.clone(), m2.clone()],
+                            replaced_file_ids: vec!["f1".into(), "f2".into()],
+                            output_files: outputs,
+                            now_ms,
+                            grace_ms: 60_000,
+                        },
+                    )
+                    .await,
+                Err(CatalogError::InvalidInput(_))
+            ));
+        }
+
+        // compact_manifests rejects mismatched (table, tier).
+        let f_log = make_file(
+            &tenant,
+            &ds_id,
+            "f-log",
+            TableKind::Logs,
+            t0,
+            0,
+            50,
+            Some("svc"),
+            None,
+            None,
+        );
+        let RegisterOutcome::Registered {
+            manifest_ids: log_ids,
+            ..
+        } = catalog
+            .register_file(&tenant, &ds_id, &dc1, 3, 4, vec![f_log])
+            .await
+            .unwrap()
+        else {
+            panic!();
+        };
+        assert!(matches!(
+            catalog
+                .compact_manifests(
+                    &tenant,
+                    &ds_id,
+                    vec![m2.clone(), log_ids[0].clone()],
+                    now_ms,
+                    60_000
+                )
+                .await,
+            Err(CatalogError::InvalidInput(_))
+        ));
+
+        // Corrupting a manifest in the store must never poison run_gc or caches.
+        let f_t1 = make_file(
+            &tenant,
+            &ds_id,
+            "f-t1",
+            TableKind::Events,
+            t0,
+            1,
+            50,
+            None,
+            None,
+            None,
+        );
+        let RegisterOutcome::Registered {
+            manifest_ids: t1_ids,
+            ..
+        } = catalog
+            .register_file(&tenant, &ds_id, &dc1, 4, 5, vec![f_t1])
+            .await
+            .unwrap()
+        else {
+            panic!();
+        };
+        assert!(matches!(
+            catalog
+                .compact_manifests(&tenant, &ds_id, vec![m3, t1_ids[0].clone()], now_ms, 60_000)
+                .await,
+            Err(CatalogError::InvalidInput(_))
+        ));
+        assert!(store.contains(&catalog_manifest_path(&tenant, &ds_id, &m2).unwrap()));
+    }
+
+    #[tokio::test]
+    async fn revocation_on_caches_corruption_isolation_and_query_edge_cases() {
+        use bedrock_lib::crypto::records::{KeyVersionEntry, RecordState, TenantKeyRecord};
+
+        let regions = test_regions();
+        let tenant1 = "t1".to_owned();
+        let tenant2 = "t2".to_owned();
+        let ds1 = ActorId::unique(&regions, "eu").unwrap().to_string();
+        let ds2 = ActorId::unique(&regions, "eu").unwrap().to_string();
+        let eu_provider = Arc::new(SimKeyProvider::new("sim-eu"));
+        let eu_kek = KekRef::new("sim://eu/transit/kek").unwrap();
+        let dek1 = Dek::generate();
+        let dek2 = Dek::generate();
+        let w1 = eu_provider.wrap(&eu_kek, &dek1).await.unwrap();
+        let w2 = eu_provider.wrap(&eu_kek, &dek2).await.unwrap();
+        let datasets = Arc::new(Mutex::new(BTreeMap::from([
+            (
+                ds1.clone(),
+                AnalyticsDatasetKeys {
+                    format_version: KEY_VERSION,
+                    tenant_id: tenant1.clone(),
+                    dataset_id: ds1.clone(),
+                    home_region: "eu".into(),
+                    active_version: 1,
+                    versions: vec![AnalyticsKeyVersion {
+                        key_version: 1,
+                        wrapped_dek: w1.into_bytes(),
+                        kek_ref: eu_kek.as_str().into(),
+                        created_at_ms: 1,
+                    }],
+                    updated_at_ms: 1,
+                },
+            ),
+            (
+                ds2.clone(),
+                AnalyticsDatasetKeys {
+                    format_version: KEY_VERSION,
+                    tenant_id: tenant2.clone(),
+                    dataset_id: ds2.clone(),
+                    home_region: "eu".into(),
+                    active_version: 1,
+                    versions: vec![AnalyticsKeyVersion {
+                        key_version: 1,
+                        wrapped_dek: w2.into_bytes(),
+                        kek_ref: eu_kek.as_str().into(),
+                        created_at_ms: 1,
+                    }],
+                    updated_at_ms: 1,
+                },
+            ),
+        ])));
+        let tenants = Arc::new(Mutex::new(BTreeMap::new()));
+        let providers = Arc::new(RegionKeyProviders::new().with_region("eu", eu_provider));
+        let cache = Arc::new(DekCache::new(DekCacheConfig::default()));
+        let resolver = Arc::new(AnalyticsKeyResolver::in_memory(
+            cache,
+            providers,
+            "eu",
+            datasets,
+            tenants.clone(),
+        ));
+        let store = Arc::new(MemoryCatalogStore::new());
+        let catalog = Arc::new(S3Catalog::new(
+            store.clone(),
+            resolver,
+            S3CatalogConfig::default(),
+        ));
+        let dc1 = source_id("eu", "eu-dc1", 0);
+
+        // Edge cases for plan_query: negative timestamps, == boundaries, index_key, None stats, table pruning.
+        let neg_ts = -1_000_000_000i64;
+        let f_neg = make_file(
+            &tenant1,
+            &ds1,
+            "f-neg",
+            TableKind::Events,
+            neg_ts,
+            0,
+            50,
+            None,
+            Some("idx-x"),
+            None,
+        );
+        let f_no_stats = make_file(
+            &tenant1,
+            &ds1,
+            "f-none",
+            TableKind::Events,
+            neg_ts + 10_000,
+            0,
+            50,
+            None,
+            None,
+            None,
+        );
+        store.put_raw(&f_neg.s3_path, b"neg".to_vec());
+        catalog
+            .register_file(&tenant1, &ds1, &dc1, 0, 1, vec![f_neg, f_no_stats])
+            .await
+            .unwrap();
+
+        // Exact equality boundary (end_ts_ns == min_ts_ns) matches f-neg only.
+        let eq_hits = catalog
+            .plan_query(
+                &tenant1,
+                &ds1,
+                QueryPlanRequest {
+                    table: TableKind::Events,
+                    start_ts_ns: neg_ts - 500,
+                    end_ts_ns: neg_ts,
+                    service_name: None,
+                    index_key: Some("idx-x".into()),
+                    trace_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(eq_hits.len(), 1);
+        assert_eq!(eq_hits[0].file_id, "f-neg");
+
+        // Wrong table prunes everything.
+        let wrong_table = catalog
+            .plan_query(
+                &tenant1,
+                &ds1,
+                QueryPlanRequest {
+                    table: TableKind::Metrics,
+                    start_ts_ns: neg_ts - 500,
+                    end_ts_ns: neg_ts + 50_000,
+                    service_name: None,
+                    index_key: None,
+                    trace_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(wrong_table.is_empty());
+
+        // Populate ds2 cache and confirm purge_dataset on ds2 leaves ds1 completely intact.
+        let f_ds2 = make_file(
+            &tenant2,
+            &ds2,
+            "f-ds2",
+            TableKind::Events,
+            1000,
+            0,
+            50,
+            None,
+            None,
+            None,
+        );
+        store.put_raw(&f_ds2.s3_path, b"ds2".to_vec());
+        catalog
+            .register_file(&tenant2, &ds2, &dc1, 0, 1, vec![f_ds2.clone()])
+            .await
+            .unwrap();
+        assert_eq!(catalog.root_cache_len(), 2);
+        assert_eq!(catalog.manifest_cache_len(), 2);
+
+        catalog.purge_dataset(&tenant2, &ds2).await.unwrap();
+        assert_eq!(catalog.root_cache_len(), 1);
+        assert_eq!(catalog.manifest_cache_len(), 1);
+        assert_eq!(
+            catalog.get_watermark(&tenant1, &ds1, &dc1).await.unwrap(),
+            1
+        );
+        assert!(!store.contains(&f_ds2.s3_path));
+
+        // Corrupt bytes for a fresh ds3 must never be inserted into caches.
+        let bad_root = catalog_root_path(&tenant2, &ds2).unwrap();
+        store.put_raw(&bad_root, b"corrupt-bytes".to_vec());
+        assert!(matches!(
+            catalog.read_root(&tenant2, &ds2).await,
+            Err(CatalogError::Crypto(CryptoError::Corruption(_)))
+        ));
+        assert_eq!(catalog.root_cache_len(), 1);
+
+        // Revoking tenant1 must fail BOTH 304 NotModified (get_watermark) AND manifest_cache hits (plan_query)
+        // and evict tenant1's dataset from both caches.
+        tenants.lock().unwrap().insert(
+            (tenant1.clone(), "eu".into()),
+            TenantKeyRecord {
+                tenant_id: tenant1.clone(),
+                region: "eu".into(),
+                active_version: 1,
+                state: RecordState::Revoked as i32,
+                versions: vec![KeyVersionEntry {
+                    key_version: 1,
+                    kek_ref: eu_kek.as_str().into(),
+                    wrapped_dek: vec![],
+                    created_at_ms: 1,
+                }],
+                updated_at_ms: 2,
+            },
+        );
+        let nm_before = store.not_modified_count();
+        assert!(matches!(
+            catalog.get_watermark(&tenant1, &ds1, &dc1).await,
+            Err(CatalogError::Crypto(CryptoError::Revoked { .. }))
+        ));
+        assert_eq!(store.not_modified_count(), nm_before + 1);
+        assert_eq!(catalog.root_cache_len(), 0);
+        assert_eq!(catalog.manifest_cache_len(), 0);
+
+        assert!(matches!(
+            catalog
+                .plan_query(
+                    &tenant1,
+                    &ds1,
+                    QueryPlanRequest {
+                        table: TableKind::Events,
+                        start_ts_ns: neg_ts,
+                        end_ts_ns: neg_ts + 50_000,
+                        service_name: None,
+                        index_key: None,
+                        trace_id: None,
+                    },
+                )
+                .await,
+            Err(CatalogError::Crypto(CryptoError::Revoked { .. }))
+        ));
+    }
+
+    #[test]
+    fn analytics_dataset_keys_validate_edge_cases() {
+        let base = AnalyticsDatasetKeys {
+            format_version: KEY_VERSION,
+            tenant_id: "t1".into(),
+            dataset_id: "eu_ds1".into(),
+            home_region: "eu".into(),
+            active_version: 1,
+            versions: vec![AnalyticsKeyVersion {
+                key_version: 1,
+                wrapped_dek: vec![1u8; 8],
+                kek_ref: "sim://eu/transit/kek".into(),
+                created_at_ms: 1,
+            }],
+            updated_at_ms: 1,
+        };
+        base.validate().unwrap();
+
+        let mut wrong_fmt = base.clone();
+        wrong_fmt.format_version = 99;
+        assert!(wrong_fmt.validate().is_err());
+
+        let mut missing_active = base.clone();
+        missing_active.active_version = 2;
+        assert!(missing_active.validate().is_err());
+
+        let mut dup_versions = base.clone();
+        dup_versions.versions.push(base.versions[0].clone());
+        assert!(dup_versions.validate().is_err());
+
+        let mut non_inc = base.clone();
+        non_inc.versions.insert(
+            0,
+            AnalyticsKeyVersion {
+                key_version: 2,
+                wrapped_dek: vec![2u8; 8],
+                kek_ref: "sim://eu/transit/kek".into(),
+                created_at_ms: 2,
+            },
+        );
+        assert!(non_inc.validate().is_err());
+
+        let mut bad_kek = base;
+        bad_kek.versions[0].kek_ref = String::new();
+        assert!(bad_kek.validate().is_err());
     }
 }

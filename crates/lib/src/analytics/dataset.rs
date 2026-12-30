@@ -32,6 +32,8 @@ pub enum DatasetState {
 /// `tenant` and `home_region` are immutable once created. Every dataset (customer and `_system`)
 /// is strictly pinned to its `home_region`: WAL buffering, encryption, catalog/Parquet storage,
 /// compaction, and queries all run inside `home_region`.
+///
+/// Retired protobuf field tags: `5` (`jurisdiction_pinned`) and `7` (`catalog_sharding`).
 #[derive(Clone, PartialEq, Message)]
 pub struct AnalyticsDataset {
     #[prost(uint32, tag = "1")]

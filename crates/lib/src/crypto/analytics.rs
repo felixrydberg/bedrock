@@ -429,7 +429,7 @@ enum AnalyticsKeySource {
 
 /// Resolves analytics dataset DEKs strictly against `local_region` KMS providers.
 ///
-/// Never makes cross-region KMS calls: if `local_region` is absent from `wrapped_deks`, returns
+/// Never makes cross-region KMS calls: if `record.home_region != self.local_region`, returns
 /// [`CryptoError::RegionDenied`].
 pub struct AnalyticsKeyResolver {
     source: AnalyticsKeySource,
@@ -695,7 +695,7 @@ pub fn decrypt_catalog_object(
     object_id: &str,
     ciphertext: &[u8],
 ) -> Result<(KeyVersion, Zeroizing<Vec<u8>>), CryptoError> {
-    let version = aead::key_version(ciphertext)?;
+    let version = aead::peek_key_version(ciphertext)?;
     let subkey = derive_catalog_key(dek, dataset_id);
     let aad = Aad::analytics_catalog(tenant_id, dataset_id, object_kind, object_id, version);
     aead::decrypt(&subkey, Some(version), &aad, ciphertext)
