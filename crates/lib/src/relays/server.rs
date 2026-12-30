@@ -109,6 +109,12 @@ impl pb::relay_server::Relay for Hub {
                     crate::datasets::capabilities::COMPUTE,
                 ]
                 .contains(&caller.service.as_str()),
+                crate::datasets::capabilities::ANALYTICS => [
+                    crate::datasets::capabilities::ANALYTICS,
+                    crate::datasets::capabilities::COMPUTE,
+                    crate::datasets::capabilities::GATEWAY,
+                ]
+                .contains(&caller.service.as_str()),
                 crate::datasets::capabilities::GATEWAY => caller.service == wanted,
                 _ => false,
             };

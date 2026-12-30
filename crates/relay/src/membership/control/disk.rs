@@ -6,6 +6,7 @@ use raft::eraftpb::{ConfState, Entry, EntryType, HardState, Snapshot};
 use sha2::{Digest, Sha256};
 use tonic::Status;
 
+use bedrock_lib::datasets::capabilities::ANALYTICS;
 use bedrock_lib::membership::{DATASET, SERVICES, namespace, token, validate_drain};
 use bedrock_lib::reconciliation::drain::{Drain, Scope};
 use bedrock_lib::replication::raft::{self as raft_core, Machine};
@@ -35,7 +36,7 @@ struct Checked {
     digest: Vec<u8>,
 }
 
-fn checked(payload: Vec<u8>) -> Vec<u8> {
+pub(super) fn checked(payload: Vec<u8>) -> Vec<u8> {
     Checked {
         digest: Sha256::digest(&payload).to_vec(),
         payload,
@@ -118,7 +119,7 @@ pub(super) struct Disk {
     #[prost(uint64, tag = "8")]
     truncated_term: u64,
     #[prost(message, optional, tag = "9")]
-    state: Option<State>,
+    pub(super) state: Option<State>,
     #[prost(string, tag = "10")]
     region: String,
     #[prost(string, tag = "11")]
@@ -194,7 +195,7 @@ impl ControlSaved for Saved {
             saved.persist(engine)?;
             return Ok(saved);
         };
-        let disk = Disk::decode(unchecked(&bytes)?.as_slice()).map_err(|e| e.to_string())?;
+        let mut disk = Disk::decode(unchecked(&bytes)?.as_slice()).map_err(|e| e.to_string())?;
         if disk.version != 1
             || disk.region != config.region
             || disk.dc != config.dc
@@ -204,6 +205,9 @@ impl ControlSaved for Saved {
             || disk.voter_ids != config.voter_ids
         {
             return Err("control disk format/cell/voter configuration mismatch".into());
+        }
+        if let Some(state) = &mut disk.state {
+            add_analytics(state, &disk.cell);
         }
         let saved = Self {
             hard: HardState::parse_from_bytes(&disk.hard).map_err(|e| e.to_string())?,
@@ -223,12 +227,13 @@ impl ControlSaved for Saved {
         let state = self.disk.state.as_ref().ok_or("missing control state")?;
         validate_state(state, &self.disk.cell)?;
         self.validate_raft()?;
-        if state.applied > 0
-            && State::decode(unchecked(&self.snapshot.data)?.as_slice())
-                .map_err(|e| e.to_string())?
-                != *state
-        {
-            return Err("control snapshot differs from applied state".into());
+        if state.applied > 0 {
+            let mut snapshot = State::decode(unchecked(&self.snapshot.data)?.as_slice())
+                .map_err(|e| e.to_string())?;
+            add_analytics(&mut snapshot, &self.disk.cell);
+            if snapshot != *state {
+                return Err("control snapshot differs from applied state".into());
+            }
         }
         Ok(())
     }
@@ -238,6 +243,15 @@ fn conf(count: usize) -> ConfState {
     let mut state = ConfState::default();
     state.set_voters((1..=count as u64).collect());
     state
+}
+
+/// Adds the empty `analytics` namespace to a state written before that service existed (#232). Any other missing
+/// namespace is lost state, which [`validate_state`] refuses.
+fn add_analytics(state: &mut State, cell: &str) {
+    state
+        .namespaces
+        .entry(namespace(ANALYTICS, cell))
+        .or_default();
 }
 
 fn validate_state(state: &State, cell: &str) -> Result<(), String> {
@@ -525,8 +539,9 @@ impl Machine for Disk {
     }
 
     fn restore(&mut self, snapshot: &Snapshot) -> Result<(), String> {
-        let state =
+        let mut state =
             State::decode(unchecked(&snapshot.data)?.as_slice()).map_err(|e| e.to_string())?;
+        add_analytics(&mut state, &self.cell);
         validate_state(&state, &self.cell)?;
         if state.applied != snapshot.get_metadata().index
             || state.term != snapshot.get_metadata().term

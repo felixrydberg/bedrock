@@ -17,6 +17,7 @@ pub mod membership;
 pub mod node;
 pub mod placement;
 pub mod queue;
+pub mod ranges;
 pub mod ratelimit;
 pub mod ray;
 pub mod reads;

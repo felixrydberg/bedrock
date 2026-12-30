@@ -1667,8 +1667,8 @@ async fn routes_return_a_services_published_namespace_to_callers_in_the_cell() {
             value: b"quicksilver.cell".to_vec(),
         }]
     );
-    // All registered services may read every local table. Across cells only volume/compute read volume, and
-    // Gateways read Gateway tables (#148 / S-20b, #113 / S-05, #89 / B-57).
+    // All registered services may read every local table. Across cells, volume/compute read volume,
+    // analytics/compute/gateway read analytics, and Gateways read Gateway tables (#148 / S-20b, #113 / S-05, #89 / B-57, #232).
     for service in crate::membership::SERVICES {
         for wanted in crate::membership::SERVICES {
             for cell in ["cell", "other"] {
@@ -1677,6 +1677,8 @@ async fn routes_return_a_services_published_namespace_to_callers_in_the_cell() {
                     .await;
                 let allowed = cell == "cell"
                     || (wanted == "volume" && matches!(service, "volume" | "compute"))
+                    || (wanted == "analytics"
+                        && matches!(service, "analytics" | "compute" | "gateway"))
                     || (wanted == "gateway" && service == "gateway");
                 if allowed {
                     let reply = result.unwrap().into_inner();

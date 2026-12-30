@@ -5,7 +5,7 @@ use bedrock_lib::auth::{self, ApiKey};
 use bedrock_lib::cdn::{Hash, PathRow};
 use bedrock_lib::client::Table;
 use bedrock_lib::d1::Database;
-use bedrock_lib::datasets::capabilities::{AUTH, CDN, QUICKSILVER};
+use bedrock_lib::datasets::capabilities::{ANALYTICS, AUTH, CDN, QUICKSILVER};
 use bedrock_lib::deploy::{Deployment, Missing, State};
 use bedrock_lib::placement;
 use bedrock_lib::queue::Queue;
@@ -257,9 +257,10 @@ fn path(value: &[u8]) -> Decoded {
 }
 
 /// Whether the service has members and all of them are ready with nothing quarantined, by a relay that is up to date.
-pub fn healthy(table: &Table) -> bool {
+/// A cluster may run without `analytics`, whose binary does not exist yet (#232).
+pub fn healthy(service: &str, table: &Table) -> bool {
     table.current
-        && !table.members.is_empty()
+        && (!table.members.is_empty() || service == ANALYTICS)
         && (table.members.values())
             .all(|m| m.status == pb::member::Status::Ready as i32 && m.unhealthy.is_empty())
 }

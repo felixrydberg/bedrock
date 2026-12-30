@@ -332,6 +332,11 @@ This replaces API-backed membership configuration. The obsolete `membership.api`
 need a deliberate cutover: retain required operator drain intent, initialize the local quorum and restart dependent control
 views. There is no automatic import of old API membership history and no supported mixed-version rolling cutover.
 
+Adding a service adds a control namespace. Relays that know `analytics` (#232) add its empty namespace when they open a
+six-service disk or install a six-service snapshot; any other missing namespace is refused. Upgrade all of a cell's relays
+together. An older relay stops when it receives a seven-service snapshot or an entry in the `analytics` namespace, and
+recovers once upgraded. There is no rollback: an older binary refuses a control disk that a newer one has written.
+
 ## Model
 
 `membership.tla` abstracts the mesh and the reconciliation pass as atomic. Relays are numbers; selecting the lowest live

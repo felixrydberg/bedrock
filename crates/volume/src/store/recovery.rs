@@ -313,7 +313,7 @@ impl Store {
                 (STALE, &mut marks.stale),
             ] {
                 if let Some(bytes) = self.engine.get(key)? {
-                    *spans = Spans::decode(&bytes)?;
+                    *spans = Spans::decode(&bytes, "volume")?;
                 }
             }
             if let Some(seals) = self.engine.get(SEALS)? {
