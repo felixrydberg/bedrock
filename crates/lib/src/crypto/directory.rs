@@ -1,6 +1,8 @@
 //! Optimistic-concurrency manager and cached resolver for regional tenant keys (#231 / E-02).
 
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(any(test, madsim, feature = "test-support"))]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};

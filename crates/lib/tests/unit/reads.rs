@@ -270,8 +270,7 @@ fn api_caller_reads_quicksilver_in_own_cell_only() {
         node_id: "api-1".into(),
         hosts: Vec::new(),
     };
-    let same_cell = reads.open(Some(&caller("c1")), DS).err().unwrap();
-    assert_ne!(same_cell.code(), tonic::Code::PermissionDenied);
+    assert!(reads.open(Some(&caller("c1")), DS).is_ok());
     assert_eq!(
         reads.open(Some(&caller("c2")), DS).err().unwrap().code(),
         tonic::Code::PermissionDenied

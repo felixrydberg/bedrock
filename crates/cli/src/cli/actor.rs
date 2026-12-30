@@ -564,6 +564,7 @@ pub(super) struct Database {
     /// Pages before `next` that have no value.
     gaps: Vec<Range<u32>>,
     size: Option<u64>,
+    encrypted: bool,
 }
 
 impl Database {
@@ -573,6 +574,7 @@ impl Database {
             next: 0,
             gaps: Vec::new(),
             size: None,
+            encrypted: false,
         }
     }
 
@@ -580,7 +582,11 @@ impl Database {
         for value in values {
             let bytes = value.value.as_deref().unwrap_or_default();
             if value.key == SQLITE_SIZE_KEY {
-                self.size = bytes.try_into().ok().map(u64::from_be_bytes);
+                if bytes.starts_with(bedrock_lib::crypto::aead::MAGIC) {
+                    self.encrypted = true;
+                } else {
+                    self.size = bytes.try_into().ok().map(u64::from_be_bytes);
+                }
             } else if let Ok(page) = value.key.as_slice().try_into().map(u32::from_be_bytes)
                 && page >= self.next
                 && bytes.len() == SQLITE_PAGE
@@ -599,6 +605,12 @@ impl Database {
     /// The file, cut to the database's size, and that size. A page without a value is zeros where SQLite never wrote
     /// one, and an error elsewhere.
     pub fn finish(mut self) -> Result<(NamedTempFile, u64)> {
+        if self.encrypted {
+            return Err(
+                "the actor's SQLite database is encrypted; raw slot export cannot decrypt it"
+                    .into(),
+            );
+        }
         let size = (self.size).ok_or("the actor stores no SQLite database; see `actor scan`")?;
         self.file.as_file().set_len(size)?;
         let pages = u32::try_from(size / SQLITE_PAGE as u64)?;
