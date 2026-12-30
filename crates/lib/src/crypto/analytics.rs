@@ -421,23 +421,26 @@ impl<B: Bulks> AnalyticsKeyManager<B> {
                     region: region.to_owned(),
                 });
             }
+            let mut matched = 0usize;
             for entry in &mut record.versions {
-                let raw_kek =
-                    entry
-                        .kek_refs
-                        .get(region)
-                        .ok_or_else(|| CryptoError::RegionDenied {
-                            worker: dataset_id.to_owned(),
-                            region: region.to_owned(),
-                        })?;
-                let raw_wrapped =
-                    entry
-                        .wrapped_deks
-                        .get(region)
-                        .ok_or_else(|| CryptoError::RegionDenied {
-                            worker: dataset_id.to_owned(),
-                            region: region.to_owned(),
-                        })?;
+                let (raw_kek, raw_wrapped) =
+                    match (entry.kek_refs.get(region), entry.wrapped_deks.get(region)) {
+                        (None, None) => continue,
+                        (Some(raw_kek), Some(raw_wrapped)) => (raw_kek, raw_wrapped),
+                        (Some(_), None) => {
+                            return Err(CryptoError::Corruption(format!(
+                                "missing wrapped_dek for region {region} in version {}",
+                                entry.key_version
+                            )));
+                        }
+                        (None, Some(_)) => {
+                            return Err(CryptoError::Corruption(format!(
+                                "missing kek_ref for region {region} in version {}",
+                                entry.key_version
+                            )));
+                        }
+                    };
+                matched += 1;
                 let current_kek = KekRef::new(raw_kek.as_str())?;
                 let current_wrapped = WrappedDek::new(raw_wrapped.clone())?;
                 let rewrapped = if &current_kek == new_kek_ref {
@@ -453,6 +456,12 @@ impl<B: Bulks> AnalyticsKeyManager<B> {
                 entry
                     .kek_refs
                     .insert(region.to_owned(), new_kek_ref.as_str().to_owned());
+            }
+            if matched == 0 {
+                return Err(CryptoError::RegionDenied {
+                    worker: dataset_id.to_owned(),
+                    region: region.to_owned(),
+                });
             }
             record.updated_at_ms = crate::wall_ms();
             record.validate()?;
@@ -489,6 +498,7 @@ pub struct AnalyticsKeyResolver {
     providers: Arc<RegionKeyProviders>,
     local_region: String,
     metrics: Option<Arc<CryptoMetrics>>,
+    observed_revoked: Mutex<BTreeSet<(String, String)>>,
 }
 
 impl AnalyticsKeyResolver {
@@ -504,6 +514,7 @@ impl AnalyticsKeyResolver {
             providers,
             local_region: local_region.into(),
             metrics: None,
+            observed_revoked: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -521,6 +532,7 @@ impl AnalyticsKeyResolver {
             providers,
             local_region: local_region.into(),
             metrics: None,
+            observed_revoked: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -561,7 +573,19 @@ impl AnalyticsKeyResolver {
     }
 
     async fn check_tenant_active(&self, tenant_id: &str, region: &str) -> Result<(), CryptoError> {
-        match &self.source {
+        if self
+            .observed_revoked
+            .lock()
+            .unwrap()
+            .contains(&(tenant_id.to_owned(), region.to_owned()))
+        {
+            self.cache.evict_tenant_region(tenant_id, region);
+            return Err(CryptoError::Revoked {
+                tenant: tenant_id.to_owned(),
+                region: region.to_owned(),
+            });
+        }
+        let result = match &self.source {
             AnalyticsKeySource::Client(client) => {
                 ensure_tenant_not_revoked(client, tenant_id, region).await
             }
@@ -575,15 +599,26 @@ impl AnalyticsKeyResolver {
                 {
                     record.validate()?;
                     if record.key_state()? == KeyState::Revoked {
-                        return Err(CryptoError::Revoked {
+                        Err(CryptoError::Revoked {
                             tenant: tenant_id.to_owned(),
                             region: region.to_owned(),
-                        });
+                        })
+                    } else {
+                        Ok(())
                     }
+                } else {
+                    Ok(())
                 }
-                Ok(())
             }
+        };
+        if let Err(CryptoError::Revoked { tenant, region }) = &result {
+            self.observed_revoked
+                .lock()
+                .unwrap()
+                .insert((tenant.clone(), region.clone()));
+            self.cache.evict_tenant_region(tenant, region);
         }
+        result
     }
 
     /// Resolves `(key_version, Dek)` for `dataset_id` using only `local_region`'s KMS.
