@@ -819,7 +819,7 @@ fn rewrite_tokens(
                     i += 1;
                     continue;
                 }
-                TokenKind::Word | TokenKind::DoubleQuoted | TokenKind::BacktickQuoted => {
+                TokenKind::Word => {
                     let followed_by_dot =
                         next_sig(tokens, i + 1).is_some_and(|n| tokens[n].kind == TokenKind::Dot);
                     if !followed_by_dot
@@ -829,6 +829,35 @@ fn rewrite_tokens(
                         out.push_str("events");
                     } else {
                         emit_token(&mut out, tok);
+                    }
+                    prev_sig = Some(tok);
+                    expect_table = false;
+                    i += 1;
+                    continue;
+                }
+                TokenKind::DoubleQuoted | TokenKind::BacktickQuoted => {
+                    let followed_by_dot =
+                        next_sig(tokens, i + 1).is_some_and(|n| tokens[n].kind == TokenKind::Dot);
+                    let unescaped = if tok.kind == TokenKind::DoubleQuoted {
+                        unescape_quoted(tok.text, '"')
+                    } else {
+                        unescape_quoted(tok.text, '`')
+                    };
+                    if followed_by_dot {
+                        return Err(Status::invalid_argument(
+                            "quoted table names are not allowed in FROM or JOIN clauses",
+                        ));
+                    }
+                    if !is_shadowed_by_cte(tok, ctes) && matches_dataset_ident(tok, dataset_name) {
+                        out.push_str("events");
+                    } else if is_shadowed_by_cte(tok, ctes)
+                        || unescaped.eq_ignore_ascii_case("events")
+                    {
+                        emit_token(&mut out, tok);
+                    } else {
+                        return Err(Status::invalid_argument(
+                            "quoted table name is not allowed in FROM or JOIN clauses",
+                        ));
                     }
                     prev_sig = Some(tok);
                     expect_table = false;
@@ -1012,7 +1041,10 @@ pub fn parse_otlp_logs(body: &[u8], committed_at_ms: i64) -> Result<RowBatch, St
                             let trace_id = non_empty_str(lr_obj.get("traceId"));
                             let span_id = non_empty_str(lr_obj.get("spanId"));
                             let body = extract_body_string(lr_obj.get("body"));
-                            add_output_budget(&mut total_output_bytes, body.len())?;
+                            add_output_budget(
+                                &mut total_output_bytes,
+                                service_name.len().saturating_add(body.len()),
+                            )?;
                             let item_attrs = extract_attributes(lr_obj.get("attributes"));
                             let attributes_json = base_attrs
                                 .merge_with_budget(&item_attrs, &mut total_output_bytes)?;
@@ -1091,7 +1123,10 @@ pub fn parse_otlp_traces(body: &[u8], committed_at_ms: i64) -> Result<RowBatch, 
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_owned();
-                            add_output_budget(&mut total_output_bytes, name.len())?;
+                            add_output_budget(
+                                &mut total_output_bytes,
+                                service_name.len().saturating_add(name.len()),
+                            )?;
                             let kind = parse_span_kind(sp_obj.get("kind"))?;
                             let status = sp_obj.get("status");
                             let status_code =
@@ -1176,7 +1211,11 @@ pub fn parse_otlp_metrics(body: &[u8], committed_at_ms: i64) -> Result<RowBatch,
                                     )?;
                                     let (value_f64, value_i64) = parse_dp_value(dp)?;
                                     let item_attrs = extract_attributes(dp_obj.get("attributes"));
-                                    add_output_budget(&mut total_output_bytes, metric_name.len())?;
+                                    let row_fixed_bytes = service_name
+                                        .len()
+                                        .saturating_add(metric_name.len())
+                                        .saturating_add(unit.as_deref().map_or(0, str::len));
+                                    add_output_budget(&mut total_output_bytes, row_fixed_bytes)?;
                                     let attributes_json = base_attrs
                                         .merge_with_budget(&item_attrs, &mut total_output_bytes)?;
                                     rows.push(MetricRow {

@@ -645,7 +645,10 @@ fn rewrite_ae_sql_rejects_dangerous_and_malformed_queries() {
         "SELECT \"duckdb_secrets\"() FROM ds",
         "SELECT `copy` FROM ds",
         "SELECT * FROM '/etc/passwd'",
+        "SELECT * FROM \"/etc/passwd\"",
+        "SELECT * FROM `/etc/passwd`",
         "SELECT * FROM ds JOIN 's3://bucket/key' ON 1=1",
+        "SELECT * FROM ds JOIN \"s3://bucket/key\" ON 1=1",
         "SELECT * FROM ds, '/etc/passwd'",
         "/* leading */ DROP TABLE events",
         "UPDATE events SET x = 1",
@@ -1021,6 +1024,29 @@ fn otlp_parsers_decode_logs_traces_metrics_and_enforce_limits() {
     );
     assert_eq!(
         parse_otlp_logs(amp_bomb.as_bytes(), 1).unwrap_err().code(),
+        Code::ResourceExhausted
+    );
+
+    // service.name amplification when scope.attributes overrides a large resource service.name.
+    let huge_service = "s".repeat(5 * 1024 * 1024);
+    let svc_bomb = format!(
+        r#"{{"resourceLogs":[{{"resource":{{"attributes":[{{"key":"service.name","value":{{"stringValue":"{huge_service}"}}}}]}},"scopeLogs":[{{"scope":{{"attributes":[{{"key":"service.name","value":{{"stringValue":"a"}}}}]}},"logRecords":[{{}},{{}},{{}},{{}}]}}]}}]}}"#
+    );
+    assert_eq!(
+        parse_otlp_logs(svc_bomb.as_bytes(), 1).unwrap_err().code(),
+        Code::ResourceExhausted
+    );
+
+    // Metric unit amplification across many data points.
+    let huge_unit = "u".repeat(1024 * 1024);
+    let unit_dps = vec!["{}"; 18].join(",");
+    let unit_bomb = format!(
+        r#"{{"resourceMetrics":[{{"scopeMetrics":[{{"metrics":[{{"name":"m","unit":"{huge_unit}","gauge":{{"dataPoints":[{unit_dps}]}}}}]}}]}}]}}"#
+    );
+    assert_eq!(
+        parse_otlp_metrics(unit_bomb.as_bytes(), 1)
+            .unwrap_err()
+            .code(),
         Code::ResourceExhausted
     );
 }
