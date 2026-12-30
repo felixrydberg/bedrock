@@ -300,6 +300,9 @@ fn sql_validator_enforces_read_only_safety() {
         "SELECT * FROM events, 'http://169.254.169.254/latest/meta-data/'",
         "SELECT * FROM events e, 'http://169.254.169.254/latest/meta-data/'",
         "SELECT * FROM events JOIN LATERAL 'http://169.254.169.254/' ON true",
+        "SELECT * FROM (TABLE 'http://169.254.169.254/latest/meta-data/')",
+        "SELECT * FROM (TABLE \"http://169.254.169.254/latest/meta-data/\")",
+        "SELECT * FROM events, VALUES ('a'), 'http://169.254.169.254/latest/meta-data/'",
         "SELECT * FROM \"http://169.254.169.254/latest/meta-data/\"",
         "SELECT * FROM \"/etc/passwd\"",
         "SELECT * FROM \"other_unknown_table\"",
@@ -1260,14 +1263,15 @@ async fn caller_allowlist_rejects_unauthorized_service() {
 #[cfg(all(unix, not(madsim)))]
 #[test]
 fn scrub_duckdb_stderr_redacts_urls_signatures_and_ext_dir() {
-    let raw = "HTTP error reading 'https://s3.eu.internal/bucket/file.parquet?X-Amz-Signature=deadbeef&X-Amz-Credential=AKIA123%2Ffoo' from /opt/duckdb/ext; trailing X-Amz-Signature=cafebabe";
+    let raw = "HTTP error reading 'https://s3.eu.internal/bucket/file.parquet?X-Amz-Signature=deadbeef&X-Amz-Credential=AKIA123%2Ffoo' and 'HTTP://169.254.169.254/secret' from /opt/duckdb/ext; trailing x-amz-signature=cafebabe";
     let scrubbed = scrub_duckdb_stderr(raw, Some("/opt/duckdb/ext"));
     assert!(!scrubbed.contains("s3.eu.internal"));
+    assert!(!scrubbed.contains("169.254.169.254"));
     assert!(!scrubbed.contains("deadbeef"));
     assert!(!scrubbed.contains("AKIA123"));
     assert!(!scrubbed.contains("/opt/duckdb/ext"));
     assert!(!scrubbed.contains("cafebabe"));
     assert!(scrubbed.contains("<redacted-url>"));
     assert!(scrubbed.contains("<redacted-ext-dir>"));
-    assert!(scrubbed.contains("X-Amz-Signature=<redacted>"));
+    assert!(scrubbed.contains("x-amz-signature=<redacted>"));
 }

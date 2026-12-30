@@ -951,13 +951,22 @@ fn parse_duckdb_json(stdout: &[u8], max_rows: u32) -> Result<QueryResult, Status
 }
 
 #[cfg(all(unix, not(madsim)))]
+fn find_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    (0..=h.len() - n.len()).find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
+}
+
+#[cfg(all(unix, not(madsim)))]
 fn scrub_duckdb_stderr(stderr: &str, extension_dir: Option<&str>) -> String {
     let mut scrubbed = String::with_capacity(stderr.len());
     let mut rest = stderr;
-    while let Some(pos) = rest
-        .find("http://")
+    while let Some(pos) = find_ascii_case_insensitive(rest, "http://")
         .into_iter()
-        .chain(rest.find("https://"))
+        .chain(find_ascii_case_insensitive(rest, "https://"))
         .min()
     {
         scrubbed.push_str(&rest[..pos]);
@@ -975,12 +984,12 @@ fn scrub_duckdb_stderr(stderr: &str, extension_dir: Option<&str>) -> String {
         scrubbed = scrubbed.replace(dir, "<redacted-ext-dir>");
     }
     for marker in [
-        "X-Amz-Signature=",
-        "X-Amz-Credential=",
-        "X-Amz-Security-Token=",
+        "x-amz-signature=",
+        "x-amz-credential=",
+        "x-amz-security-token=",
     ] {
         let mut cursor = 0usize;
-        while let Some(rel) = scrubbed[cursor..].find(marker) {
+        while let Some(rel) = find_ascii_case_insensitive(&scrubbed[cursor..], marker) {
             let val_start = cursor + rel + marker.len();
             let val_end = scrubbed[val_start..]
                 .find(|c: char| c.is_whitespace() || matches!(c, '&' | '\'' | '"' | ')' | ']'))
@@ -1821,7 +1830,14 @@ pub fn validate_read_only_sql(sql: &str) -> Result<String, Status> {
                 if let Some(cur) = stack.last_mut() {
                     if matches!(
                         upper.as_str(),
-                        "FROM" | "JOIN" | "PIVOT" | "UNPIVOT" | "DESCRIBE" | "SUMMARIZE" | "SHOW"
+                        "FROM"
+                            | "JOIN"
+                            | "TABLE"
+                            | "PIVOT"
+                            | "UNPIVOT"
+                            | "DESCRIBE"
+                            | "SUMMARIZE"
+                            | "SHOW"
                     ) {
                         cur.in_from = true;
                         cur.expecting_source = true;
@@ -1842,7 +1858,6 @@ pub fn validate_read_only_sql(sql: &str) -> Result<String, Status> {
                                 | "INTERSECT"
                                 | "EXCEPT"
                                 | "SET"
-                                | "VALUES"
                                 | "SELECT"
                                 | "WITH"
                         )
