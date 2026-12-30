@@ -247,7 +247,21 @@ impl ParquetStore for S3ParquetStore {
         bedrock_lib::s3::put_checked(&*store, &path, body, object_store::PutMode::Create)
             .await
             .map(|_| ())
-            .map_err(|e| Status::unavailable(format!("parquet upload failed: {e}")))
+            .map_err(|err| match err {
+                object_store::Error::NotSupported { .. }
+                | object_store::Error::NotImplemented { .. } => {
+                    Status::unimplemented("parquet upload operation unsupported")
+                }
+                object_store::Error::PermissionDenied { .. }
+                | object_store::Error::Unauthenticated { .. } => {
+                    Status::permission_denied("parquet upload permission denied")
+                }
+                object_store::Error::Precondition { .. }
+                | object_store::Error::AlreadyExists { .. } => {
+                    Status::already_exists("parquet object already exists")
+                }
+                _ => Status::unavailable("parquet upload unavailable"),
+            })
     }
 }
 
@@ -368,57 +382,37 @@ impl Flusher {
             let proto = pb::RowBatchProto::decode(plaintext.as_slice())
                 .map_err(|e| Status::data_loss(format!("invalid WAL RowBatchProto: {e}")))?;
             let batch = RowBatch::from_proto(proto)?;
-            let fallback_committed = entry.committed_at_ms as i64;
+            // Always preserve the writer's `committed_at_ms`; never trust client-supplied values.
+            let writer_committed_ms = entry.committed_at_ms as i64;
+            let observe_committed = |oldest: &mut Option<u64>, val: u64| {
+                *oldest = Some(oldest.map_or(val, |c| c.min(val)));
+            };
             match batch {
                 RowBatch::Events(mut rows) => {
                     for row in &mut rows {
-                        if row.committed_at_ms == 0 {
-                            row.committed_at_ms = fallback_committed;
-                        }
-                        oldest_committed_at_ms = Some(
-                            oldest_committed_at_ms.map_or(row.committed_at_ms.max(0) as u64, |c| {
-                                c.min(row.committed_at_ms.max(0) as u64)
-                            }),
-                        );
+                        row.committed_at_ms = writer_committed_ms;
+                        observe_committed(&mut oldest_committed_at_ms, entry.committed_at_ms);
                     }
                     events.entry(version.get()).or_default().extend(rows);
                 }
                 RowBatch::Logs(mut rows) => {
                     for row in &mut rows {
-                        if row.committed_at_ms == 0 {
-                            row.committed_at_ms = fallback_committed;
-                        }
-                        oldest_committed_at_ms = Some(
-                            oldest_committed_at_ms.map_or(row.committed_at_ms.max(0) as u64, |c| {
-                                c.min(row.committed_at_ms.max(0) as u64)
-                            }),
-                        );
+                        row.committed_at_ms = writer_committed_ms;
+                        observe_committed(&mut oldest_committed_at_ms, entry.committed_at_ms);
                     }
                     logs.entry(version.get()).or_default().extend(rows);
                 }
                 RowBatch::Spans(mut rows) => {
                     for row in &mut rows {
-                        if row.committed_at_ms == 0 {
-                            row.committed_at_ms = fallback_committed;
-                        }
-                        oldest_committed_at_ms = Some(
-                            oldest_committed_at_ms.map_or(row.committed_at_ms.max(0) as u64, |c| {
-                                c.min(row.committed_at_ms.max(0) as u64)
-                            }),
-                        );
+                        row.committed_at_ms = writer_committed_ms;
+                        observe_committed(&mut oldest_committed_at_ms, entry.committed_at_ms);
                     }
                     spans.entry(version.get()).or_default().extend(rows);
                 }
                 RowBatch::Metrics(mut rows) => {
                     for row in &mut rows {
-                        if row.committed_at_ms == 0 {
-                            row.committed_at_ms = fallback_committed;
-                        }
-                        oldest_committed_at_ms = Some(
-                            oldest_committed_at_ms.map_or(row.committed_at_ms.max(0) as u64, |c| {
-                                c.min(row.committed_at_ms.max(0) as u64)
-                            }),
-                        );
+                        row.committed_at_ms = writer_committed_ms;
+                        observe_committed(&mut oldest_committed_at_ms, entry.committed_at_ms);
                     }
                     metrics_rows.entry(version.get()).or_default().extend(rows);
                 }
@@ -483,6 +477,23 @@ impl Flusher {
             }
         }
 
+        // Reject flushes spanning multiple calendar months on monthly-sharded datasets so rows
+        // are never registered against the wrong monthly catalog shard.
+        if dataset.sharding()? == bedrock_lib::analytics::CatalogSharding::Monthly
+            && let Some(first) = manifest_files.first()
+        {
+            let expected_month = bedrock_lib::analytics::month_partition(first.min_ts_ns);
+            for file in &manifest_files {
+                let min_m = bedrock_lib::analytics::month_partition(file.min_ts_ns);
+                let max_m = bedrock_lib::analytics::month_partition(file.max_ts_ns);
+                if min_m != expected_month || max_m != expected_month {
+                    return Err(Status::failed_precondition(
+                        "flush spans multiple calendar months on a monthly-sharded dataset",
+                    ));
+                }
+            }
+        }
+
         // Rule 6 (`register_per_file`): register ALL hour-partition files of [start_seq, end_seq]
         // in ONE catalog transaction.
         let files_written = manifest_files.len();
@@ -500,7 +511,8 @@ impl Flusher {
             .map_err(|_| Status::data_loss("unknown RegisterFile status"))?;
 
         // Rule 10 (`truncate_before_register`): truncate ONLY after Registered/AlreadyRegistered,
-        // and never past catalog_watermark.
+        // and never past catalog_watermark. Report `truncated_to` only if at least one slot
+        // actually accepted the truncation.
         let mut truncated_to = None;
         if matches!(
             status,
@@ -508,17 +520,36 @@ impl Flusher {
         ) {
             let target = end_seq.min(response.watermark);
             if target > flushed {
+                let mut truncated_any = false;
                 for slot in slots {
                     let req = pb::TruncateRequest {
                         dataset_id: dataset_id.to_owned(),
                         source_id: source_id.to_owned(),
                         through_seq: target,
                     };
-                    if let Err(err) = self.slot_client.truncate(slot, req).await {
-                        tracing::warn!(%err, host = %slot.host, target, "analytics slot truncate failed");
+                    match self.slot_client.truncate(slot, req).await {
+                        Ok(ans)
+                            if ans.refused == pb::SlotRefusal::None as i32
+                                && ans.slot.as_ref().is_some_and(|s| s.flushed >= target) =>
+                        {
+                            truncated_any = true;
+                        }
+                        Ok(ans) => {
+                            tracing::debug!(
+                                host = %slot.host,
+                                refused = ans.refused,
+                                target,
+                                "analytics slot truncate did not reach target"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(%err, host = %slot.host, target, "analytics slot truncate failed");
+                        }
                     }
                 }
-                truncated_to = Some(target);
+                if truncated_any {
+                    truncated_to = Some(target);
+                }
             }
         }
 

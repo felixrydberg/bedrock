@@ -125,6 +125,20 @@ impl SlotKey {
         out
     }
 
+    fn log_range(&self, start_seq: u64, end_seq_inclusive: u64) -> KeyRange {
+        KeyRange {
+            start: self.log_key(start_seq),
+            end: end_seq_inclusive
+                .checked_add(1)
+                .map(|n| self.log_key(n))
+                .or_else(|| KeyRange::prefix([self.prefix.as_slice(), b"log/"].concat()).end),
+        }
+    }
+
+    fn log_prefix_range(&self) -> KeyRange {
+        KeyRange::prefix([self.prefix.as_slice(), b"log/"].concat())
+    }
+
     fn log_key(&self, seq: u64) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.prefix.len() + 4 + 8);
         out.extend_from_slice(&self.prefix);
@@ -470,7 +484,7 @@ impl Store {
             }
             let mut prev_ep = req.prev_epoch;
             for (i, entry) in req.entries.iter().enumerate() {
-                if entry.seq != first.seq + i as u64 {
+                if first.seq.checked_add(i as u64) != Some(entry.seq) {
                     return Err(Error::Invalid("entry sequences must be contiguous".into()));
                 }
                 if entry.epoch < prev_ep || entry.epoch > req.epoch {
@@ -500,10 +514,22 @@ impl Store {
             ));
         }
 
-        if req.prev_seq > old.end_seq || req.prev_seq < old.flushed {
+        if req.prev_seq > old.end_seq {
             return Ok(answer_with_voting(SlotRefusal::LogGap, &old, was_voting));
         }
-        if self.entry_epoch(key, &old, req.prev_seq)? != req.prev_epoch {
+        if req.prev_seq < old.flushed {
+            // Allow idempotent re-append overlapping an already-flushed prefix only if the entry
+            // at `old.flushed` agrees on epoch (skipping entries <= `old.flushed`).
+            let matches_flushed = req
+                .entries
+                .iter()
+                .find(|e| e.seq == old.flushed)
+                .is_some_and(|e| e.epoch == old.flushed_epoch);
+            let all_below_flushed = req.entries.last().is_some_and(|e| e.seq < old.flushed);
+            if !matches_flushed && !all_below_flushed {
+                return Ok(answer_with_voting(SlotRefusal::LogGap, &old, was_voting));
+            }
+        } else if self.entry_epoch(key, &old, req.prev_seq)? != req.prev_epoch {
             return Ok(answer_with_voting(SlotRefusal::LogGap, &old, was_voting));
         }
 
@@ -532,10 +558,7 @@ impl Store {
         let mut batch = WriteBatch::default();
         let mut new = old.clone();
         if let Some(from) = conflict_from {
-            batch.delete_range(KeyRange::new(
-                key.log_key(from),
-                key.log_key(old.end_seq + 1),
-            ));
+            batch.delete_range(key.log_range(from, old.end_seq));
             let prev = from - 1;
             new.end_seq = prev;
             new.end_epoch = self.entry_epoch(key, &old, prev)?;
@@ -598,9 +621,9 @@ impl Store {
             return Ok((record, Vec::new(), false));
         }
         let limit = limit.clamp(1, MAX_LIMIT) as usize;
-        let start = record.flushed + 1;
+        let start = record.flushed.saturating_add(1);
         let end = record.committed;
-        let range = KeyRange::new(key.log_key(start), key.log_key(end + 1));
+        let range = key.log_range(start, end);
         let mut entries = Vec::new();
         let mut more = false;
         for item in self.engine.scan(&range)? {
@@ -623,12 +646,15 @@ impl Store {
         from_seq: u64,
         limit: u32,
     ) -> Result<(Vec<pb::WalEntry>, bool), Error> {
-        let start = from_seq.max(record.flushed + 1);
+        let Some(min_start) = record.flushed.checked_add(1) else {
+            return Ok((Vec::new(), false));
+        };
+        let start = from_seq.max(min_start);
         if start > record.end_seq {
             return Ok((Vec::new(), false));
         }
         let limit = limit.clamp(1, MAX_LIMIT) as usize;
-        let range = KeyRange::new(key.log_key(start), key.log_key(record.end_seq + 1));
+        let range = key.log_range(start, record.end_seq);
         let mut entries = Vec::new();
         let mut more = false;
         for item in self.engine.scan(&range)? {
@@ -663,7 +689,7 @@ impl Store {
             ..old
         };
         let mut batch = WriteBatch::default();
-        batch.delete_range(KeyRange::new(key.log_key(0), key.log_key(through_seq + 1)));
+        batch.delete_range(key.log_range(0, through_seq));
         batch.put(key.meta_key(), new.encode_to_vec());
         self.engine.write(batch)?;
         self.update_dirty(key, &new);
@@ -771,8 +797,6 @@ impl Store {
 
         let mut batch = WriteBatch::default();
         let new = if repair {
-            let take_log = (incoming.end_epoch, incoming.end_seq) > (old.end_epoch, old.end_seq)
-                || incoming.flushed > old.flushed;
             let mut merged = old.clone();
             merged.reserved = old.reserved.max(incoming.reserved);
             merged.repaired = true;
@@ -780,36 +804,56 @@ impl Store {
                 .repaired_above
                 .max(incoming.repaired_above)
                 .max(old.reserved)
-                .max(incoming.reserved);
+                .max(incoming.reserved)
+                .max(old.epoch)
+                .max(incoming.epoch);
             if incoming.epoch > old.epoch {
                 merged.epoch = incoming.epoch;
                 merged.leader = incoming.leader.clone();
             }
-            merged.committed = old.committed.max(incoming.committed);
-            if take_log {
-                batch.delete_range(KeyRange::prefix([slot.prefix.as_slice(), b"log/"].concat()));
-                for (seq, entry) in incoming_entries {
-                    if seq > incoming.flushed {
-                        batch.put(slot.log_key(seq), entry.encode_to_vec());
+            // Rule 4: never install a log copied from an already-repaired peer; keep only its
+            // repaired/reservation/epoch floors.
+            if !incoming.repaired {
+                let incoming_pos = (incoming.end_epoch, incoming.end_seq);
+                let old_pos = (old.end_epoch, old.end_seq);
+                let take_log = incoming_pos > old_pos;
+                if take_log || incoming_pos == old_pos {
+                    merged.committed = old.committed.max(incoming.committed);
+                }
+                if take_log {
+                    let next_flushed = old.flushed.max(incoming.flushed);
+                    let next_flushed_epoch = if next_flushed == incoming.flushed {
+                        incoming.flushed_epoch
+                    } else {
+                        old.flushed_epoch
+                    };
+                    batch.delete_range(slot.log_prefix_range());
+                    for (seq, entry) in incoming_entries {
+                        if seq > next_flushed {
+                            batch.put(slot.log_key(seq), entry.encode_to_vec());
+                        }
                     }
+                    merged.end_seq = incoming.end_seq;
+                    merged.end_epoch = incoming.end_epoch;
+                    merged.flushed = next_flushed;
+                    merged.flushed_epoch = next_flushed_epoch;
+                } else if incoming.flushed > merged.flushed && incoming.flushed <= merged.end_seq {
+                    let next_flushed_epoch =
+                        if let Some(entry) = incoming_entries.get(&incoming.flushed) {
+                            entry.epoch
+                        } else if self.engine.get(&slot.log_key(incoming.flushed))?.is_some() {
+                            self.entry_epoch(&slot, &old, incoming.flushed)?
+                        } else {
+                            incoming.flushed_epoch
+                        };
+                    merged.flushed = incoming.flushed;
+                    merged.flushed_epoch = next_flushed_epoch;
+                    batch.delete_range(slot.log_range(0, merged.flushed));
                 }
-                merged.end_seq = incoming.end_seq;
-                merged.end_epoch = incoming.end_epoch;
-                merged.flushed = old.flushed.max(incoming.flushed);
-                if merged.flushed == incoming.flushed {
-                    merged.flushed_epoch = incoming.flushed_epoch;
-                }
-            } else if incoming.flushed > merged.flushed {
-                merged.flushed = incoming.flushed;
-                merged.flushed_epoch = incoming.flushed_epoch;
-                batch.delete_range(KeyRange::new(
-                    slot.log_key(0),
-                    slot.log_key(merged.flushed + 1),
-                ));
             }
             merged
         } else {
-            batch.delete_range(KeyRange::prefix([slot.prefix.as_slice(), b"log/"].concat()));
+            batch.delete_range(slot.log_prefix_range());
             for (seq, entry) in incoming_entries {
                 if seq > incoming.flushed {
                     batch.put(slot.log_key(seq), entry.encode_to_vec());
@@ -823,10 +867,40 @@ impl Store {
         Ok(())
     }
 
-    /// Removes all slot records in `[start, end)`.
+    /// Removes all slot records and range marks in `[start, end)` atomically in one `WriteBatch`.
+    ///
+    /// Mirrors `bedrock-volume`'s `Store::clear`: holds every stripe lock so no in-flight write
+    /// lands after the delete, removes `[start, end)` from `held`/`sealed`/`repaired`, and marks
+    /// the span `stale` so future assignments cannot trust it without copying.
     pub fn clear(&self, start: u64, end: u64) -> Result<(), Error> {
-        let range = span(start, end);
-        self.engine.delete_range(range)?;
+        let _stripes: Vec<_> = self
+            .locks
+            .iter()
+            .map(|l| l.lock().unwrap_or_else(PoisonError::into_inner))
+            .collect();
+        let mut marks = self.marks_mut();
+        let mut next = marks.clone();
+        next.held.remove(start, end);
+        next.sealed.remove(start, end);
+        next.repaired.remove(start, end);
+        next.stale.add(start, end);
+
+        let mut batch = WriteBatch::default();
+        batch.delete_range(span(start, end));
+        for (key, old, new) in [
+            (HELD, &marks.held, &next.held),
+            (SEALED, &marks.sealed, &next.sealed),
+            (REPAIRED, &marks.repaired, &next.repaired),
+            (STALE, &marks.stale, &next.stale),
+        ] {
+            if old != new {
+                batch.put(key.to_vec(), new.encode());
+            }
+        }
+        self.engine.write(batch)?;
+        *marks = next;
+        drop(marks);
+
         let stop = span_end(end);
         self.dirty
             .lock()

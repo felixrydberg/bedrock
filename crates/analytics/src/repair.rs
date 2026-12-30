@@ -30,6 +30,9 @@ pub const CONFIRMED: Duration = Duration::from_secs(20);
 pub const HOLD: Duration = Duration::from_secs(60);
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const REFRESH: Duration = Duration::from_secs(1);
+/// Upper bound on buffered records for a single slot during repair.
+const MAX_SLOT_REPAIR_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SLOT_REPAIR_RECORDS: usize = 50_000;
 
 /// One owner's part `[start, end)` of a range (`end == 0` meaning 2⁶⁴).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -398,6 +401,7 @@ impl Repair {
         for source in sources {
             let mut after = Vec::new();
             let mut slot_records: Vec<pb::RepairRecord> = Vec::new();
+            let mut slot_bytes: usize = 0;
             loop {
                 let request = pb::RepairRequest {
                     start: source.start,
@@ -425,14 +429,29 @@ impl Repair {
                         _ => slot_records.is_empty(),
                     };
                     if !same {
+                        if has_repaired_meta(&slot_records)? {
+                            clean = false;
+                        }
                         self.take(source, std::mem::take(&mut slot_records), repair)
                             .await?;
+                        slot_bytes = 0;
+                    }
+                    slot_bytes = slot_bytes.saturating_add(rec.key.len() + rec.value.len());
+                    if slot_bytes > MAX_SLOT_REPAIR_BYTES
+                        || slot_records.len() >= MAX_SLOT_REPAIR_RECORDS
+                    {
+                        return Err(Status::resource_exhausted(
+                            "analytics slot repair buffer limit exceeded",
+                        ));
                     }
                     slot_records.push(rec);
                 }
                 if !reply.more {
                     break;
                 }
+            }
+            if has_repaired_meta(&slot_records)? {
+                clean = false;
             }
             self.take(source, slot_records, repair).await?;
         }
@@ -478,6 +497,7 @@ impl Repair {
         let slot = SlotKey::parse_prefix(first)
             .ok_or_else(|| Status::data_loss("copied analytics record has invalid key"))?;
         let mut out = Vec::new();
+        let mut bytes = 0usize;
         let mut after = slot.prefix.clone();
         loop {
             let request = pb::RepairRequest {
@@ -493,6 +513,12 @@ impl Repair {
                 if !rec.key.starts_with(&slot.prefix) {
                     return Ok(out);
                 }
+                bytes = bytes.saturating_add(rec.key.len() + rec.value.len());
+                if bytes > MAX_SLOT_REPAIR_BYTES || out.len() >= MAX_SLOT_REPAIR_RECORDS {
+                    return Err(Status::resource_exhausted(
+                        "analytics slot repair buffer limit exceeded",
+                    ));
+                }
                 after = rec.key.clone();
                 out.push(rec);
             }
@@ -501,6 +527,18 @@ impl Repair {
             }
         }
     }
+}
+
+fn has_repaired_meta(records: &[pb::RepairRecord]) -> Result<bool, Status> {
+    let Some(at) = records.first().and_then(|r| store::prefix_len(&r.key)) else {
+        return Ok(false);
+    };
+    let Some(meta) = records.iter().find(|r| &r.key[at..] == b"meta") else {
+        return Ok(false);
+    };
+    let record = SlotRecord::decode(meta.value.as_slice())
+        .map_err(|e| Status::data_loss(format!("copied analytics record decode: {e}")))?;
+    Ok(record.repaired)
 }
 
 fn coverage(sources: &[Source], start: u64, end: u64) -> usize {

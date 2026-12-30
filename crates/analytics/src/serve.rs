@@ -1,5 +1,6 @@
 //! Tonic gRPC `AnalyticsSlot` server (#232 / A-04).
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use bedrock_lib::analytics::pb;
@@ -15,6 +16,7 @@ pub struct SlotService {
     node: String,
     pub directory: Arc<RwLock<Directory>>,
     gated: bool,
+    allowed_cells: Option<BTreeSet<String>>,
 }
 
 impl SlotService {
@@ -24,12 +26,19 @@ impl SlotService {
             node: node.to_owned(),
             directory: Arc::default(),
             gated: false,
+            allowed_cells: None,
         }
     }
 
     /// Gate RPCs on holding a complete copy of the range (after repair bootstrap).
     pub fn with_repair(mut self) -> Self {
         self.gated = true;
+        self
+    }
+
+    /// Restricts `reserve`, `truncate`, and `repair` mTLS callers to cells in this DC.
+    pub fn with_allowed_cells(mut self, cells: BTreeSet<String>) -> Self {
+        self.allowed_cells = Some(cells);
         self
     }
 
@@ -91,9 +100,37 @@ pub(crate) fn status(err: store::Error) -> Status {
     }
 }
 
-fn check_peer<T>(request: &Request<T>) -> Result<(), Status> {
-    if let Some(caller) = Caller::of(request) {
-        caller.require(&[ANALYTICS], None)?;
+/// Binds verified mTLS caller identity to the named `SlotLeader` (`cell` and `host`).
+pub fn check_leader_caller(caller: Option<&Caller>, leader: &pb::SlotLeader) -> Result<(), Status> {
+    let Some(caller) = caller else {
+        return Ok(());
+    };
+    caller.require(&[ANALYTICS], Some(&leader.cell))?;
+    if caller.node_id != leader.host {
+        return Err(Status::permission_denied(format!(
+            "{} may not act as analytics leader {}",
+            caller.node_id, leader.host
+        )));
+    }
+    Ok(())
+}
+
+/// Restricts `reserve`, `truncate`, and `repair` mTLS callers to `analytics` peers in allowed cells.
+pub fn check_dc_analytics_caller(
+    caller: Option<&Caller>,
+    allowed_cells: Option<&BTreeSet<String>>,
+) -> Result<(), Status> {
+    let Some(caller) = caller else {
+        return Ok(());
+    };
+    caller.require(&[ANALYTICS], None)?;
+    if let Some(allowed) = allowed_cells
+        && !allowed.contains(&caller.cell)
+    {
+        return Err(Status::permission_denied(format!(
+            "cell {} is not allowed to call this analytics slot",
+            caller.cell
+        )));
     }
     Ok(())
 }
@@ -104,7 +141,7 @@ impl pb::analytics_slot_server::AnalyticsSlot for SlotService {
         &self,
         request: Request<pb::ReserveRequest>,
     ) -> Result<Response<pb::SlotAnswer>, Status> {
-        check_peer(&request)?;
+        check_dc_analytics_caller(Caller::of(&request), self.allowed_cells.as_ref())?;
         let req = request.into_inner();
         let key = self.slot_key(&req.dataset_id, &req.source_id)?;
         let store = self.store.clone();
@@ -118,11 +155,13 @@ impl pb::analytics_slot_server::AnalyticsSlot for SlotService {
         &self,
         request: Request<pb::ClaimRequest>,
     ) -> Result<Response<pb::SlotAnswer>, Status> {
-        check_peer(&request)?;
-        let req = request.into_inner();
-        let leader = req
+        let leader = request
+            .get_ref()
             .leader
+            .clone()
             .ok_or_else(|| Status::invalid_argument("leader is required"))?;
+        check_leader_caller(Caller::of(&request), &leader)?;
+        let req = request.into_inner();
         let key = self.slot_key(&req.dataset_id, &req.source_id)?;
         let store = self.store.clone();
         let answer = blocking(move || store.claim(&key, &leader, req.epoch))
@@ -135,7 +174,12 @@ impl pb::analytics_slot_server::AnalyticsSlot for SlotService {
         &self,
         request: Request<pb::AppendRequest>,
     ) -> Result<Response<pb::SlotAnswer>, Status> {
-        check_peer(&request)?;
+        let leader = request
+            .get_ref()
+            .leader
+            .clone()
+            .ok_or_else(|| Status::invalid_argument("leader is required"))?;
+        check_leader_caller(Caller::of(&request), &leader)?;
         let req = request.into_inner();
         let key = self.slot_key(&req.dataset_id, &req.source_id)?;
         let store = self.store.clone();
@@ -149,11 +193,13 @@ impl pb::analytics_slot_server::AnalyticsSlot for SlotService {
         &self,
         request: Request<pb::LogRequest>,
     ) -> Result<Response<pb::LogReply>, Status> {
-        check_peer(&request)?;
-        let req = request.into_inner();
-        let leader = req
+        let leader = request
+            .get_ref()
             .leader
+            .clone()
             .ok_or_else(|| Status::invalid_argument("leader is required"))?;
+        check_leader_caller(Caller::of(&request), &leader)?;
+        let req = request.into_inner();
         let key = self.slot_key(&req.dataset_id, &req.source_id)?;
         let store = self.store.clone();
         let (answer, entries, more) =
@@ -171,7 +217,7 @@ impl pb::analytics_slot_server::AnalyticsSlot for SlotService {
         &self,
         request: Request<pb::TruncateRequest>,
     ) -> Result<Response<pb::SlotAnswer>, Status> {
-        check_peer(&request)?;
+        check_dc_analytics_caller(Caller::of(&request), self.allowed_cells.as_ref())?;
         let req = request.into_inner();
         let key = self.slot_key(&req.dataset_id, &req.source_id)?;
         let store = self.store.clone();
@@ -185,7 +231,7 @@ impl pb::analytics_slot_server::AnalyticsSlot for SlotService {
         &self,
         request: Request<pb::RepairRequest>,
     ) -> Result<Response<pb::RepairReply>, Status> {
-        check_peer(&request)?;
+        check_dc_analytics_caller(Caller::of(&request), self.allowed_cells.as_ref())?;
         let req = request.into_inner();
         if !placement::valid_span(&bedrock_lib::replication::pb::Span {
             start: req.start,

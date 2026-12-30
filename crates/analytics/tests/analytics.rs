@@ -1,6 +1,6 @@
 //! Protocol, residency, encryption, and flusher contract tests for `bedrock-analytics` (#232 / A-04).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -20,12 +20,18 @@ use bedrock_lib::crypto::cache::DekCache;
 use bedrock_lib::crypto::providers::RegionKeyProviders;
 use bedrock_lib::crypto::sim::SimKeyProvider;
 use bedrock_lib::crypto::{Dek, KekRef, KeyProvider, KeyVersion};
+use bedrock_lib::placement::{Directory, Owner, State};
 use bedrock_lib::storage::memory::MemoryEngine;
+use bedrock_lib::transport::Caller;
 use tonic::{Code, Request, Status};
 
 use bedrock_analytics::flusher::{CatalogClient, Flusher, MemoryParquetStore};
-use bedrock_analytics::ingest::{DatasetReader, IngestOutcome, IngestRouter, IngestService};
+use bedrock_analytics::ingest::{
+    DatasetReader, IngestOutcome, IngestRouter, IngestService, check_ingest_caller,
+};
 use bedrock_analytics::quorum::{QuorumWriter, SlotClient, SlotEndpoint};
+use bedrock_analytics::repair::{HOLD, Repair, RepairPeers, Source};
+use bedrock_analytics::serve::{check_dc_analytics_caller, check_leader_caller};
 use bedrock_analytics::store::{SlotKey, Store};
 
 const TENANT: &str = "tenant-01";
@@ -892,6 +898,7 @@ impl IngestRouter for CountingRouter {
         _dataset: &AnalyticsDataset,
         _batch: &RowBatch,
         _committed_at_ms: u64,
+        _min_revision: u64,
     ) -> Result<IngestOutcome, Status> {
         *self.calls.lock().unwrap() += 1;
         Ok(IngestOutcome::Committed {
@@ -949,4 +956,761 @@ async fn residency_rejects_foreign_pinned_and_deleting_before_wal() {
         .expect_err("deleting dataset ingest must fail");
     assert_eq!(err.code(), Code::FailedPrecondition);
     assert_eq!(*router.calls.lock().unwrap(), 0, "WAL must not be touched");
+}
+
+// --- Round 1 review regression tests ---
+
+#[tokio::test]
+async fn store_install_repair_merge_guards_and_repaired_above_epoch() {
+    let key = SlotKey::new(DATASET, SOURCE).unwrap();
+    let local = make_store();
+    let lagging = make_store();
+    let rep_peer = make_store();
+
+    // Local holds epoch 2 up to seq 3 (unflushed).
+    local.reserve(&key, 2).unwrap();
+    local.claim(&key, &leader("slot-0"), 2).unwrap();
+    let entries: Vec<pb::WalEntry> = (1..=3)
+        .map(|seq| pb::WalEntry {
+            seq,
+            epoch: 2,
+            committed_at_ms: 100 + seq,
+            kind: pb::wal_entry::Kind::Noop as i32,
+            ciphertext: Default::default(),
+            key_version: 0,
+        })
+        .collect();
+    local
+        .append(
+            &key,
+            &pb::AppendRequest {
+                dataset_id: DATASET.into(),
+                source_id: SOURCE.into(),
+                leader: Some(leader("slot-0")),
+                epoch: 2,
+                prev_seq: 0,
+                prev_epoch: 0,
+                entries,
+                commit_seq: 2,
+            },
+        )
+        .unwrap();
+
+    // Lagging peer holds epoch 1, seq 1..=2 flushed through 2 (higher `flushed`, lower `end_epoch`).
+    lagging.reserve(&key, 1).unwrap();
+    lagging.claim(&key, &leader("old"), 1).unwrap();
+    lagging
+        .append(
+            &key,
+            &pb::AppendRequest {
+                dataset_id: DATASET.into(),
+                source_id: SOURCE.into(),
+                leader: Some(leader("old")),
+                epoch: 1,
+                prev_seq: 0,
+                prev_epoch: 0,
+                entries: vec![
+                    pb::WalEntry {
+                        seq: 1,
+                        epoch: 1,
+                        committed_at_ms: 10,
+                        kind: pb::wal_entry::Kind::Noop as i32,
+                        ciphertext: Default::default(),
+                        key_version: 0,
+                    },
+                    pb::WalEntry {
+                        seq: 2,
+                        epoch: 1,
+                        committed_at_ms: 11,
+                        kind: pb::wal_entry::Kind::Noop as i32,
+                        ciphertext: Default::default(),
+                        key_version: 0,
+                    },
+                ],
+                commit_seq: 2,
+            },
+        )
+        .unwrap();
+    lagging.truncate(&key, 2).unwrap();
+
+    let (lagging_recs, _) = lagging.records(0, 0, &[], 100).unwrap();
+    local.install(&lagging_recs, true).unwrap();
+    let merged = local.read_slot(&key).unwrap();
+    assert_eq!(merged.end_epoch, 2, "must not clobber newer epoch log");
+    assert_eq!(merged.end_seq, 3, "must not clobber newer end_seq");
+    assert_eq!(merged.flushed, 2, "advances flushed safely");
+    assert_eq!(
+        merged.flushed_epoch, 2,
+        "uses local epoch for flushed entry"
+    );
+    assert!(merged.repaired);
+    assert!(
+        merged.repaired_above >= 2,
+        "repaired_above must include epoch"
+    );
+
+    // Repaired peer with higher epoch (5) must NOT replace local log, only raise floors.
+    rep_peer.mark_repaired(0, 0).unwrap();
+    rep_peer.claim(&key, &leader("other"), 5).unwrap();
+    rep_peer
+        .append(
+            &key,
+            &pb::AppendRequest {
+                dataset_id: DATASET.into(),
+                source_id: SOURCE.into(),
+                leader: Some(leader("other")),
+                epoch: 5,
+                prev_seq: 0,
+                prev_epoch: 0,
+                entries: vec![pb::WalEntry {
+                    seq: 1,
+                    epoch: 5,
+                    committed_at_ms: 500,
+                    kind: pb::wal_entry::Kind::Noop as i32,
+                    ciphertext: Default::default(),
+                    key_version: 0,
+                }],
+                commit_seq: 0,
+            },
+        )
+        .unwrap();
+    assert!(
+        rep_peer.read_slot(&key).unwrap().repaired,
+        "peer must still be repaired before committing an entry of epoch 5"
+    );
+    let (rep_recs, _) = rep_peer.records(0, 0, &[], 100).unwrap();
+    local.install(&rep_recs, true).unwrap();
+    let after = local.read_slot(&key).unwrap();
+    assert_eq!(after.end_epoch, 2, "must skip log from repaired peer");
+    assert_eq!(after.end_seq, 3, "must skip log from repaired peer");
+    assert!(after.repaired);
+    assert_eq!(
+        after.repaired_above, 5,
+        "repaired_above must include incoming epoch"
+    );
+}
+
+#[test]
+fn store_clear_updates_marks_atomically_and_invalidates_trust() {
+    let store = make_store();
+    store.initialize(true).unwrap();
+    assert!(store.trusts(0, 0));
+
+    let key = SlotKey::new(DATASET, SOURCE).unwrap();
+    store.reserve(&key, 1).unwrap();
+    store.finish_copy(0, 0, 1, 0, true).unwrap();
+    store.seal(0, 0).unwrap();
+    store.mark_repaired(0, 0).unwrap();
+    assert!(store.holds(key.hash));
+    assert!(store.sealed().contains(key.hash));
+    assert!(store.repaired().contains(key.hash));
+
+    store.clear(0, 0).unwrap();
+    assert!(!store.holds(key.hash));
+    assert!(!store.sealed().contains(key.hash));
+    assert!(!store.repaired().contains(key.hash));
+    assert!(
+        !store.trusts(0, 0),
+        "cleared span must no longer be trusted"
+    );
+    assert!(store.records(0, 0, &[], 10).unwrap().0.is_empty());
+}
+
+#[tokio::test]
+async fn quorum_gap_fill_chunks_noop_and_stays_unclaimed_on_noop_failure() {
+    let s0 = make_store();
+    let s1 = make_store();
+    let s2 = make_store();
+    let cluster = Arc::new(InMemoryCluster::new([s0.clone(), s1, s2]));
+    // Large watermark triggers chunked gap-fill NOOPs (> 500 entries per AppendRequest).
+    let catalog = Arc::new(StubCatalog::new(1200));
+    let keys = make_resolver(REGION).await;
+    let writer = QuorumWriter::new(
+        DATASET,
+        TENANT,
+        SOURCE,
+        leader("slot-0"),
+        slot_endpoints(),
+        cluster.clone(),
+        catalog,
+        keys,
+        0,
+    );
+    writer.claim_leadership().await.unwrap();
+    let snap = writer.snapshot().await;
+    assert!(snap.claimed);
+    assert_eq!(snap.committed, 1201);
+    assert_eq!(snap.next_seq, 1202);
+
+    // Fail NOOP replication on re-claim -> `claimed` must stay false.
+    let s0b = make_store();
+    let s1b = make_store();
+    let s2b = make_store();
+    struct FailAppendOnNoop {
+        inner: InMemoryCluster,
+    }
+    #[async_trait]
+    impl SlotClient for FailAppendOnNoop {
+        async fn reserve(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::ReserveRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            self.inner.reserve(slot, req).await
+        }
+        async fn claim(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::ClaimRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            self.inner.claim(slot, req).await
+        }
+        async fn append(
+            &self,
+            _slot: &SlotEndpoint,
+            _req: pb::AppendRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            Err(Status::unavailable("append down"))
+        }
+        async fn log(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::LogRequest,
+        ) -> Result<pb::LogReply, Status> {
+            SlotClient::log(&self.inner, slot, req).await
+        }
+        async fn truncate(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::TruncateRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            self.inner.truncate(slot, req).await
+        }
+    }
+    let fail_writer = QuorumWriter::new(
+        DATASET,
+        TENANT,
+        SOURCE,
+        leader("slot-0"),
+        slot_endpoints(),
+        Arc::new(FailAppendOnNoop {
+            inner: InMemoryCluster::new([s0b, s1b, s2b]),
+        }),
+        Arc::new(StubCatalog::new(0)),
+        make_resolver(REGION).await,
+        0,
+    );
+    assert!(fail_writer.claim_leadership().await.is_err());
+    assert!(
+        !fail_writer.snapshot().await.claimed,
+        "claimed must remain false when NOOP replication fails"
+    );
+}
+
+#[tokio::test]
+async fn quorum_not_promised_steps_down_and_log_gap_overwrites_conflicting_tail() {
+    let s0 = make_store();
+    let s1 = make_store();
+    let s2 = make_store();
+    let key = SlotKey::new(DATASET, SOURCE).unwrap();
+
+    // Seed slot-2 with a conflicting uncommitted epoch-1 entry at seq=1 while slot-0 and slot-1 are empty.
+    s2.reserve(&key, 1).unwrap();
+    s2.claim(&key, &leader("stale"), 1).unwrap();
+    s2.append(
+        &key,
+        &pb::AppendRequest {
+            dataset_id: DATASET.into(),
+            source_id: SOURCE.into(),
+            leader: Some(leader("stale")),
+            epoch: 1,
+            prev_seq: 0,
+            prev_epoch: 0,
+            entries: vec![pb::WalEntry {
+                seq: 1,
+                epoch: 1,
+                committed_at_ms: 10,
+                kind: pb::wal_entry::Kind::Noop as i32,
+                ciphertext: Default::default(),
+                key_version: 0,
+            }],
+            commit_seq: 0,
+        },
+    )
+    .unwrap();
+
+    let cluster = Arc::new(InMemoryCluster::new([s0.clone(), s1.clone(), s2.clone()]));
+    let writer = QuorumWriter::new(
+        DATASET,
+        TENANT,
+        SOURCE,
+        leader("slot-0"),
+        slot_endpoints(),
+        cluster.clone(),
+        Arc::new(StubCatalog::new(0)),
+        make_resolver(REGION).await,
+        0,
+    );
+    // Reserve/claim retries past slot-2's epoch 1 cleanly and commits epoch-2 NOOP after slot-2's tail.
+    let epoch = writer.claim_leadership().await.unwrap();
+    assert!(epoch >= 2);
+    let s2_entries = s2.log(&key, &leader("slot-0"), epoch, 1, 10).unwrap().1;
+    assert_eq!(s2_entries.len(), 2);
+    assert_eq!(s2_entries[0].seq, 1);
+    assert_eq!(s2_entries[0].epoch, 1);
+    assert_eq!(s2_entries[1].seq, 2);
+    assert_eq!(s2_entries[1].epoch, epoch);
+
+    // Now test LogGap conflicting uncommitted tail overwrite:
+    // Seed b2 with conflicting uncommitted (seq=1, epoch=1), while leader wins epoch >= 2 on b0/b1
+    // with NOOP at (seq=1, epoch=bepoch), then bring b2 online, claim it, and append seq=2.
+    let b0 = make_store();
+    let b1 = make_store();
+    let b2 = make_store();
+    b0.reserve(&key, 1).unwrap();
+    b2.reserve(&key, 1).unwrap();
+    b2.claim(&key, &leader("stale"), 1).unwrap();
+    b2.append(
+        &key,
+        &pb::AppendRequest {
+            dataset_id: DATASET.into(),
+            source_id: SOURCE.into(),
+            leader: Some(leader("stale")),
+            epoch: 1,
+            prev_seq: 0,
+            prev_epoch: 0,
+            entries: vec![pb::WalEntry {
+                seq: 1,
+                epoch: 1,
+                committed_at_ms: 10,
+                kind: pb::wal_entry::Kind::Noop as i32,
+                ciphertext: Default::default(),
+                key_version: 0,
+            }],
+            commit_seq: 0,
+        },
+    )
+    .unwrap();
+    let bcluster = Arc::new(InMemoryCluster::new([b0, b1, b2.clone()]));
+    bcluster.set_offline("slot-2", true);
+    let bwriter = QuorumWriter::new(
+        DATASET,
+        TENANT,
+        SOURCE,
+        leader("slot-0"),
+        slot_endpoints(),
+        bcluster.clone(),
+        Arc::new(StubCatalog::new(0)),
+        make_resolver(REGION).await,
+        0,
+    );
+    let bepoch = bwriter.claim_leadership().await.unwrap();
+    assert!(bepoch >= 2);
+    bcluster.set_offline("slot-2", false);
+    b2.claim(&key, &leader("slot-0"), bepoch).unwrap();
+    bwriter.append_noop().await.unwrap();
+    let b2_entries = b2.log(&key, &leader("slot-0"), bepoch, 1, 10).unwrap().1;
+    assert_eq!(
+        b2_entries.len(),
+        2,
+        "conflicting uncommitted tail on slot-2 must be overwritten"
+    );
+    assert_eq!(b2_entries[0].epoch, bepoch);
+    assert_eq!(b2_entries[1].epoch, bepoch);
+
+    // Bump epoch on slot-0 and slot-1 externally -> writer must step down on NotPromised.
+    for s in [&s0, &s1, &s2] {
+        s.reserve(&key, epoch + 1).unwrap();
+        s.claim(&key, &leader("other"), epoch + 1).unwrap();
+    }
+    let err = writer
+        .append_noop()
+        .await
+        .expect_err("writer must step down when fenced");
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert!(
+        !writer.snapshot().await.claimed,
+        "NotPromised with higher epoch must clear claimed"
+    );
+}
+
+#[tokio::test]
+async fn flusher_overwrites_client_committed_at_handles_key_rotation_noop_only_and_truncate_flag() {
+    // Build resolver with two key versions (v1 and v2).
+    let kek = KekRef::new(format!("sim://{REGION}/kek-1")).unwrap();
+    let kms = Arc::new(SimKeyProvider::new("sim").with_region(REGION));
+    let dek1 = Dek::generate();
+    let dek2 = Dek::generate();
+    let w1 = kms.wrap(&kek, &dek1).await.unwrap();
+    let w2 = kms.wrap(&kek, &dek2).await.unwrap();
+    let providers = Arc::new(RegionKeyProviders::new().with_region(REGION, kms));
+    let record = AnalyticsDatasetKeys {
+        format_version: KEY_FORMAT_VERSION,
+        tenant_id: TENANT.into(),
+        dataset_id: DATASET.into(),
+        home_region: REGION.into(),
+        jurisdiction_pinned: true,
+        active_version: 2,
+        versions: vec![
+            AnalyticsKeyVersion {
+                key_version: 1,
+                wrapped_deks: BTreeMap::from([(REGION.to_owned(), w1.into_bytes())]),
+                kek_refs: BTreeMap::from([(REGION.to_owned(), kek.as_str().to_owned())]),
+                created_at_ms: 100,
+            },
+            AnalyticsKeyVersion {
+                key_version: 2,
+                wrapped_deks: BTreeMap::from([(REGION.to_owned(), w2.into_bytes())]),
+                kek_refs: BTreeMap::from([(REGION.to_owned(), kek.as_str().to_owned())]),
+                created_at_ms: 200,
+            },
+        ],
+        updated_at_ms: 200,
+    };
+    let keys = Arc::new(AnalyticsKeyResolver::in_memory(
+        Arc::new(DekCache::default()),
+        providers,
+        REGION,
+        Arc::new(Mutex::new(BTreeMap::from([(DATASET.to_owned(), record)]))),
+        Arc::new(Mutex::new(BTreeMap::new())),
+    ));
+
+    let s0 = make_store();
+    let s1 = make_store();
+    let s2 = make_store();
+    let cluster = Arc::new(InMemoryCluster::new([s0.clone(), s1, s2]));
+    let catalog = Arc::new(StubCatalog::new(0));
+    let writer = QuorumWriter::new(
+        DATASET,
+        TENANT,
+        SOURCE,
+        leader("slot-0"),
+        slot_endpoints(),
+        cluster.clone(),
+        catalog.clone(),
+        keys.clone(),
+        0,
+    );
+    writer.claim_leadership().await.unwrap(); // NOOP at seq=1
+
+    let writer_ts_1 = 1_700_000_010_000u64;
+    let writer_ts_2 = 1_700_000_020_000u64;
+    let spoofed_client_ts = 9_999_999_999_999i64;
+    writer
+        .append_batch_with_version(
+            &event_batch(1_700_000_000_000_000_000, "v1-row", spoofed_client_ts),
+            writer_ts_1,
+            KeyVersion::new(1).unwrap(),
+        )
+        .await
+        .unwrap();
+    writer
+        .append_batch_with_version(
+            &event_batch(1_700_000_000_000_001_000, "v2-row", spoofed_client_ts),
+            writer_ts_2,
+            KeyVersion::new(2).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let key = SlotKey::new(DATASET, SOURCE).unwrap();
+    let entries = s0.committed_entries(&key, 100).unwrap().1;
+    let parquet_store = Arc::new(MemoryParquetStore::new());
+    let flusher = Flusher::new(
+        parquet_store.clone(),
+        keys.clone(),
+        cluster.clone(),
+        None,
+        0,
+    );
+    let dataset = sample_dataset(REGION, true, DatasetState::Active);
+
+    // Take all slots offline so truncate fails -> `truncated_to` must be None.
+    cluster.set_offline("slot-0", true);
+    cluster.set_offline("slot-1", true);
+    cluster.set_offline("slot-2", true);
+    let out = flusher
+        .flush_entries(
+            DATASET,
+            &dataset,
+            SOURCE,
+            0,
+            3,
+            &entries,
+            catalog.as_ref(),
+            &slot_endpoints(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        out.files_written, 2,
+        "two key versions produce two Parquet files"
+    );
+    assert_eq!(
+        out.truncated_to, None,
+        "must be None when no slot truncated"
+    );
+
+    let reg = catalog.register_calls().pop().unwrap();
+    let mut versions: Vec<u32> = reg.files.iter().map(|f| f.key_version).collect();
+    versions.sort();
+    assert_eq!(versions, vec![1, 2]);
+    for file in &reg.files {
+        let expected_ts = if file.key_version == 1 {
+            writer_ts_1 as i64
+        } else {
+            writer_ts_2 as i64
+        };
+        assert_eq!(file.committed_at_min_ms, expected_ts);
+        let (_, dek) = keys
+            .resolve(DATASET, Some(KeyVersion::new(file.key_version).unwrap()), 0)
+            .await
+            .unwrap();
+        let pq_key = derive_parquet_key(&dek, DATASET, KeyVersion::new(file.key_version).unwrap());
+        let bytes = parquet_store
+            .get("bedrock-analytics-eu", &file.s3_path)
+            .unwrap();
+        let decoded = read_encrypted_parquet(
+            Bytes::from(bytes),
+            TableKind::Events,
+            &pq_key,
+            Some(&file.file_id),
+        )
+        .unwrap();
+        if let RowBatch::Events(rows) = decoded {
+            assert_eq!(rows[0].committed_at_ms, expected_ts);
+        }
+    }
+
+    // NOOP-only flush registers 0 files and advances watermark.
+    cluster.set_offline("slot-0", false);
+    cluster.set_offline("slot-1", false);
+    cluster.set_offline("slot-2", false);
+    let noop_only = vec![pb::WalEntry {
+        seq: 4,
+        epoch: 1,
+        committed_at_ms: 1_700_000_030_000,
+        kind: pb::wal_entry::Kind::Noop as i32,
+        ciphertext: Default::default(),
+        key_version: 0,
+    }];
+    let noop_out = flusher
+        .flush_entries(
+            DATASET,
+            &dataset,
+            SOURCE,
+            3,
+            4,
+            &noop_only,
+            catalog.as_ref(),
+            &slot_endpoints(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(noop_out.files_written, 0);
+    assert_eq!(noop_out.status, RegisterStatus::Registered);
+}
+
+#[test]
+fn mtls_caller_checks_and_ingest_validation() {
+    let allowed = BTreeSet::from(["eu-1a".to_owned(), "eu-1b".to_owned()]);
+    let good_leader = Caller {
+        service: "analytics".into(),
+        cell: "eu-1a".into(),
+        node_id: "node-a".into(),
+        hosts: Vec::new(),
+    };
+    let wrong_host = Caller {
+        service: "analytics".into(),
+        cell: "eu-1a".into(),
+        node_id: "node-b".into(),
+        hosts: Vec::new(),
+    };
+    let foreign_cell = Caller {
+        service: "analytics".into(),
+        cell: "us-1a".into(),
+        node_id: "node-x".into(),
+        hosts: Vec::new(),
+    };
+    let kv_caller = Caller {
+        service: "kv".into(),
+        cell: "eu-1a".into(),
+        node_id: "kv-1".into(),
+        hosts: Vec::new(),
+    };
+    let gw_caller = Caller {
+        service: "gateway".into(),
+        cell: "eu-1a".into(),
+        node_id: "gw-1".into(),
+        hosts: Vec::new(),
+    };
+    let l = pb::SlotLeader {
+        cell: "eu-1a".into(),
+        host: "node-a".into(),
+    };
+    assert!(check_leader_caller(Some(&good_leader), &l).is_ok());
+    assert_eq!(
+        check_leader_caller(Some(&wrong_host), &l)
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert!(check_dc_analytics_caller(Some(&good_leader), Some(&allowed)).is_ok());
+    assert_eq!(
+        check_dc_analytics_caller(Some(&foreign_cell), Some(&allowed))
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert!(check_ingest_caller(Some(&gw_caller)).is_ok());
+    assert!(check_ingest_caller(Some(&good_leader)).is_ok());
+    assert_eq!(
+        check_ingest_caller(Some(&kv_caller)).unwrap_err().code(),
+        Code::PermissionDenied
+    );
+}
+
+#[tokio::test]
+async fn ingest_table_mismatch_and_redirect() {
+    use pb::analytics_ingest_server::AnalyticsIngest;
+
+    struct RedirectRouter;
+    #[async_trait]
+    impl IngestRouter for RedirectRouter {
+        async fn ingest(
+            &self,
+            _dataset_id: &str,
+            _dataset: &AnalyticsDataset,
+            _batch: &RowBatch,
+            _committed_at_ms: u64,
+            _min_revision: u64,
+        ) -> Result<IngestOutcome, Status> {
+            Ok(IngestOutcome::Redirect {
+                leader_address: "10.0.0.2:7000".into(),
+            })
+        }
+    }
+
+    let svc = IngestService::new(
+        "eu",
+        Arc::new(StubDatasetReader {
+            dataset: Some(sample_dataset("eu", true, DatasetState::Active)),
+        }),
+        Arc::new(RedirectRouter),
+        None,
+    );
+    let batch = event_batch(1_700_000_000_000_000_000, "ev", 0).to_proto();
+    let mismatch = svc
+        .ingest(Request::new(pb::IngestRequest {
+            dataset_id: DATASET.into(),
+            table: pb::TableKind::Logs as i32,
+            rows: Some(batch.clone()),
+            min_revision: 0,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(mismatch.code(), Code::InvalidArgument);
+
+    let reply = svc
+        .ingest(Request::new(pb::IngestRequest {
+            dataset_id: DATASET.into(),
+            table: pb::TableKind::Events as i32,
+            rows: Some(batch),
+            min_revision: 0,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(reply.leader_redirect, "10.0.0.2:7000");
+}
+
+#[tokio::test(start_paused = true)]
+async fn repair_waits_for_hold_and_keeps_repaired_when_peer_meta_repaired() {
+    struct StubRepairPeers {
+        sources: Vec<Source>,
+        records: Vec<pb::RepairRecord>,
+    }
+    #[async_trait]
+    impl RepairPeers for StubRepairPeers {
+        async fn sources(&self, _start: u64, _end: u64) -> Result<Vec<Source>, Status> {
+            Ok(self.sources.clone())
+        }
+        async fn page(
+            &self,
+            source: &Source,
+            _request: pb::RepairRequest,
+        ) -> Result<pb::RepairReply, Status> {
+            let records = if source.node == "peer-1" {
+                self.records.clone()
+            } else {
+                Vec::new()
+            };
+            Ok(pb::RepairReply {
+                records,
+                more: false,
+                repaired: Vec::new(),
+            })
+        }
+    }
+
+    let source_store = make_store();
+    let key = SlotKey::new(DATASET, SOURCE).unwrap();
+    source_store.mark_repaired(0, 0).unwrap();
+    source_store.claim(&key, &leader("peer-1"), 2).unwrap();
+    let (recs, _) = source_store.records(0, 0, &[], 100).unwrap();
+
+    let local = make_store();
+    local.initialize(false).unwrap(); // lost disk -> must repair
+    let peers = Arc::new(StubRepairPeers {
+        sources: vec![
+            Source {
+                cell: "eu-1b".into(),
+                node: "peer-1".into(),
+                start: 0,
+                end: 0,
+            },
+            Source {
+                cell: "eu-1c".into(),
+                node: "peer-2".into(),
+                start: 0,
+                end: 0,
+            },
+        ],
+        records: recs,
+    });
+    let repair = Repair::new(local.clone(), peers, "node-a", "eu-1a");
+    let mut dir = Directory::new();
+    dir.insert(
+        0,
+        vec![
+            Owner {
+                node: "node-a".into(),
+                state: State::Ready,
+            },
+            Owner {
+                node: "peer-1".into(),
+                state: State::Ready,
+            },
+            Owner {
+                node: "peer-2".into(),
+                state: State::Ready,
+            },
+        ],
+    );
+    let gens = BTreeMap::new();
+
+    // First call starts HOLD wait -> does not hold yet.
+    assert!(!repair.tick(&dir, &gens).await.unwrap());
+    assert!(!local.holds(key.hash));
+
+    // Advance past HOLD -> copies and holds range, but keeps repaired mark because peer-1 meta was repaired!
+    tokio::time::sleep(HOLD + std::time::Duration::from_secs(1)).await;
+    assert!(repair.tick(&dir, &gens).await.unwrap());
+    assert!(local.holds(key.hash));
+    assert!(
+        local.repaired().contains(key.hash),
+        "clean must be false when copied slot record is repaired == true"
+    );
 }

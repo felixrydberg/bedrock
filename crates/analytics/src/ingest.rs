@@ -9,6 +9,8 @@ use async_trait::async_trait;
 use bedrock_lib::analytics::dataset::{self, check_ingest_region};
 use bedrock_lib::analytics::{AnalyticsDataset, AnalyticsMetrics, RowBatch, TableKind, pb};
 use bedrock_lib::client::Client;
+use bedrock_lib::datasets::capabilities::{ANALYTICS, COMPUTE, GATEWAY};
+use bedrock_lib::transport::Caller;
 use tonic::{Request, Response, Status};
 
 /// Lookup seam for `analytics/datasets/{id}` records in Quicksilver.
@@ -60,7 +62,16 @@ pub trait IngestRouter: Send + Sync {
         dataset: &AnalyticsDataset,
         batch: &RowBatch,
         committed_at_ms: u64,
+        min_revision: u64,
     ) -> Result<IngestOutcome, Status>;
+}
+
+/// Restricts `AnalyticsIngest` mTLS callers to gateways, compute hosts, or peer analytics nodes.
+pub fn check_ingest_caller(caller: Option<&Caller>) -> Result<(), Status> {
+    if let Some(caller) = caller {
+        caller.require(&[GATEWAY, COMPUTE, ANALYTICS], None)?;
+    }
+    Ok(())
 }
 
 pub struct IngestService {
@@ -93,6 +104,7 @@ impl pb::analytics_ingest_server::AnalyticsIngest for IngestService {
         request: Request<pb::IngestRequest>,
     ) -> Result<Response<pb::IngestReply>, Status> {
         let started = bedrock_lib::monotonic_now();
+        check_ingest_caller(Caller::of(&request))?;
         let req = request.into_inner();
         if req.dataset_id.is_empty() {
             return Err(Status::invalid_argument("dataset_id is required"));
@@ -126,7 +138,13 @@ impl pb::analytics_ingest_server::AnalyticsIngest for IngestService {
         let committed_at_ms = bedrock_lib::wall_ms();
         let result = self
             .router
-            .ingest(&req.dataset_id, &dataset, &batch, committed_at_ms)
+            .ingest(
+                &req.dataset_id,
+                &dataset,
+                &batch,
+                committed_at_ms,
+                req.min_revision,
+            )
             .await;
         match result {
             Ok(IngestOutcome::Committed { seq, source_id }) => {

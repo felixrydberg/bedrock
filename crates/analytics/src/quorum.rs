@@ -33,6 +33,10 @@ const SLOT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CLAIM_ATTEMPTS: usize = 8;
 const LOG_PAGE_LIMIT: u32 = 500;
 const QUORUM: usize = 2;
+/// Maximum cached WAL entries retained in `LeaderState::history` for lagging/repaired slot catch-up.
+const MAX_HISTORY_ENTRIES: usize = 4096;
+/// Maximum backward steps when resolving a `LogGap` on a slot with a diverging uncommitted tail.
+const MAX_LOG_GAP_STEPS: usize = 8;
 
 /// Network identity and address for one WAL slot replica.
 #[derive(Clone, Debug)]
@@ -169,10 +173,28 @@ struct LeaderState {
     next_seq: u64,
     committed: u64,
     max_flushed: u64,
-    /// Cached log entries above `max_flushed` so lagging/repaired slots can catch up cleanly.
+    /// Cached log entries above `min_flushed` so lagging/repaired slots can catch up cleanly.
     history: BTreeMap<u64, pb::WalEntry>,
     /// Per-slot observed state from the most recent RPC.
     slot_states: [Option<pb::SlotState>; 3],
+}
+
+impl LeaderState {
+    /// Prunes entries already flushed on every known slot and enforces a hard cap so a single
+    /// permanently offline slot cannot grow `history` without bound.
+    fn prune_history(&mut self) {
+        let min_flushed = self
+            .slot_states
+            .iter()
+            .flatten()
+            .map(|s| s.flushed)
+            .min()
+            .unwrap_or(self.max_flushed);
+        self.history.retain(|&seq, _| seq > min_flushed);
+        while self.history.len() > MAX_HISTORY_ENTRIES {
+            self.history.pop_first();
+        }
+    }
 }
 
 /// 3-slot intra-DC WAL quorum writer for one `(dataset_id, source_id)`.
@@ -251,15 +273,19 @@ impl QuorumWriter {
     pub async fn claim_with_options(&self, write_noop: bool) -> Result<u64, Status> {
         let catalog_watermark = self.catalog.get_watermark(&self.source_id).await?;
         let mut state = self.state.lock().await;
+        // Never leave `claimed == true` if a re-claim fails partway through.
+        state.claimed = false;
         let mut candidate_epoch = state.epoch.saturating_add(1).max(1);
 
-        // Step 1: Reserve on a quorum of voting slots (Rule 4 excludes repaired slots).
-        let mut reserved_ok = false;
-        let mut reserved_states = [None, None, None];
+        // Steps 1 & 2: Reserve and Claim on a quorum of voting slots (Rule 4 excludes repaired slots).
+        // Retry only when at least one slot reported `StaleEpoch` or a higher observed epoch.
+        let mut granted_states: [Option<pb::SlotState>; 3] = [None, None, None];
+        let mut claimed_quorum = false;
         for _ in 0..MAX_CLAIM_ATTEMPTS {
-            let mut voting_ok = 0usize;
+            let mut voting_reserved = 0usize;
             let mut highest_seen = candidate_epoch;
-            for (idx, slot) in self.slots.iter().enumerate() {
+            let mut saw_stale = false;
+            for slot in &self.slots {
                 let req = pb::ReserveRequest {
                     dataset_id: self.dataset_id.clone(),
                     source_id: self.source_id.clone(),
@@ -269,12 +295,17 @@ impl QuorumWriter {
                     Ok(answer) => {
                         let refused = SlotRefusal::try_from(answer.refused)
                             .unwrap_or(SlotRefusal::StaleEpoch);
+                        if refused == SlotRefusal::StaleEpoch {
+                            saw_stale = true;
+                        }
                         if let Some(s) = answer.slot {
+                            if s.reserved > candidate_epoch || s.epoch > candidate_epoch {
+                                saw_stale = true;
+                            }
                             highest_seen = highest_seen.max(s.reserved).max(s.epoch);
                             if refused == SlotRefusal::None && s.voting {
-                                voting_ok += 1;
+                                voting_reserved += 1;
                             }
-                            reserved_states[idx] = Some(s);
                         }
                     }
                     Err(err) => {
@@ -282,61 +313,70 @@ impl QuorumWriter {
                     }
                 }
             }
-            if voting_ok >= QUORUM {
-                reserved_ok = true;
-                break;
-            }
-            if highest_seen >= candidate_epoch {
-                candidate_epoch = highest_seen.saturating_add(1);
-            } else {
+            if voting_reserved < QUORUM || (saw_stale && highest_seen >= candidate_epoch) {
+                if saw_stale && highest_seen >= candidate_epoch {
+                    candidate_epoch = highest_seen.saturating_add(1);
+                    continue;
+                }
                 return Err(Status::unavailable(
                     "failed to reserve a voting quorum of analytics WAL slots",
                 ));
             }
-        }
-        if !reserved_ok {
-            return Err(Status::unavailable(
-                "failed to reserve a voting quorum of analytics WAL slots",
-            ));
-        }
 
-        // Step 2: Claim on all 3 slots (including repaired/non-voting slots so they catch up).
-        let mut voting_granted = 0usize;
-        let mut granted_states: [Option<pb::SlotState>; 3] = [None, None, None];
-        for (idx, slot) in self.slots.iter().enumerate() {
-            let req = pb::ClaimRequest {
-                dataset_id: self.dataset_id.clone(),
-                source_id: self.source_id.clone(),
-                leader: Some(self.leader.clone()),
-                epoch: candidate_epoch,
-            };
-            match self.client.claim(slot, req).await {
-                Ok(answer) => {
-                    if let Some(s) = answer.slot {
+            // Step 2: Claim on all 3 slots (including repaired/non-voting slots so they catch up).
+            let mut voting_granted = 0usize;
+            granted_states = [None, None, None];
+            let mut claim_stale = false;
+            for (idx, slot) in self.slots.iter().enumerate() {
+                let req = pb::ClaimRequest {
+                    dataset_id: self.dataset_id.clone(),
+                    source_id: self.source_id.clone(),
+                    leader: Some(self.leader.clone()),
+                    epoch: candidate_epoch,
+                };
+                match self.client.claim(slot, req).await {
+                    Ok(answer) => {
                         let refused = SlotRefusal::try_from(answer.refused)
                             .unwrap_or(SlotRefusal::StaleEpoch);
-                        if refused == SlotRefusal::None {
-                            if s.voting {
+                        if refused == SlotRefusal::StaleEpoch {
+                            claim_stale = true;
+                        }
+                        if let Some(s) = answer.slot {
+                            if s.reserved > candidate_epoch || s.epoch > candidate_epoch {
+                                claim_stale = true;
+                            }
+                            highest_seen = highest_seen.max(s.reserved).max(s.epoch);
+                            if refused == SlotRefusal::None && s.voting {
                                 voting_granted += 1;
                             }
                             granted_states[idx] = Some(s);
-                        } else {
-                            granted_states[idx] = Some(s);
                         }
                     }
-                }
-                Err(err) => {
-                    tracing::debug!(%err, host = %slot.host, "analytics claim failed");
+                    Err(err) => {
+                        tracing::debug!(%err, host = %slot.host, "analytics claim failed");
+                    }
                 }
             }
+            if voting_granted >= QUORUM && !(claim_stale && highest_seen >= candidate_epoch) {
+                claimed_quorum = true;
+                break;
+            }
+            if claim_stale && highest_seen >= candidate_epoch {
+                candidate_epoch = highest_seen.saturating_add(1);
+            } else {
+                return Err(Status::unavailable(
+                    "failed to claim a voting quorum of analytics WAL slots",
+                ));
+            }
         }
-        if voting_granted < QUORUM {
+        if !claimed_quorum {
             return Err(Status::unavailable(
                 "failed to claim a voting quorum of analytics WAL slots",
             ));
         }
 
         // Step 3: Recover highest committed (Rule 2), max flushed (Rule 3), and most advanced log.
+        // Prefer voting slots unless no voting slot holds a claimed entry.
         let mut recovered_committed = 0u64;
         let mut max_flushed = 0u64;
         let mut best_slot: Option<(usize, pb::SlotState)> = None;
@@ -345,16 +385,28 @@ impl QuorumWriter {
             if s.leader.as_ref() != Some(&self.leader) || s.epoch != candidate_epoch {
                 continue;
             }
-            recovered_committed = recovered_committed.max(s.committed);
             max_flushed = max_flushed.max(s.flushed);
+            if s.voting {
+                recovered_committed = recovered_committed.max(s.committed);
+            }
             let better = match &best_slot {
                 None => true,
                 Some((_, cur)) => {
-                    (s.end_epoch, s.end_seq, s.flushed) > (cur.end_epoch, cur.end_seq, cur.flushed)
+                    (s.voting, s.end_epoch, s.end_seq, s.flushed)
+                        > (cur.voting, cur.end_epoch, cur.end_seq, cur.flushed)
                 }
             };
             if better {
                 best_slot = Some((idx, s.clone()));
+            }
+        }
+        if let Some((_, best)) = &best_slot
+            && !best.voting
+        {
+            for s in granted_states.iter().flatten() {
+                if s.leader.as_ref() == Some(&self.leader) && s.epoch == candidate_epoch {
+                    recovered_committed = recovered_committed.max(s.committed);
+                }
             }
         }
 
@@ -401,7 +453,8 @@ impl QuorumWriter {
         }
 
         // Rule 2: NEVER assume recovered tail entries are committed.
-        state.claimed = true;
+        // Do NOT set `state.claimed = true` until gap-fill and Figure 8 NOOP replication succeed.
+        state.claimed = false;
         state.epoch = candidate_epoch;
         state.last_seq = best_state.end_seq;
         state.last_epoch = best_state.end_epoch;
@@ -409,26 +462,37 @@ impl QuorumWriter {
         state.max_flushed = max_flushed;
         state.history = history;
         state.slot_states = granted_states;
+        state.prune_history();
 
         // Rule 3: Start assigning new sequences strictly above max(catalog_watermark, max_flushed, end_seq).
         let base_seq = catalog_watermark.max(max_flushed).max(best_state.end_seq);
         state.next_seq = base_seq.saturating_add(1);
 
-        // If `base_seq > best_state.end_seq`, fill the gap with NOOP entries in `candidate_epoch`
+        // If `base_seq > best_state.end_seq`, fill the gap with chunked NOOP entries in `candidate_epoch`
         // so contiguous slot appends continue safely above both catalog watermark and flushed.
         if base_seq > best_state.end_seq {
-            let gap_entries: Vec<pb::WalEntry> = (best_state.end_seq + 1..=base_seq)
-                .map(|seq| pb::WalEntry {
-                    seq,
-                    epoch: candidate_epoch,
-                    committed_at_ms: bedrock_lib::wall_ms(),
-                    kind: pb::wal_entry::Kind::Noop as i32,
-                    ciphertext: Default::default(),
-                    key_version: 0,
-                })
-                .collect();
-            self.replicate_entries_locked(&mut state, gap_entries)
-                .await?;
+            let mut next_gap = best_state.end_seq.saturating_add(1);
+            while next_gap <= base_seq {
+                let chunk_end = next_gap
+                    .saturating_add(u64::from(LOG_PAGE_LIMIT) - 1)
+                    .min(base_seq);
+                let gap_entries: Vec<pb::WalEntry> = (next_gap..=chunk_end)
+                    .map(|seq| pb::WalEntry {
+                        seq,
+                        epoch: candidate_epoch,
+                        committed_at_ms: bedrock_lib::wall_ms(),
+                        kind: pb::wal_entry::Kind::Noop as i32,
+                        ciphertext: Default::default(),
+                        key_version: 0,
+                    })
+                    .collect();
+                self.replicate_entries_locked(&mut state, gap_entries)
+                    .await?;
+                if chunk_end == u64::MAX {
+                    break;
+                }
+                next_gap = chunk_end.saturating_add(1);
+            }
         }
 
         // Rule 1 (Raft Figure 8): append a NOOP entry in the leader's own epoch so any recovered
@@ -446,6 +510,7 @@ impl QuorumWriter {
                 .await?;
         }
 
+        state.claimed = true;
         Ok(candidate_epoch)
     }
 
@@ -458,10 +523,21 @@ impl QuorumWriter {
         batch: &RowBatch,
         committed_at_ms: u64,
     ) -> Result<u64, Status> {
+        self.append_batch_at(batch, committed_at_ms, self.min_revision)
+            .await
+    }
+
+    /// Like [`Self::append_batch`], resolving dataset keys at an explicit `min_revision`.
+    pub async fn append_batch_at(
+        &self,
+        batch: &RowBatch,
+        committed_at_ms: u64,
+        min_revision: u64,
+    ) -> Result<u64, Status> {
         batch.validate()?;
         let (key_version, dek) = self
             .keys
-            .resolve(&self.dataset_id, None, self.min_revision)
+            .resolve(&self.dataset_id, None, min_revision)
             .await
             .map_err(|e| Status::failed_precondition(format!("analytics key resolution: {e}")))?;
         let plaintext = batch.to_proto().encode_to_vec();
@@ -600,17 +676,22 @@ impl QuorumWriter {
         }
 
         let mut voting_acks = 0usize;
+        let mut stepped_down = false;
         for (idx, slot) in self.slots.iter().enumerate() {
-            let (slot_prev_seq, slot_prev_epoch, send_entries) =
+            let (mut slot_prev_seq, mut slot_prev_epoch, mut send_entries) =
                 match state.slot_states[idx].as_ref() {
                     Some(s) if s.end_seq < prev_seq => {
-                        let catchup_from = s.end_seq.saturating_add(1).max(s.flushed + 1);
+                        let catchup_from =
+                            s.end_seq.saturating_add(1).max(s.flushed.saturating_add(1));
                         let catchup: Vec<pb::WalEntry> = state
                             .history
                             .range(catchup_from..=target_seq)
                             .map(|(_, e)| e.clone())
                             .collect();
-                        if catchup.first().is_some_and(|e| e.seq == s.end_seq + 1) {
+                        if catchup
+                            .first()
+                            .is_some_and(|e| e.seq == s.end_seq.saturating_add(1))
+                        {
                             (s.end_seq, s.end_epoch, catchup)
                         } else {
                             (prev_seq, prev_epoch, entries.clone())
@@ -620,31 +701,91 @@ impl QuorumWriter {
                 };
 
             let commit_seq = state.committed.min(target_seq);
-            let req = pb::AppendRequest {
-                dataset_id: self.dataset_id.clone(),
-                source_id: self.source_id.clone(),
-                leader: Some(self.leader.clone()),
-                epoch: leader_epoch,
-                prev_seq: slot_prev_seq,
-                prev_epoch: slot_prev_epoch,
-                entries: send_entries,
-                commit_seq,
-            };
-            match self.client.append(slot, req).await {
-                Ok(answer) => {
-                    let refused =
-                        SlotRefusal::try_from(answer.refused).unwrap_or(SlotRefusal::StaleEpoch);
-                    if let Some(s) = answer.slot {
+            let mut stepped_back = false;
+            for _ in 0..=MAX_LOG_GAP_STEPS {
+                let req = pb::AppendRequest {
+                    dataset_id: self.dataset_id.clone(),
+                    source_id: self.source_id.clone(),
+                    leader: Some(self.leader.clone()),
+                    epoch: leader_epoch,
+                    prev_seq: slot_prev_seq,
+                    prev_epoch: slot_prev_epoch,
+                    entries: send_entries.clone(),
+                    commit_seq,
+                };
+                match self.client.append(slot, req).await {
+                    Ok(answer) => {
+                        let refused = SlotRefusal::try_from(answer.refused)
+                            .unwrap_or(SlotRefusal::StaleEpoch);
+                        let Some(s) = answer.slot else {
+                            break;
+                        };
+                        if refused == SlotRefusal::NotPromised
+                            && (s.epoch > leader_epoch
+                                || (s.epoch == leader_epoch
+                                    && s.leader.as_ref() != Some(&self.leader)))
+                        {
+                            stepped_down = true;
+                            state.slot_states[idx] = Some(s);
+                            break;
+                        }
+                        if refused == SlotRefusal::LogGap && !stepped_back {
+                            // Step back using `state.history` down to `s.flushed` so conflicting
+                            // uncommitted tails are overwritten cleanly.
+                            let floor = s.flushed;
+                            let target_prev = s.end_seq.min(slot_prev_seq.saturating_sub(1));
+                            let rewind_from = if s.end_seq > prev_seq {
+                                floor
+                            } else {
+                                target_prev.max(floor)
+                            };
+                            let rewind_start = rewind_from.saturating_add(1);
+                            let catchup: Vec<pb::WalEntry> = state
+                                .history
+                                .range(rewind_start..=target_seq)
+                                .map(|(_, e)| e.clone())
+                                .collect();
+                            if let Some(first) = catchup.first()
+                                && first.seq == rewind_start
+                            {
+                                let prev_ep = if rewind_from == 0 {
+                                    0
+                                } else if rewind_from == s.flushed {
+                                    s.flushed_epoch
+                                } else if let Some(prev_e) = state.history.get(&rewind_from) {
+                                    prev_e.epoch
+                                } else {
+                                    state.slot_states[idx] = Some(s);
+                                    break;
+                                };
+                                slot_prev_seq = rewind_from;
+                                slot_prev_epoch = prev_ep;
+                                send_entries = catchup;
+                                stepped_back = true;
+                                state.slot_states[idx] = Some(s);
+                                continue;
+                            }
+                        }
                         if refused == SlotRefusal::None && s.voting {
                             voting_acks += 1;
                         }
+                        state.max_flushed = state.max_flushed.max(s.flushed);
                         state.slot_states[idx] = Some(s);
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::debug!(%err, host = %slot.host, "analytics append failed");
+                        break;
                     }
                 }
-                Err(err) => {
-                    tracing::debug!(%err, host = %slot.host, "analytics append failed");
-                }
             }
+        }
+
+        if stepped_down {
+            state.claimed = false;
+            return Err(Status::failed_precondition(
+                "analytics quorum writer lost leadership to a newer epoch",
+            ));
         }
 
         // Advance leader's local log cursor only once we tried all slots.
@@ -665,6 +806,7 @@ impl QuorumWriter {
         }
 
         self.broadcast_commit_locked(state).await;
+        state.prune_history();
         Ok(())
     }
 

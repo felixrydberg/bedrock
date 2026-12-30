@@ -8,7 +8,7 @@ pub mod repair;
 pub mod serve;
 pub mod store;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
@@ -117,7 +117,14 @@ pub async fn run(config: impl Into<AnalyticsConfig>) -> Result<(), ConfigError> 
         .map_err(|e| ConfigError(format!("recovering analytics store: {e:?}")))?;
     store.confirm(bedrock_lib::monotonic_now(), Vec::new());
 
-    let slot_service = serve::SlotService::new(store.clone(), &node.node_id).with_repair();
+    let mut allowed_cells = BTreeSet::new();
+    allowed_cells.insert(node.location.cell.clone());
+    for cell in sibling_relays.keys() {
+        allowed_cells.insert(cell.clone());
+    }
+    let slot_service = serve::SlotService::new(store.clone(), &node.node_id)
+        .with_repair()
+        .with_allowed_cells(allowed_cells);
     let directory = slot_service.directory.clone();
     let (members, target) = membership::View::new(ANALYTICS, &node.location.cell);
 
@@ -204,7 +211,7 @@ pub async fn run(config: impl Into<AnalyticsConfig>) -> Result<(), ConfigError> 
         source_id: local_source.clone(),
         local_region: node.location.region.clone(),
         local_dc: node.location.dc.clone(),
-        writers: Mutex::default(),
+        writers: std::sync::Mutex::default(),
     });
     let datasets = Arc::new(QuicksilverDatasetReader::new(client.clone()));
     let ingest_service = IngestService::new(&node.location.region, datasets, router, Some(metrics));
@@ -253,6 +260,7 @@ pub async fn run(config: impl Into<AnalyticsConfig>) -> Result<(), ConfigError> 
         repair_cells,
         node.location.region.clone(),
         node.location.dc.clone(),
+        node.location.cell.clone(),
         node.node_id.clone(),
     ));
     let mut shutdown = std::pin::pin!(node::shutdown_signal());
@@ -382,7 +390,10 @@ async fn repairs(
     }
 }
 
-async fn resolve_slots(
+/// Resolves 3 analytics WAL slot endpoints deterministically: prefers `Ready` owners over
+/// `Leaving`, picks at most one owner per distinct cell first, and fills remaining slots from
+/// remaining sorted owners if the DC has fewer than 3 cells.
+pub async fn resolve_slots(
     cells: &repair::Cells,
     region: &str,
     dc: &str,
@@ -395,7 +406,7 @@ async fn resolve_slots(
         .iter()
         .find(|d| d.name == dc)
         .ok_or_else(|| Status::failed_precondition(format!("topology has no DC {dc}")))?;
-    let mut endpoints = Vec::with_capacity(3);
+    let mut candidates = Vec::new();
     for cell in &dc_info.cells {
         let table = cells.lookup().routes(cell).await?;
         let directory = table
@@ -410,24 +421,49 @@ async fn resolve_slots(
             let Some(member) = table.members.get(&owner.node) else {
                 continue;
             };
-            endpoints.push(SlotEndpoint {
-                cell: cell.clone(),
-                host: owner.node.clone(),
-                address: member.address.clone(),
-                member: Some(member.clone()),
-            });
-            if endpoints.len() == 3 {
-                break;
-            }
-        }
-        if endpoints.len() == 3 {
-            break;
+            let priority = u8::from(owner.state != State::Ready);
+            candidates.push((
+                priority,
+                cell.clone(),
+                owner.node.clone(),
+                member.address.clone(),
+                member.clone(),
+            ));
         }
     }
-    <[SlotEndpoint; 3]>::try_from(endpoints)
+    candidates.sort_by(|a, b| (a.0, &a.1, &a.2).cmp(&(b.0, &b.1, &b.2)));
+
+    let mut chosen = Vec::with_capacity(3);
+    let mut used_cells = BTreeSet::new();
+    let mut deferred = Vec::new();
+    for cand in candidates {
+        if chosen.len() < 3 && used_cells.insert(cand.1.clone()) {
+            chosen.push(SlotEndpoint {
+                cell: cand.1,
+                host: cand.2,
+                address: cand.3,
+                member: Some(cand.4),
+            });
+        } else {
+            deferred.push(cand);
+        }
+    }
+    for cand in deferred {
+        if chosen.len() == 3 {
+            break;
+        }
+        chosen.push(SlotEndpoint {
+            cell: cand.1,
+            host: cand.2,
+            address: cand.3,
+            member: Some(cand.4),
+        });
+    }
+    <[SlotEndpoint; 3]>::try_from(chosen)
         .map_err(|v| Status::unavailable(format!("need 3 analytics WAL slots, found {}", v.len())))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn flush_loop(
     store: Arc<store::Store>,
     flusher: Arc<Flusher>,
@@ -435,26 +471,49 @@ async fn flush_loop(
     cells: Arc<repair::Cells>,
     region: String,
     dc: String,
-    _node: String,
+    cell: String,
+    node: String,
 ) {
+    use bedrock_lib::analytics::pb::register_file_response::Status as RegisterStatus;
+    use prost::Message as _;
+
     let policy = FlushPolicy::default();
     let mut last_flush: BTreeMap<(String, String), tokio::time::Instant> = BTreeMap::new();
     let mut interval = tokio::time::interval(FLUSH_TICK);
     loop {
         interval.tick().await;
-        let dirty = store.dirty_slots();
+        let dirty_store = store.clone();
+        let Ok(dirty) = serve::blocking(move || dirty_store.dirty_slots()).await else {
+            continue;
+        };
+        let dirty_set: BTreeSet<(String, String)> = dirty.iter().cloned().collect();
+        last_flush.retain(|k, _| dirty_set.contains(k));
         let now = bedrock_lib::monotonic_now();
         for (dataset_id, src_id) in dirty {
+            // Only the designated leader replica (`slots[0]`) uploads to avoid duplicate S3 PUTs.
+            let Ok(slots) = resolve_slots(&cells, &region, &dc, &dataset_id).await else {
+                continue;
+            };
+            if slots[0].cell != cell || slots[0].host != node {
+                continue;
+            }
             let elapsed = last_flush
                 .get(&(dataset_id.clone(), src_id.clone()))
                 .map_or(policy.quiet_interval, |t| now.duration_since(*t));
             let Ok(key) = SlotKey::new(&dataset_id, &src_id) else {
                 continue;
             };
-            let Ok((record, entries, _)) = store.committed_entries(&key, store::MAX_LIMIT) else {
+            let read_store = store.clone();
+            let Ok(Ok((record, entries, _))) =
+                serve::blocking(move || read_store.committed_entries(&key, store::MAX_LIMIT)).await
+            else {
                 continue;
             };
-            let buffered_bytes: u64 = entries.iter().map(|e| e.ciphertext.len() as u64).sum();
+            // Ensure NOOP-only dirty slots still count as non-empty and flush after `quiet_interval`.
+            let buffered_bytes: u64 = entries
+                .iter()
+                .map(|e| (e.encoded_len() as u64).max(1))
+                .sum();
             if !policy.should_flush(buffered_bytes, elapsed, 0.0) {
                 continue;
             }
@@ -470,39 +529,19 @@ async fn flush_loop(
                 continue;
             };
             let regions: Regions = [(region.clone(), (*topology).clone())].into();
-            let month = entries.first().map(|e| {
-                bedrock_lib::analytics::month_partition((e.committed_at_ms as i64) * 1_000_000)
+            let month = (sharding == bedrock_lib::analytics::CatalogSharding::Monthly).then(|| {
+                let first_ts_ms = entries
+                    .iter()
+                    .find(|e| e.kind == pb::wal_entry::Kind::Data as i32)
+                    .or_else(|| entries.first())
+                    .map_or_else(
+                        || bedrock_lib::wall_ms() as i64,
+                        |e| e.committed_at_ms as i64,
+                    );
+                bedrock_lib::analytics::month_partition(first_ts_ms.saturating_mul(1_000_000))
             });
             let catalog =
                 ActorCatalogClient::new(client.clone(), &dataset_id, sharding, month, regions);
-            let slots = resolve_slots(&cells, &region, &dc, &dataset_id)
-                .await
-                .unwrap_or_else(|_| {
-                    [
-                        SlotEndpoint {
-                            cell: String::new(),
-                            host: String::new(),
-                            address: String::new(),
-                            member: None,
-                        },
-                        SlotEndpoint {
-                            cell: String::new(),
-                            host: String::new(),
-                            address: String::new(),
-                            member: None,
-                        },
-                        SlotEndpoint {
-                            cell: String::new(),
-                            host: String::new(),
-                            address: String::new(),
-                            member: None,
-                        },
-                    ]
-                });
-            let active_slots: Vec<SlotEndpoint> = slots
-                .into_iter()
-                .filter(|s| !s.address.is_empty())
-                .collect();
             match flusher
                 .flush_entries(
                     &dataset_id,
@@ -512,14 +551,19 @@ async fn flush_loop(
                     record.committed,
                     &entries,
                     &catalog,
-                    &active_slots,
+                    &slots,
                 )
                 .await
             {
-                Ok(Some(_)) => {
+                Ok(Some(out))
+                    if matches!(
+                        out.status,
+                        RegisterStatus::Registered | RegisterStatus::AlreadyRegistered
+                    ) =>
+                {
                     last_flush.insert((dataset_id, src_id), bedrock_lib::monotonic_now());
                 }
-                Ok(None) => {}
+                Ok(Some(_)) | Ok(None) => {}
                 Err(error) => {
                     tracing::warn!(%error, %dataset_id, %src_id, "analytics flush failed");
                 }
@@ -527,6 +571,17 @@ async fn flush_loop(
         }
     }
 }
+
+const WRITER_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
+
+struct CachedWriter {
+    writer: Arc<QuorumWriter>,
+    slot_addrs: [(String, String, String); 3],
+    month: Option<String>,
+    last_used: tokio::time::Instant,
+}
+
+type WriterSlot = Arc<Mutex<Option<CachedWriter>>>;
 
 struct RuntimeIngestRouter {
     client: Arc<Client>,
@@ -537,7 +592,20 @@ struct RuntimeIngestRouter {
     source_id: String,
     local_region: String,
     local_dc: String,
-    writers: Mutex<BTreeMap<String, Arc<QuorumWriter>>>,
+    writers: std::sync::Mutex<BTreeMap<String, (tokio::time::Instant, WriterSlot)>>,
+}
+
+impl RuntimeIngestRouter {
+    fn slot_for(&self, dataset_id: &str) -> WriterSlot {
+        let now = bedrock_lib::monotonic_now();
+        let mut map = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
+        map.retain(|_, (seen, _)| now.duration_since(*seen) < WRITER_IDLE_TTL);
+        let entry = map
+            .entry(dataset_id.to_owned())
+            .or_insert_with(|| (now, Arc::new(Mutex::new(None))));
+        entry.0 = now;
+        Arc::clone(&entry.1)
+    }
 }
 
 #[async_trait]
@@ -548,6 +616,7 @@ impl IngestRouter for RuntimeIngestRouter {
         dataset: &AnalyticsDataset,
         batch: &RowBatch,
         committed_at_ms: u64,
+        min_revision: u64,
     ) -> Result<IngestOutcome, Status> {
         let slots = resolve_slots(
             &self.repair_cells,
@@ -562,51 +631,92 @@ impl IngestRouter for RuntimeIngestRouter {
                 leader_address: slots[0].address.clone(),
             });
         }
-        let writer = {
-            let mut writers = self.writers.lock().await;
-            if let Some(existing) = writers.get(dataset_id) {
-                Arc::clone(existing)
-            } else {
-                let sharding = dataset.sharding()?;
-                let topology: Arc<Topology> = self
-                    .repair_cells
-                    .lookup()
-                    .topology(&self.local_region, 0)
-                    .await?;
-                let regions: Regions = [(self.local_region.clone(), (*topology).clone())].into();
-                let month =
-                    (sharding == bedrock_lib::analytics::CatalogSharding::Monthly).then(|| {
-                        bedrock_lib::analytics::month_partition(
-                            (committed_at_ms as i64) * 1_000_000,
-                        )
-                    });
-                let catalog = Arc::new(ActorCatalogClient::new(
-                    self.client.clone(),
-                    dataset_id,
-                    sharding,
-                    month,
-                    regions,
-                ));
-                let writer = Arc::new(QuorumWriter::new(
-                    dataset_id,
-                    &dataset.tenant,
-                    &self.source_id,
-                    self.leader.clone(),
-                    slots,
-                    self.slot_client.clone(),
-                    catalog,
-                    self.keys.clone(),
-                    0,
-                ));
-                writer.claim_leadership().await?;
-                writers.insert(dataset_id.to_owned(), Arc::clone(&writer));
-                writer
+        let sharding = dataset.sharding()?;
+        let month = (sharding == bedrock_lib::analytics::CatalogSharding::Monthly).then(|| {
+            bedrock_lib::analytics::month_partition(
+                (committed_at_ms as i64).saturating_mul(1_000_000),
+            )
+        });
+        let slot_addrs = [
+            (
+                slots[0].cell.clone(),
+                slots[0].host.clone(),
+                slots[0].address.clone(),
+            ),
+            (
+                slots[1].cell.clone(),
+                slots[1].host.clone(),
+                slots[1].address.clone(),
+            ),
+            (
+                slots[2].cell.clone(),
+                slots[2].host.clone(),
+                slots[2].address.clone(),
+            ),
+        ];
+
+        // Lock only the per-dataset slot across RPCs so unrelated datasets never block each other.
+        let writer_slot = self.slot_for(dataset_id);
+        let mut guard = writer_slot.lock().await;
+        let now = bedrock_lib::monotonic_now();
+        let reuse = guard
+            .as_ref()
+            .is_some_and(|c| c.slot_addrs == slot_addrs && c.month == month);
+        let writer = if reuse {
+            let cached = guard.as_mut().unwrap();
+            cached.last_used = now;
+            Arc::clone(&cached.writer)
+        } else {
+            let topology: Arc<Topology> = self
+                .repair_cells
+                .lookup()
+                .topology(&self.local_region, 0)
+                .await?;
+            let regions: Regions = [(self.local_region.clone(), (*topology).clone())].into();
+            let catalog = Arc::new(ActorCatalogClient::new(
+                self.client.clone(),
+                dataset_id,
+                sharding,
+                month.clone(),
+                regions,
+            ));
+            let writer = Arc::new(QuorumWriter::new(
+                dataset_id,
+                &dataset.tenant,
+                &self.source_id,
+                self.leader.clone(),
+                slots,
+                self.slot_client.clone(),
+                catalog,
+                self.keys.clone(),
+                min_revision,
+            ));
+            if let Err(err) = writer.claim_leadership().await {
+                *guard = None;
+                return Err(err);
             }
+            *guard = Some(CachedWriter {
+                writer: Arc::clone(&writer),
+                slot_addrs,
+                month,
+                last_used: now,
+            });
+            writer
         };
-        let seq = writer.append_batch(batch, committed_at_ms).await?;
-        Ok(IngestOutcome::Committed {
-            seq,
-            source_id: self.source_id.clone(),
-        })
+
+        match writer
+            .append_batch_at(batch, committed_at_ms, min_revision)
+            .await
+        {
+            Ok(seq) => Ok(IngestOutcome::Committed {
+                seq,
+                source_id: self.source_id.clone(),
+            }),
+            Err(err) => {
+                // Evict wedged writer so the next request re-resolves slots and re-claims.
+                *guard = None;
+                Err(err)
+            }
+        }
     }
 }
