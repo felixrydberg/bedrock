@@ -263,6 +263,7 @@ fn sql_validator_enforces_read_only_safety() {
     );
     assert!(validate_read_only_sql("SELECT trim('x' FROM 'xxx') FROM events").is_ok());
     assert!(validate_read_only_sql("SELECT extract(year FROM timestamp) FROM events").is_ok());
+    assert!(validate_read_only_sql("SELECT events.timestamp FROM events").is_ok());
     assert!(validate_read_only_sql("SELECT substring(body FROM 1 FOR 3) FROM logs").is_ok());
     assert_eq!(
         detect_referenced_tables("SELECT * FROM events WHERE body = 'logs spans'"),
@@ -318,6 +319,12 @@ fn sql_validator_enforces_read_only_safety() {
         "SELECT * FROM range(1) WITH ORDINALITY, 'http://host/x.parquet'",
         "SELECT * FROM custom_tbl_fn(1)",
         "SELECT * FROM \"events\"()",
+        "SELECT * FROM main.custom_tbl_fn('http://host/x.parquet')",
+        "SELECT * FROM main.\"events\"()",
+        "SELECT * FROM main.\"http://169.254.169.254/latest/meta-data/\"",
+        "SELECT * FROM system.main.some_unlisted_fn('http://host/x.parquet')",
+        "SELECT * FROM logs WHERE x IS DISTINCT = FROM 'http://host/x.parquet'",
+        "SELECT * FROM events AS select, 'http://host/x.parquet'",
         "SELECT * FROM events WHERE event_name IN (SELECT event_name FROM 'http://host/x.parquet')",
         "SELECT * FROM events WHERE event_name IS DISTINCT FROM (SELECT event_name FROM 'http://host/x.parquet')",
         "SELECT trim('x' FROM (SELECT event_name FROM 'http://host/x.parquet')) FROM events",

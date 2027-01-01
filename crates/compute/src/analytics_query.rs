@@ -1252,15 +1252,6 @@ impl QueryEngine for InMemoryQueryEngine {
             });
         }
 
-        let mut rows = rows;
-        if let Some(desc) = plan.order_by_ts_desc {
-            rows.sort_by(|a, b| {
-                let ta = a.0;
-                let tb = b.0;
-                if desc { tb.cmp(&ta) } else { ta.cmp(&tb) }
-            });
-        }
-
         let schema_cols = default_columns(plan.table);
         let selected_cols = plan.columns.unwrap_or_else(|| schema_cols.clone());
         let known_cols: BTreeSet<&str> =
@@ -1273,6 +1264,16 @@ impl QueryEngine for InMemoryQueryEngine {
                 )));
             }
         }
+
+        let mut rows = rows;
+        if let Some(desc) = plan.order_by_ts_desc {
+            rows.sort_by(|a, b| {
+                let ta = a.0;
+                let tb = b.0;
+                if desc { tb.cmp(&ta) } else { ta.cmp(&tb) }
+            });
+        }
+
         let sql_result_len = match plan.limit {
             Some(lim) => rows.len().min(usize::try_from(lim).unwrap_or(usize::MAX)),
             None => rows.len(),
@@ -1682,8 +1683,10 @@ enum SqlToken {
     DoubleQuoted(String),
     StringLiteral,
     Comma,
+    Dot,
     LParen,
     RParen,
+    Other,
 }
 
 impl SqlToken {
@@ -1699,6 +1702,7 @@ impl SqlToken {
 struct FromState {
     in_from: bool,
     expecting_source: bool,
+    just_consumed_source: bool,
     is_func_call: bool,
     func_name: Option<String>,
     saw_query: bool,
@@ -1853,6 +1857,7 @@ pub fn validate_read_only_sql(sql: &str) -> Result<String, Status> {
                 let inherit_expect = stack.last().is_some_and(|s| s.expecting_source);
                 if let Some(parent) = stack.last_mut() {
                     parent.expecting_source = false;
+                    parent.just_consumed_source = false;
                 }
                 let is_func_call = prev_is_func_ident;
                 let func_name = if is_func_call {
@@ -1863,6 +1868,7 @@ pub fn validate_read_only_sql(sql: &str) -> Result<String, Status> {
                 stack.push(FromState {
                     in_from: inherit_expect,
                     expecting_source: inherit_expect,
+                    just_consumed_source: false,
                     is_func_call,
                     func_name,
                     saw_query: false,
@@ -1875,15 +1881,38 @@ pub fn validate_read_only_sql(sql: &str) -> Result<String, Status> {
                 if stack.len() > 1 {
                     stack.pop();
                 }
+                if let Some(cur) = stack.last_mut() {
+                    cur.just_consumed_source = false;
+                }
                 prev_word = None;
                 prev_is_func_ident = false;
                 is_clause = IsClause::None;
             }
             SqlToken::Comma => {
+                if let Some(cur) = stack.last_mut() {
+                    if cur.in_from {
+                        cur.expecting_source = true;
+                    }
+                    cur.just_consumed_source = false;
+                }
+                prev_word = None;
+                prev_is_func_ident = false;
+                is_clause = IsClause::None;
+            }
+            SqlToken::Dot => {
                 if let Some(cur) = stack.last_mut()
-                    && cur.in_from
+                    && cur.just_consumed_source
                 {
                     cur.expecting_source = true;
+                    cur.just_consumed_source = false;
+                }
+                prev_word = None;
+                prev_is_func_ident = false;
+                is_clause = IsClause::None;
+            }
+            SqlToken::Other => {
+                if let Some(cur) = stack.last_mut() {
+                    cur.just_consumed_source = false;
                 }
                 prev_word = None;
                 prev_is_func_ident = false;
@@ -1895,27 +1924,34 @@ pub fn validate_read_only_sql(sql: &str) -> Result<String, Status> {
                         "string literal table sources are not permitted",
                     ));
                 }
+                if let Some(cur) = stack.last_mut() {
+                    cur.just_consumed_source = false;
+                }
                 prev_word = None;
                 prev_is_func_ident = false;
                 is_clause = IsClause::None;
             }
             SqlToken::DoubleQuoted(ident) => {
-                if let Some(cur) = stack.last_mut()
-                    && cur.expecting_source
-                {
-                    if matches!(next, Some(SqlToken::LParen)) {
-                        return Err(Status::invalid_argument(
-                            "quoted table function calls are not permitted",
-                        ));
+                if let Some(cur) = stack.last_mut() {
+                    if cur.expecting_source {
+                        if matches!(next, Some(SqlToken::LParen)) {
+                            return Err(Status::invalid_argument(
+                                "quoted table function calls are not permitted",
+                            ));
+                        }
+                        let lower = ident.to_ascii_lowercase();
+                        let allowed =
+                            TableKind::parse(&lower).is_some() || cte_names.contains(&lower);
+                        if is_path_or_uri_like(ident) || !allowed {
+                            return Err(Status::invalid_argument(
+                                "quoted table source is not permitted",
+                            ));
+                        }
+                        cur.expecting_source = false;
+                        cur.just_consumed_source = true;
+                    } else {
+                        cur.just_consumed_source = false;
                     }
-                    let lower = ident.to_ascii_lowercase();
-                    let allowed = TableKind::parse(&lower).is_some() || cte_names.contains(&lower);
-                    if is_path_or_uri_like(ident) || !allowed {
-                        return Err(Status::invalid_argument(
-                            "quoted table source is not permitted",
-                        ));
-                    }
-                    cur.expecting_source = false;
                 }
                 prev_word = None;
                 prev_is_func_ident = true;
@@ -1925,6 +1961,7 @@ pub fn validate_read_only_sql(sql: &str) -> Result<String, Status> {
                 let upper = word.to_ascii_uppercase();
                 let next_is_lparen = matches!(next, Some(SqlToken::LParen));
                 if let Some(cur) = stack.last_mut() {
+                    let was_expecting_source = cur.expecting_source;
                     if cur.expecting_source
                         && next_is_lparen
                         && !ALLOWED_TABLE_FUNCTIONS.contains(&upper.as_str())
@@ -1952,8 +1989,10 @@ pub fn validate_read_only_sql(sql: &str) -> Result<String, Status> {
                     {
                         cur.in_from = true;
                         cur.expecting_source = true;
+                        cur.just_consumed_source = false;
                     } else if cur.expecting_source && matches!(upper.as_str(), "LATERAL" | "ONLY") {
                         cur.expecting_source = true;
+                        cur.just_consumed_source = false;
                     } else if cur.in_from
                         && upper == "WITH"
                         && matches!(
@@ -1964,7 +2003,9 @@ pub fn validate_read_only_sql(sql: &str) -> Result<String, Status> {
                         // Keep `cur.in_from = true` so comma-separated sources after
                         // `WITH ORDINALITY` remain validated as table sources.
                         cur.expecting_source = false;
+                        cur.just_consumed_source = false;
                     } else if cur.in_from
+                        && prev_word.as_deref() != Some("AS")
                         && matches!(
                             upper.as_str(),
                             "WHERE"
@@ -1985,8 +2026,10 @@ pub fn validate_read_only_sql(sql: &str) -> Result<String, Status> {
                     {
                         cur.in_from = false;
                         cur.expecting_source = false;
+                        cur.just_consumed_source = false;
                     } else {
                         cur.expecting_source = false;
+                        cur.just_consumed_source = was_expecting_source;
                     }
                 }
                 is_clause = match (is_clause, upper.as_str()) {
@@ -2025,6 +2068,11 @@ fn scan_sql_tokens(sql: &str) -> Result<Vec<SqlToken>, Status> {
                 return Err(Status::invalid_argument(
                     "CLI dot-commands are not permitted in analytics queries",
                 ));
+            }
+            b'.' => {
+                line_start = false;
+                tokens.push(SqlToken::Dot);
+                i += 1;
             }
             b'$' => {
                 return Err(Status::invalid_argument(
@@ -2151,6 +2199,7 @@ fn scan_sql_tokens(sql: &str) -> Result<Vec<SqlToken>, Status> {
                     .next()
                     .ok_or_else(|| Status::invalid_argument("invalid UTF-8 in SQL"))?;
                 i += ch.len_utf8();
+                tokens.push(SqlToken::Other);
             }
         }
     }
