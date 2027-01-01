@@ -46,6 +46,11 @@ use crate::store::SlotKey;
 
 const CONFIRM: Duration = Duration::from_secs(5);
 const FLUSH_TICK: Duration = Duration::from_secs(5);
+/// Hard maximum age for cached `resolve_slots` routes before forcing a relay refresh.
+const ROUTE_MAX_AGE: Duration = Duration::from_secs(30);
+/// Wait before deleting local WAL state for a dataset whose directory record reads `Ok(None)`
+/// so a brand-new dataset waiting for Quicksilver replication is never prematurely purged.
+const MISSING_DATASET_GRACE: Duration = Duration::from_secs(60);
 
 /// Optional write-API credentials allowing the dataset maintainer to delete
 /// `quicksilver/infrastructure` directory records after S3 purge completes.
@@ -200,6 +205,20 @@ pub async fn run(config: impl Into<AnalyticsConfig>) -> Result<(), ConfigError> 
 
     let tls = bedrock_lib::transport::tls::start(node, ANALYTICS, &admin).await?;
     let peers = Arc::new(Peers::new(&admin).with_tls(tls.clone()));
+    let cell_quota = match sibling_relays.len() {
+        0 => 3,
+        1 => {
+            let mut cells = vec![node.location.cell.as_str()];
+            cells.extend(sibling_relays.keys().map(String::as_str));
+            cells.sort_unstable();
+            if cells.first() == Some(&node.location.cell.as_str()) {
+                2
+            } else {
+                1
+            }
+        }
+        _ => 1,
+    };
     let siblings = sibling_relays.keys().cloned().collect();
     let client = Arc::new(
         Client::new(
@@ -265,7 +284,8 @@ pub async fn run(config: impl Into<AnalyticsConfig>) -> Result<(), ConfigError> 
         repair_cells.clone(),
         &node.node_id,
         &node.location.cell,
-    );
+    )
+    .with_max_primary_per_cell(cell_quota);
     let flusher = Arc::new(Flusher::new(
         parquet,
         keys.clone(),
@@ -288,6 +308,7 @@ pub async fn run(config: impl Into<AnalyticsConfig>) -> Result<(), ConfigError> 
         local_region: node.location.region.clone(),
         local_dc: node.location.dc.clone(),
         writers: std::sync::Mutex::default(),
+        last_route_refresh: std::sync::Mutex::new(bedrock_lib::monotonic_now()),
     });
     let datasets = Arc::new(QuicksilverDatasetReader::new(client.clone()));
     let ingest_service = IngestService::new(
@@ -470,7 +491,7 @@ async fn maintain_loop(maintainer: Arc<Maintainer>) {
     interval.tick().await;
     loop {
         interval.tick().await;
-        if let Err(error) = maintainer.tick(bedrock_lib::wall_ms()).await {
+        if let Err(error) = maintainer.tick().await {
             tracing::warn!(%error, "analytics maintenance sweep failed");
         }
     }
@@ -632,26 +653,110 @@ async fn flush_loop(
 
     let policy = FlushPolicy::default();
     let mut last_flush: BTreeMap<(String, String), tokio::time::Instant> = BTreeMap::new();
+    let mut dirty_since: BTreeMap<(String, String), tokio::time::Instant> = BTreeMap::new();
+    let mut missing_since: BTreeMap<String, tokio::time::Instant> = BTreeMap::new();
+    let mut last_route_refresh = bedrock_lib::monotonic_now();
     let mut interval = tokio::time::interval(FLUSH_TICK);
     loop {
         interval.tick().await;
+        let now = bedrock_lib::monotonic_now();
+        // Hard route cache max age (never extended by reads).
+        if now.duration_since(last_route_refresh) >= ROUTE_MAX_AGE {
+            cells.lookup().refresh_routes();
+            last_route_refresh = now;
+        }
         let dirty_store = store.clone();
         let Ok(dirty) = serve::blocking(move || dirty_store.dirty_slots()).await else {
             continue;
         };
         let dirty_set: BTreeSet<(String, String)> = dirty.iter().cloned().collect();
+        let dirty_datasets: BTreeSet<String> = dirty.iter().map(|(ds, _)| ds.clone()).collect();
         last_flush.retain(|k, _| dirty_set.contains(k));
-        let now = bedrock_lib::monotonic_now();
+        dirty_since.retain(|k, _| dirty_set.contains(k));
+        missing_since.retain(|ds, _| dirty_datasets.contains(ds));
+        for k in &dirty_set {
+            dirty_since.entry(k.clone()).or_insert(now);
+        }
+        let mut dataset_cache: BTreeMap<String, Option<AnalyticsDataset>> = BTreeMap::new();
+        let mut deleted_this_tick: BTreeSet<String> = BTreeSet::new();
         const MAX_DRAIN_BATCHES: usize = 8;
         for (dataset_id, src_id) in dirty {
+            if deleted_this_tick.contains(&dataset_id) {
+                continue;
+            }
+            // Check dataset state and clean up `Deleting` or persistently missing datasets on
+            // EVERY replica before gating on `slots[0]` leadership. Never delete on transient Err.
+            let dataset = if let Some(cached) = dataset_cache.get(&dataset_id) {
+                cached.clone()
+            } else {
+                match bedrock_lib::analytics::dataset::read(&client, &dataset_id, 0).await {
+                    Ok((Some(ds), _)) => {
+                        missing_since.remove(&dataset_id);
+                        dataset_cache.insert(dataset_id.clone(), Some(ds.clone()));
+                        Some(ds)
+                    }
+                    Ok((None, _)) => {
+                        let first_missing = *missing_since.entry(dataset_id.clone()).or_insert(now);
+                        if now.duration_since(first_missing) >= MISSING_DATASET_GRACE {
+                            let del_store = store.clone();
+                            let del_id = dataset_id.clone();
+                            if let Ok(Ok(deleted)) =
+                                serve::blocking(move || del_store.delete_dataset(&del_id)).await
+                                && deleted > 0
+                            {
+                                tracing::info!(%dataset_id, deleted, "removed local WAL for missing analytics dataset");
+                            }
+                            last_flush.retain(|(ds, _), _| ds != &dataset_id);
+                            dirty_since.retain(|(ds, _), _| ds != &dataset_id);
+                            missing_since.remove(&dataset_id);
+                            deleted_this_tick.insert(dataset_id.clone());
+                        }
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, %dataset_id, "transient error reading analytics dataset metadata");
+                        continue;
+                    }
+                }
+            };
+            let Some(dataset) = dataset else {
+                continue;
+            };
+            if dataset.dataset_state().ok() == Some(bedrock_lib::analytics::DatasetState::Deleting)
+            {
+                let del_store = store.clone();
+                let del_id = dataset_id.clone();
+                if let Ok(Ok(deleted)) =
+                    serve::blocking(move || del_store.delete_dataset(&del_id)).await
+                    && deleted > 0
+                {
+                    tracing::info!(%dataset_id, deleted, "removed local WAL for deleting analytics dataset");
+                }
+                last_flush.retain(|(ds, _), _| ds != &dataset_id);
+                dirty_since.retain(|(ds, _), _| ds != &dataset_id);
+                deleted_this_tick.insert(dataset_id.clone());
+                continue;
+            }
+            if dataset.dataset_state().ok() != Some(bedrock_lib::analytics::DatasetState::Active) {
+                continue;
+            }
+
             let mut draining = false;
             let mut prev_flushed: Option<u64> = None;
             for _batch in 0..MAX_DRAIN_BATCHES {
-                // Only the designated leader replica (`slots[0]`) uploads to avoid duplicate S3 PUTs.
+                // `slots[0]` flushes immediately per `FlushPolicy`; caught-up followers take over
+                // after `busy_interval` (`slots[1]`) or `2 * busy_interval` (`slots[2]`) if the
+                // slot remains dirty. `S3Catalog` Rules 6-9 keep concurrent flushes duplicate-free.
                 let Ok(slots) = resolve_slots(&cells, &region, &dc, &dataset_id).await else {
                     break;
                 };
-                if slots[0].cell != cell || slots[0].host != node {
+                let Some(rank) = slots.iter().position(|s| s.cell == cell && s.host == node) else {
+                    break;
+                };
+                let dirty_age = dirty_since
+                    .get(&(dataset_id.clone(), src_id.clone()))
+                    .map_or(Duration::ZERO, |t| now.duration_since(*t));
+                if rank > 0 && dirty_age < policy.busy_interval.saturating_mul(rank as u32) {
                     break;
                 }
                 let elapsed = last_flush
@@ -660,53 +765,13 @@ async fn flush_loop(
                 let Ok(key) = SlotKey::new(&dataset_id, &src_id) else {
                     break;
                 };
-                // Read committed entries, paging past leading NOOP-only pages (bounded) so a DATA
-                // entry behind >= MAX_LIMIT NOOPs still coalesces into a single register_file call.
-                const MAX_NOOP_SCAN_PAGES: usize = 8;
-                let mut record = None;
-                let mut entries: Vec<pb::WalEntry> = Vec::new();
-                let mut more = false;
-                let mut scan_after = 0u64;
-                let mut scan_bytes = 0usize;
-                for _page in 0..MAX_NOOP_SCAN_PAGES {
-                    let read_store = store.clone();
-                    let read_key = key.clone();
-                    let Ok(Ok((rec, page_entries, page_more))) = serve::blocking(move || {
-                        read_store.committed_entries_from(&read_key, scan_after, store::MAX_LIMIT)
-                    })
-                    .await
-                    else {
-                        record = None;
-                        break;
-                    };
-                    if record.is_none() {
-                        record = Some(rec);
-                    }
-                    more = page_more;
-                    if page_entries.is_empty() {
-                        break;
-                    }
-                    let last_seq = page_entries.last().map(|e| e.seq);
-                    let page_has_data = page_entries
-                        .iter()
-                        .any(|e| e.kind != pb::wal_entry::Kind::Noop as i32);
-                    for entry in page_entries {
-                        scan_bytes = scan_bytes.saturating_add(entry.encoded_len());
-                        entries.push(entry);
-                        if scan_bytes >= store::MAX_PAGE_BYTES {
-                            more = true;
-                            break;
-                        }
-                    }
-                    if page_has_data || !more || scan_bytes >= store::MAX_PAGE_BYTES {
-                        break;
-                    }
-                    match last_seq {
-                        Some(seq) if seq > scan_after => scan_after = seq,
-                        _ => break,
-                    }
-                }
-                let Some(record) = record else {
+                let read_store = store.clone();
+                let read_key = key.clone();
+                let Ok(Ok((record, entries, more))) = serve::blocking(move || {
+                    read_store.committed_entries_from(&read_key, 0, store::MAX_LIMIT)
+                })
+                .await
+                else {
                     break;
                 };
                 if prev_flushed == Some(record.flushed) {
@@ -718,16 +783,6 @@ async fn flush_loop(
                     .map(|e| (e.encoded_len() as u64).max(1))
                     .sum();
                 if !draining && !policy.should_flush(buffered_bytes, elapsed, 0.0) {
-                    break;
-                }
-                let Ok((Some(dataset), _)) =
-                    bedrock_lib::analytics::dataset::read(&client, &dataset_id, 0).await
-                else {
-                    break;
-                };
-                if dataset.dataset_state().ok()
-                    != Some(bedrock_lib::analytics::DatasetState::Active)
-                {
                     break;
                 }
                 match flusher
@@ -750,17 +805,18 @@ async fn flush_loop(
                                 | RegisterOutcome::AlreadyRegistered { .. }
                         ) =>
                     {
-                        last_flush.insert(
-                            (dataset_id.clone(), src_id.clone()),
-                            bedrock_lib::monotonic_now(),
-                        );
-                        // Keep draining immediately while more committed pages remain and this
-                        // flush actually advanced slot truncation.
+                        // Clear cooldown while more committed pages remain so the next tick
+                        // resumes immediately even when `MAX_DRAIN_BATCHES` is reached.
                         if more && out.truncated_to.is_some() {
+                            last_flush.remove(&(dataset_id.clone(), src_id.clone()));
                             draining = true;
                             tokio::task::yield_now().await;
                             continue;
                         }
+                        last_flush.insert(
+                            (dataset_id.clone(), src_id.clone()),
+                            bedrock_lib::monotonic_now(),
+                        );
                         break;
                     }
                     Ok(Some(_)) => {
@@ -771,7 +827,6 @@ async fn flush_loop(
                         break;
                     }
                     Ok(None) => {
-                        // Cool down unregistered NOOP-only slots until `quiet_interval` elapses.
                         last_flush.insert(
                             (dataset_id.clone(), src_id.clone()),
                             bedrock_lib::monotonic_now(),
@@ -808,9 +863,29 @@ struct RuntimeIngestRouter {
     local_region: String,
     local_dc: String,
     writers: std::sync::Mutex<BTreeMap<String, (tokio::time::Instant, WriterSlot)>>,
+    last_route_refresh: std::sync::Mutex<tokio::time::Instant>,
 }
 
 impl RuntimeIngestRouter {
+    fn maybe_refresh_routes(&self) {
+        let now = bedrock_lib::monotonic_now();
+        let due = {
+            let mut last = self
+                .last_route_refresh
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if now.duration_since(*last) >= ROUTE_MAX_AGE {
+                *last = now;
+                true
+            } else {
+                false
+            }
+        };
+        if due {
+            self.repair_cells.lookup().refresh_routes();
+        }
+    }
+
     fn slot_for(&self, dataset_id: &str) -> WriterSlot {
         let now = bedrock_lib::monotonic_now();
         let mut map = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
@@ -833,6 +908,7 @@ impl IngestRouter for RuntimeIngestRouter {
         committed_at_ms: u64,
         min_revision: u64,
     ) -> Result<IngestOutcome, Status> {
+        self.maybe_refresh_routes();
         let slots = resolve_slots(
             &self.repair_cells,
             &self.local_region,
@@ -842,6 +918,7 @@ impl IngestRouter for RuntimeIngestRouter {
         .await?;
         let is_leader = slots[0].cell == self.leader.cell && slots[0].host == self.leader.host;
         if !is_leader {
+            self.repair_cells.lookup().refresh_routes();
             return Ok(IngestOutcome::Redirect {
                 leader_address: slots[0].address.clone(),
             });
@@ -887,6 +964,7 @@ impl IngestRouter for RuntimeIngestRouter {
             ));
             if let Err(err) = writer.claim_leadership().await {
                 *guard = None;
+                self.repair_cells.lookup().refresh_routes();
                 return Err(err);
             }
             *guard = Some(CachedWriter {
@@ -929,7 +1007,17 @@ impl IngestRouter for RuntimeIngestRouter {
                 evict_guard.disarm = true;
                 Err(err)
             }
-            Err(err) => Err(err),
+            Err(err) => {
+                if matches!(
+                    err.code(),
+                    tonic::Code::Unavailable
+                        | tonic::Code::FailedPrecondition
+                        | tonic::Code::Aborted
+                ) {
+                    self.repair_cells.lookup().refresh_routes();
+                }
+                Err(err)
+            }
         }
     }
 }

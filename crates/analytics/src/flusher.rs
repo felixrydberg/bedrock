@@ -92,6 +92,7 @@ pub fn catalog_error_to_status(err: CatalogError) -> Status {
         CatalogError::InvalidInput(msg) => Status::invalid_argument(msg),
         CatalogError::NotFound(msg) => Status::not_found(msg),
         CatalogError::Conflict(msg) => Status::aborted(msg),
+        CatalogError::Purging(msg) => Status::failed_precondition(msg),
         CatalogError::Corruption(msg) => Status::data_loss(msg),
         CatalogError::Crypto(crypto) => match crypto {
             CryptoError::Revoked { .. } | CryptoError::RegionDenied { .. } => {
@@ -233,7 +234,9 @@ impl ParquetStore for S3ParquetStore {
                 self.bucket
             )));
         }
-        let path = object_store::path::Path::from(key);
+        let path = object_store::path::Path::parse(key).map_err(|err| {
+            Status::invalid_argument(format!("invalid parquet object path {key:?}: {err}"))
+        })?;
         bedrock_lib::s3::put_checked(&*self.store, &path, body, object_store::PutMode::Create)
             .await
             .map(|_| ())
@@ -448,25 +451,28 @@ impl Flusher {
             if !has_data {
                 if pre_wm > cur_flushed {
                     let target = end_seq.min(pre_wm).min(committed);
-                    if target > cur_flushed {
-                        let truncated = self
+                    if target > cur_flushed
+                        && self
                             .truncate_slots(dataset_id, source_id, target, slots)
-                            .await;
-                        if truncated {
-                            last_truncated_to = Some(target);
-                        }
+                            .await
+                    {
+                        last_truncated_to = Some(target);
                     }
-                    return Ok(Some(FlushOutcome {
-                        start_seq,
-                        end_seq,
-                        files_written: 0,
-                        bytes_written: 0,
-                        status: RegisterOutcome::AlreadyRegistered { watermark: pre_wm },
-                        catalog_watermark: pre_wm,
-                        truncated_to: last_truncated_to,
-                    }));
-                }
-                if last_truncated_to.is_some() {
+                    if end_seq <= pre_wm {
+                        return Ok(Some(FlushOutcome {
+                            start_seq,
+                            end_seq,
+                            files_written: 0,
+                            bytes_written: 0,
+                            status: RegisterOutcome::AlreadyRegistered { watermark: pre_wm },
+                            catalog_watermark: pre_wm,
+                            truncated_to: last_truncated_to,
+                        }));
+                    }
+                    if target < end_seq {
+                        cur_flushed = target;
+                        continue;
+                    }
                     return Ok(Some(FlushOutcome {
                         start_seq,
                         end_seq,
@@ -477,9 +483,73 @@ impl Flusher {
                         truncated_to: last_truncated_to,
                     }));
                 }
-                // `S3Catalog::register_file` rejects empty file lists, so leave unregistered
-                // NOOP-only prefixes buffered until a DATA entry arrives to coalesce.
-                return Ok(None);
+                if cur_flushed > pre_wm {
+                    return Ok(Some(FlushOutcome {
+                        start_seq,
+                        end_seq,
+                        files_written: 0,
+                        bytes_written: 0,
+                        status: RegisterOutcome::Gap { watermark: pre_wm },
+                        catalog_watermark: pre_wm,
+                        truncated_to: last_truncated_to,
+                    }));
+                }
+                let (status, watermark) = catalog
+                    .register_file(
+                        &dataset.tenant,
+                        dataset_id,
+                        source_id,
+                        cur_flushed,
+                        end_seq,
+                        Vec::new(),
+                    )
+                    .await?;
+                if matches!(status, RegisterOutcome::Overlap { .. }) && watermark > cur_flushed {
+                    let target = watermark.min(committed);
+                    if target > cur_flushed
+                        && self
+                            .truncate_slots(dataset_id, source_id, target, slots)
+                            .await
+                    {
+                        last_truncated_to = Some(target);
+                    }
+                    if target < end_seq {
+                        cur_flushed = target;
+                        continue;
+                    }
+                    return Ok(Some(FlushOutcome {
+                        start_seq,
+                        end_seq,
+                        files_written: 0,
+                        bytes_written: 0,
+                        status,
+                        catalog_watermark: watermark,
+                        truncated_to: last_truncated_to,
+                    }));
+                }
+                let mut truncated_to = last_truncated_to;
+                if matches!(
+                    status,
+                    RegisterOutcome::Registered { .. } | RegisterOutcome::AlreadyRegistered { .. }
+                ) {
+                    let target = end_seq.min(watermark).min(committed);
+                    if target > cur_flushed
+                        && self
+                            .truncate_slots(dataset_id, source_id, target, slots)
+                            .await
+                    {
+                        truncated_to = Some(target);
+                    }
+                }
+                return Ok(Some(FlushOutcome {
+                    start_seq,
+                    end_seq,
+                    files_written: 0,
+                    bytes_written: 0,
+                    status,
+                    catalog_watermark: watermark,
+                    truncated_to,
+                }));
             }
             if end_seq <= pre_wm {
                 let target = end_seq.min(pre_wm).min(committed);

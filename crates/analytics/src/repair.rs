@@ -214,6 +214,7 @@ pub struct Repair {
     peers: Arc<dyn RepairPeers>,
     node: String,
     cell: String,
+    max_primary_per_cell: usize,
     holding: Mutex<BTreeMap<(u64, u64), (u64, Instant)>>,
 }
 
@@ -224,8 +225,17 @@ impl Repair {
             peers,
             node: node.to_owned(),
             cell: cell.to_owned(),
+            max_primary_per_cell: 1,
             holding: Mutex::default(),
         }
+    }
+
+    /// Sets how many lexicographically smallest non-`Populating` owners in this cell may vote on
+    /// an empty-directory bootstrap range (1 for 3+-cell DCs, 2 for the first cell of a 2-cell
+    /// DC, 3 for a 1-cell DC).
+    pub fn with_max_primary_per_cell(mut self, max: usize) -> Self {
+        self.max_primary_per_cell = max.max(1);
+        self
     }
 
     pub async fn tick(
@@ -335,6 +345,19 @@ impl Repair {
                     || self.store.held().overlaps(start, end)
                 {
                     self.repair(start, end, owners, generation).await?;
+                } else if mine == Some(State::Ready)
+                    && owners
+                        .iter()
+                        .filter(|o| o.state != State::Populating && o.node < self.node)
+                        .count()
+                        >= self.max_primary_per_cell
+                {
+                    // On empty-directory bootstrap, non-primary sibling Ready owners have no log
+                    // for existing sources and must not vote until caught up (Rule 4).
+                    let store = self.store.clone();
+                    blocking(move || store.mark_repaired(start, end))
+                        .await?
+                        .map_err(status)?;
                 }
                 Ok(())
             }

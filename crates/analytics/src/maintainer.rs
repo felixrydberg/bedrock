@@ -9,8 +9,8 @@
 //!   3. Small-manifest compaction (`compact_manifests`)
 //!   4. Delayed S3 garbage collection (`run_gc`, Rule 12)
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -50,6 +50,9 @@ pub struct MaintainerConfig {
     pub max_manifests_per_merge: usize,
     /// Maximum compaction plans dispatched per dataset per tick.
     pub max_compactions_per_tick: usize,
+    /// Drain delay after marking a `Deleting` dataset `purging` before purging S3 and deleting
+    /// its directory record, in milliseconds.
+    pub deletion_drain_delay_ms: u64,
 }
 
 impl Default for MaintainerConfig {
@@ -62,6 +65,7 @@ impl Default for MaintainerConfig {
             small_manifest_max_files: 16,
             max_manifests_per_merge: 64,
             max_compactions_per_tick: 4,
+            deletion_drain_delay_ms: 60_000,
         }
     }
 }
@@ -359,6 +363,8 @@ pub struct Maintainer {
     owner_check: Arc<dyn DatasetOwnerCheck>,
     config: MaintainerConfig,
     metrics: Option<AnalyticsMetrics>,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    deleting_since: Mutex<BTreeMap<String, u64>>,
 }
 
 impl Maintainer {
@@ -380,18 +386,40 @@ impl Maintainer {
             owner_check,
             config,
             metrics,
+            clock: Arc::new(bedrock_lib::wall_ms),
+            deleting_since: Mutex::default(),
         }
+    }
+
+    /// Overrides the wall-clock function used before each mutation that schedules GC or deletion
+    /// draining (default: [`bedrock_lib::wall_ms`]).
+    pub fn with_clock(mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
+        self.clock = clock;
+        self
     }
 
     pub fn config(&self) -> &MaintainerConfig {
         &self.config
     }
 
+    fn now_i64(&self) -> i64 {
+        i64::try_from((self.clock)()).unwrap_or(i64::MAX)
+    }
+
     /// Scans all datasets in `local_region` and maintains each owned dataset independently.
-    pub async fn tick(&self, now_ms: u64) -> Result<(), Status> {
+    pub async fn tick(&self) -> Result<(), Status> {
         let datasets = self.directory.list_all_datasets().await?;
+        let deleting_ids: BTreeSet<String> = datasets
+            .iter()
+            .filter(|(_, ds)| ds.dataset_state().ok() == Some(DatasetState::Deleting))
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.deleting_since
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|id, _| deleting_ids.contains(id));
         for (dataset_id, dataset) in datasets {
-            if let Err(error) = self.maintain_dataset(&dataset_id, &dataset, now_ms).await {
+            if let Err(error) = self.maintain_dataset(&dataset_id, &dataset).await {
                 tracing::warn!(%error, %dataset_id, "analytics dataset maintenance failed");
             }
         }
@@ -403,7 +431,6 @@ impl Maintainer {
         &self,
         dataset_id: &str,
         dataset: &AnalyticsDataset,
-        now_ms: u64,
     ) -> Result<MaintenanceReport, Status> {
         let mut report = MaintenanceReport::default();
         if dataset.home_region != self.local_region {
@@ -417,7 +444,24 @@ impl Maintainer {
 
         let state = dataset.dataset_state()?;
         if state == DatasetState::Deleting {
-            // Always purge S3 objects BEFORE removing the directory record so retries remain safe.
+            // 1. Immediately fence `current.bin` against further mutations (idempotent CAS).
+            self.catalog
+                .mark_purging(&dataset.tenant, dataset_id)
+                .await
+                .map_err(catalog_error_to_status)?;
+            // 2. Wait out `deletion_drain_delay_ms` so in-flight writers/compactors drain.
+            let now = (self.clock)();
+            let first_seen = {
+                let mut map = self
+                    .deleting_since
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                *map.entry(dataset_id.to_owned()).or_insert(now)
+            };
+            if now.saturating_sub(first_seen) < self.config.deletion_drain_delay_ms {
+                return Ok(report);
+            }
+            // 3. Always purge S3 objects BEFORE removing the directory record so retries remain safe.
             let purged = self
                 .catalog
                 .purge_dataset(&dataset.tenant, dataset_id)
@@ -430,14 +474,23 @@ impl Maintainer {
                 metrics.record_gc_deleted("all", "purged", purged);
             }
             self.directory.remove_dataset(dataset_id).await?;
+            self.deleting_since
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(dataset_id);
             report.directory_removed = true;
             return Ok(report);
         }
 
-        let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        self.deleting_since
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(dataset_id);
+
         let grace_ms = self.config.grace_ms;
 
-        // 1. Retention expiry.
+        // 1. Retention expiry (fresh clock immediately before scheduling GC).
+        let now_i64 = self.now_i64();
         let cutoff_ns = now_i64
             .saturating_sub(i64::from(dataset.retention_days).saturating_mul(86_400_000))
             .saturating_mul(1_000_000);
@@ -449,12 +502,13 @@ impl Maintainer {
         report.expired_manifests = expired.len();
 
         // 2. Closed-hour / closed-day compaction dispatch.
+        let plan_now_i64 = self.now_i64();
         let plans = self
             .catalog
             .plan_compactions(
                 &dataset.tenant,
                 dataset_id,
-                now_i64,
+                plan_now_i64,
                 self.config.close_after_ms,
             )
             .await
@@ -500,11 +554,13 @@ impl Maintainer {
                 tracing::warn!(%dataset_id, job_id = %plan.job_id, "analytics compaction returned no output files");
                 continue;
             }
+            // Refresh clock right after the compaction RPC finishes so GC grace runs from commit time.
+            let commit_now_i64 = self.now_i64();
             let commit_req = CommitCompactionRequest {
                 input_manifest_ids: plan.input_manifest_ids,
                 replaced_file_ids,
                 output_files: reply.output_files,
-                now_ms: now_i64,
+                now_ms: commit_now_i64,
                 grace_ms,
             };
             match self
@@ -565,9 +621,16 @@ impl Maintainer {
                 if merge_ids.len() < 2 {
                     continue;
                 }
+                let merge_now_i64 = self.now_i64();
                 match self
                     .catalog
-                    .compact_manifests(&dataset.tenant, dataset_id, merge_ids, now_i64, grace_ms)
+                    .compact_manifests(
+                        &dataset.tenant,
+                        dataset_id,
+                        merge_ids,
+                        merge_now_i64,
+                        grace_ms,
+                    )
                     .await
                 {
                     Ok(Some(_)) => {
@@ -584,9 +647,10 @@ impl Maintainer {
         }
 
         // 4. Delayed S3 GC.
+        let gc_now_i64 = self.now_i64();
         let gc = self
             .catalog
-            .run_gc(&dataset.tenant, dataset_id, now_i64)
+            .run_gc(&dataset.tenant, dataset_id, gc_now_i64)
             .await
             .map_err(catalog_error_to_status)?;
         let deleted = gc.deleted_parquet_objects + gc.deleted_manifest_objects;

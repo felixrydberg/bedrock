@@ -646,15 +646,21 @@ impl Store {
         let end = record.committed;
         let range = key.log_range(start, end);
         let mut entries = Vec::new();
+        let mut page_bytes = 0usize;
         let mut more = false;
         for item in self.engine.scan(&range)? {
             let (_, bytes) = item?;
-            if entries.len() >= limit {
+            let entry = pb::WalEntry::decode(bytes.as_slice())
+                .map_err(|e| corrupt(format!("WAL entry decode: {e}")))?;
+            let entry_bytes = entry.encoded_len();
+            if !entries.is_empty()
+                && (entries.len() >= limit
+                    || page_bytes.saturating_add(entry_bytes) > self.max_page_bytes)
+            {
                 more = true;
                 break;
             }
-            let entry = pb::WalEntry::decode(bytes.as_slice())
-                .map_err(|e| corrupt(format!("WAL entry decode: {e}")))?;
+            page_bytes = page_bytes.saturating_add(entry_bytes);
             entries.push(entry);
         }
         Ok((record, entries, more))
@@ -721,6 +727,41 @@ impl Store {
         self.engine.write(batch)?;
         self.update_dirty(key, &new);
         Ok(answer(SlotRefusal::None, &new))
+    }
+
+    /// Deletes all slot metadata, WAL entries, and dirty entries belonging exclusively to
+    /// `dataset_id`, without touching any other dataset in the same hash span or marking the span
+    /// `stale`.
+    pub fn delete_dataset(&self, dataset_id: &str) -> Result<usize, Error> {
+        validate_part("dataset_id", dataset_id)?;
+        let hash = slot_hash(dataset_id);
+        let mut prefix = Vec::with_capacity(11 + dataset_id.len());
+        prefix.extend_from_slice(b"w/");
+        prefix.extend_from_slice(&hash.to_be_bytes());
+        prefix.extend_from_slice(dataset_id.as_bytes());
+        // Trailing NUL guarantees `dataset_id` never prefix-matches another dataset (e.g. "ds" vs "ds2").
+        prefix.push(0);
+
+        let idx = (hash as usize) % self.locks.len();
+        let _lock = self.locks[idx]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let range = KeyRange::prefix(prefix);
+        let mut batch = WriteBatch::default();
+        let mut deleted = 0usize;
+        for item in self.engine.scan(&range)? {
+            let (key, _) = item?;
+            batch.delete(key);
+            deleted += 1;
+        }
+        if deleted > 0 {
+            self.engine.write(batch)?;
+        }
+        self.dirty
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(ds, _)| ds != dataset_id);
+        Ok(deleted)
     }
 
     /// Lists all slots with committed entries waiting to be flushed.

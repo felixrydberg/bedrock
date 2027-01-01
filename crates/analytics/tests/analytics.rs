@@ -1568,19 +1568,13 @@ async fn flusher_overwrites_client_committed_at_handles_key_rotation_noop_only_a
         }
     }
 
-    // NOOP-only flush skips S3Catalog::register_file (which rejects empty file lists) and leaves
-    // the NOOP buffered to coalesce with the next DATA batch.
+    // NOOP-only flush advances the catalog watermark via an empty `register_file` call (no child
+    // manifest or Parquet uploaded) and truncates slots through `min(end_seq, watermark)`.
     cluster.set_offline("slot-0", false);
     cluster.set_offline("slot-1", false);
     cluster.set_offline("slot-2", false);
-    let noop_only = vec![pb::WalEntry {
-        seq: 4,
-        epoch: 1,
-        committed_at_ms: 1_700_000_030_000,
-        kind: pb::wal_entry::Kind::Noop as i32,
-        ciphertext: Default::default(),
-        key_version: 0,
-    }];
+    assert_eq!(writer.append_noop().await.unwrap(), 4);
+    let noop_only = s0.committed_entries_from(&key, 3, 100).unwrap().1;
     let noop_out = flusher
         .flush_entries(
             DATASET,
@@ -1593,8 +1587,18 @@ async fn flusher_overwrites_client_committed_at_handles_key_rotation_noop_only_a
             &slot_endpoints(),
         )
         .await
-        .unwrap();
-    assert!(noop_out.is_none());
+        .unwrap()
+        .expect("NOOP-only prefix must advance catalog watermark");
+    assert_eq!(
+        noop_out.status,
+        RegisterOutcome::Registered {
+            watermark: 4,
+            manifest_ids: Vec::new(),
+        }
+    );
+    assert_eq!(noop_out.files_written, 0);
+    assert_eq!(noop_out.catalog_watermark, 4);
+    assert_eq!(noop_out.truncated_to, Some(4));
 }
 
 #[test]
@@ -1913,7 +1917,9 @@ async fn cancelled_append_future_resets_claimed_and_forces_new_epoch() {
             slot: &SlotEndpoint,
             req: pb::AppendRequest,
         ) -> Result<pb::SlotAnswer, Status> {
-            if slot.host == "slot-1" && self.hang_slot1.load(std::sync::atomic::Ordering::SeqCst) {
+            if (slot.host == "slot-1" || slot.host == "slot-2")
+                && self.hang_slot1.load(std::sync::atomic::Ordering::SeqCst)
+            {
                 self.notify_slot0_written.notify_waiters();
                 std::future::pending::<()>().await;
             }
@@ -2490,6 +2496,12 @@ async fn maintainer_active_cycle_retention_compaction_manifest_merge_and_delayed
         owned: true,
         calls: Mutex::new(0),
     });
+    let now_ms: u64 = 1_710_000_000_000;
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(now_ms));
+    let clock_fn = {
+        let clock = clock.clone();
+        Arc::new(move || clock.load(std::sync::atomic::Ordering::SeqCst))
+    };
     let cfg = MaintainerConfig::default();
     let maintainer = Maintainer::new(
         REGION,
@@ -2499,9 +2511,9 @@ async fn maintainer_active_cycle_retention_compaction_manifest_merge_and_delayed
         owner,
         cfg.clone(),
         None,
-    );
+    )
+    .with_clock(clock_fn);
 
-    let now_ms: u64 = 1_710_000_000_000;
     let expired_ts_ns: i64 = ((now_ms - 40 * 86_400_000) as i64) * 1_000_000;
     let closed_ts_ns: i64 = ((now_ms - 3_600_000) as i64) * 1_000_000;
     let open_ts_ns: i64 = ((now_ms - 60_000) as i64) * 1_000_000;
@@ -2547,7 +2559,7 @@ async fn maintainer_active_cycle_retention_compaction_manifest_merge_and_delayed
 
     let dataset = sample_dataset(REGION, DatasetState::Active);
     let report = maintainer
-        .maintain_dataset(DATASET, &dataset, now_ms)
+        .maintain_dataset(DATASET, &dataset)
         .await
         .unwrap();
     assert!(!report.skipped);
@@ -2567,9 +2579,10 @@ async fn maintainer_active_cycle_retention_compaction_manifest_merge_and_delayed
 
     // Advance past grace_ms -> delayed GC deletes expired Parquet/manifest, replaced closed-hour
     // Parquet files, and superseded manifests.
-    let after_grace = now_ms + cfg.grace_ms as u64 + 1;
+    let after_grace = now_ms + cfg.grace_ms as u64 + 1_000;
+    clock.store(after_grace, std::sync::atomic::Ordering::SeqCst);
     let gc_report = maintainer
-        .maintain_dataset(DATASET, &dataset, after_grace)
+        .maintain_dataset(DATASET, &dataset)
         .await
         .unwrap();
     assert!(gc_report.gc_deleted_objects > 0);
@@ -2657,15 +2670,26 @@ async fn maintainer_deleting_purges_s3_first_and_keeps_directory_on_purge_failur
         owned: true,
         calls: Mutex::new(0),
     });
+    let now_ms: u64 = 1_710_000_000_000;
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(now_ms));
+    let clock_fn = {
+        let clock = clock.clone();
+        Arc::new(move || clock.load(std::sync::atomic::Ordering::SeqCst))
+    };
+    let cfg = MaintainerConfig {
+        deletion_drain_delay_ms: 60_000,
+        ..MaintainerConfig::default()
+    };
     let maintainer = Maintainer::new(
         REGION,
         catalog.clone(),
         dir.clone(),
         compactor,
         owner,
-        MaintainerConfig::default(),
+        cfg.clone(),
         None,
-    );
+    )
+    .with_clock(clock_fn);
 
     let f = manifest_file_input("del-0", 1_700_000_000_000_000_000, 0);
     mem.put_raw(&f.s3_path, Bytes::from_static(b"data"));
@@ -2676,9 +2700,57 @@ async fn maintainer_deleting_purges_s3_first_and_keeps_directory_on_purge_failur
 
     let deleting = sample_dataset(REGION, DatasetState::Deleting);
 
-    // 1. Purge fails -> directory record MUST NOT be removed!
+    // 1. First tick immediately fences `current.bin` (`purging = true`) but waits for drain delay.
+    let drain_report = maintainer
+        .maintain_dataset(DATASET, &deleting)
+        .await
+        .unwrap();
+    assert!(!drain_report.directory_removed);
+    assert_eq!(drain_report.purged_objects, 0);
+    assert!(
+        catalog
+            .read_root(TENANT, DATASET)
+            .await
+            .unwrap()
+            .unwrap()
+            .purging,
+        "dataset root must be fenced immediately on Deleting"
+    );
+    assert_eq!(
+        catalog
+            .register_file(
+                TENANT,
+                DATASET,
+                "eu:arn1:0",
+                1,
+                2,
+                vec![manifest_file_input("late", 1_700_000_000_000_000_000, 0)],
+            )
+            .await
+            .unwrap_err(),
+        CatalogError::Purging(format!("dataset {TENANT}/{DATASET} is purging"))
+    );
+    assert!(dir.removed.lock().unwrap().is_empty());
+
+    // 2. Before drain delay completes, still holds off purging.
+    clock.store(
+        now_ms + cfg.deletion_drain_delay_ms - 1,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    let still_draining = maintainer
+        .maintain_dataset(DATASET, &deleting)
+        .await
+        .unwrap();
+    assert!(!still_draining.directory_removed);
+    assert!(dir.removed.lock().unwrap().is_empty());
+
+    // 3. Past drain delay, purge fails -> directory record MUST NOT be removed!
+    clock.store(
+        now_ms + cfg.deletion_drain_delay_ms,
+        std::sync::atomic::Ordering::SeqCst,
+    );
     let err = maintainer
-        .maintain_dataset(DATASET, &deleting, 1_710_000_000_000)
+        .maintain_dataset(DATASET, &deleting)
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::Unavailable);
@@ -2687,10 +2759,10 @@ async fn maintainer_deleting_purges_s3_first_and_keeps_directory_on_purge_failur
         "directory record must stay when S3 purge fails"
     );
 
-    // 2. Purge succeeds -> S3 objects deleted FIRST, THEN directory record removed.
+    // 4. Purge succeeds -> S3 objects deleted FIRST, THEN directory record removed.
     fail_delete.store(false, std::sync::atomic::Ordering::SeqCst);
     let report = maintainer
-        .maintain_dataset(DATASET, &deleting, 1_710_000_000_000)
+        .maintain_dataset(DATASET, &deleting)
         .await
         .unwrap();
     assert!(report.directory_removed);
@@ -2746,7 +2818,7 @@ async fn maintainer_skips_foreign_region_and_non_owner() {
 
     let foreign = sample_dataset("us", DatasetState::Deleting);
     let r1 = maintainer
-        .maintain_dataset(DATASET, &foreign, 1_710_000_000_000)
+        .maintain_dataset(DATASET, &foreign)
         .await
         .unwrap();
     assert!(r1.skipped);
@@ -2758,10 +2830,7 @@ async fn maintainer_skips_foreign_region_and_non_owner() {
     assert!(dir.removed.lock().unwrap().is_empty());
 
     let local = sample_dataset(REGION, DatasetState::Deleting);
-    let r2 = maintainer
-        .maintain_dataset(DATASET, &local, 1_710_000_000_000)
-        .await
-        .unwrap();
+    let r2 = maintainer.maintain_dataset(DATASET, &local).await.unwrap();
     assert!(r2.skipped);
     assert_eq!(*owner.calls.lock().unwrap(), 1);
     assert!(dir.removed.lock().unwrap().is_empty());
@@ -3040,6 +3109,12 @@ async fn maintainer_config_rejects_zero_grace_and_does_not_merge_across_min_dt()
         owned: true,
         calls: Mutex::new(0),
     });
+    let now_ms: u64 = 1_710_000_000_000;
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(now_ms));
+    let clock_fn = {
+        let clock = clock.clone();
+        Arc::new(move || clock.load(std::sync::atomic::Ordering::SeqCst))
+    };
     let maintainer = Maintainer::new(
         REGION,
         catalog.clone(),
@@ -3048,9 +3123,9 @@ async fn maintainer_config_rejects_zero_grace_and_does_not_merge_across_min_dt()
         owner,
         MaintainerConfig::default(),
         None,
-    );
+    )
+    .with_clock(clock_fn);
 
-    let now_ms: u64 = 1_710_000_000_000;
     let day1_ns: i64 = ((now_ms - 60_000) as i64) * 1_000_000;
     let day2_ns: i64 = ((now_ms - 86_400_000 - 60_000) as i64) * 1_000_000;
     for i in 0..20u64 {
@@ -3070,7 +3145,7 @@ async fn maintainer_config_rejects_zero_grace_and_does_not_merge_across_min_dt()
 
     let dataset = sample_dataset(REGION, DatasetState::Active);
     let report = maintainer
-        .maintain_dataset(DATASET, &dataset, now_ms)
+        .maintain_dataset(DATASET, &dataset)
         .await
         .unwrap();
     assert_eq!(report.manifests_compacted, 0);
@@ -3102,6 +3177,12 @@ async fn maintainer_continues_past_compaction_race_dispatch_error_and_missing_ro
         owned: true,
         calls: Mutex::new(0),
     });
+    let now_ms: u64 = 1_710_000_000_000;
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(now_ms));
+    let clock_fn = {
+        let clock = clock.clone();
+        Arc::new(move || clock.load(std::sync::atomic::Ordering::SeqCst))
+    };
     let cfg = MaintainerConfig::default();
     let maintainer = Maintainer::new(
         REGION,
@@ -3111,14 +3192,14 @@ async fn maintainer_continues_past_compaction_race_dispatch_error_and_missing_ro
         owner,
         cfg.clone(),
         None,
-    );
+    )
+    .with_clock(clock_fn.clone());
 
     let dataset = sample_dataset(REGION, DatasetState::Active);
-    let now_ms: u64 = 1_710_000_000_000;
 
     // 1. Missing root (`read_root` returns Ok(None)) succeeds cleanly.
     let empty_report = maintainer
-        .maintain_dataset(DATASET, &dataset, now_ms)
+        .maintain_dataset(DATASET, &dataset)
         .await
         .unwrap();
     assert!(!empty_report.skipped);
@@ -3144,7 +3225,7 @@ async fn maintainer_continues_past_compaction_race_dispatch_error_and_missing_ro
             .unwrap();
     }
     let report = maintainer
-        .maintain_dataset(DATASET, &dataset, now_ms)
+        .maintain_dataset(DATASET, &dataset)
         .await
         .unwrap();
     assert_eq!(report.compactions_committed, 0);
@@ -3154,8 +3235,12 @@ async fn maintainer_continues_past_compaction_race_dispatch_error_and_missing_ro
     );
 
     // 3. After grace_ms, GC still runs and removes superseded manifests.
+    clock.store(
+        now_ms + cfg.grace_ms as u64 + 1_000,
+        std::sync::atomic::Ordering::SeqCst,
+    );
     let gc_report = maintainer
-        .maintain_dataset(DATASET, &dataset, now_ms + cfg.grace_ms as u64 + 1)
+        .maintain_dataset(DATASET, &dataset)
         .await
         .unwrap();
     assert!(gc_report.gc_deleted_objects > 0);
@@ -3209,11 +3294,715 @@ async fn maintainer_continues_past_compaction_race_dispatch_error_and_missing_ro
         }),
         cfg.clone(),
         None,
+    )
+    .with_clock(clock_fn);
+    clock.store(
+        now_ms + cfg.grace_ms as u64 + 2,
+        std::sync::atomic::Ordering::SeqCst,
     );
     let race_report = race_maintainer
-        .maintain_dataset(DATASET, &dataset, now_ms + cfg.grace_ms as u64 + 2)
+        .maintain_dataset(DATASET, &dataset)
         .await
         .unwrap();
     assert_eq!(race_report.compactions_committed, 0);
     assert_eq!(race_report.compactions_skipped_race, 1);
+}
+
+#[test]
+fn catalog_error_purging_maps_to_failed_precondition() {
+    let status = bedrock_analytics::flusher::catalog_error_to_status(CatalogError::Purging(
+        "dataset purging".into(),
+    ));
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    assert!(status.message().contains("dataset purging"));
+}
+
+#[tokio::test]
+async fn quorum_catchup_rewinds_shorter_divergent_suffix() {
+    // Trace:
+    // - A has: NOOP(1, e1), DATA X(2, e2), NOOP(3, e2)
+    // - B & C committed: NOOP(1, e1), NOOP(2, e3), DATA Y(3, e3), DATA Z(4, e3)
+    // When leader in e3 appends W(5, e3), A must validate seq 3 against e3 (not A's own e2),
+    // rewind to seq 1, and converge to the exact same committed prefix as B and C.
+    let s_a = make_store();
+    let s_b = make_store();
+    let s_c = make_store();
+    let key = SlotKey::new(DATASET, SOURCE).unwrap();
+
+    let l1 = leader("slot-1");
+    let l2 = leader("slot-2");
+    let l3 = leader("slot-0");
+
+    // Seed NOOP(1, e1) committed on A, B, C.
+    let noop1 = pb::WalEntry {
+        seq: 1,
+        epoch: 1,
+        committed_at_ms: 10,
+        kind: pb::wal_entry::Kind::Noop as i32,
+        ciphertext: Default::default(),
+        key_version: 0,
+    };
+    for s in [&s_a, &s_b, &s_c] {
+        s.reserve(&key, 1).unwrap();
+        s.claim(&key, &l1, 1).unwrap();
+        s.append(
+            &key,
+            &pb::AppendRequest {
+                dataset_id: DATASET.into(),
+                source_id: SOURCE.into(),
+                leader: Some(l1.clone()),
+                epoch: 1,
+                prev_seq: 0,
+                prev_epoch: 0,
+                entries: vec![noop1.clone()],
+                commit_seq: 1,
+            },
+        )
+        .unwrap();
+    }
+
+    // Seed uncommitted divergent suffix on A: DATA X(2, e2), NOOP(3, e2).
+    s_a.reserve(&key, 2).unwrap();
+    s_a.claim(&key, &l2, 2).unwrap();
+    s_a.append(
+        &key,
+        &pb::AppendRequest {
+            dataset_id: DATASET.into(),
+            source_id: SOURCE.into(),
+            leader: Some(l2.clone()),
+            epoch: 2,
+            prev_seq: 1,
+            prev_epoch: 1,
+            entries: vec![
+                pb::WalEntry {
+                    seq: 2,
+                    epoch: 2,
+                    committed_at_ms: 20,
+                    kind: pb::wal_entry::Kind::Data as i32,
+                    ciphertext: Bytes::from_static(b"divergent-x"),
+                    key_version: 1,
+                },
+                pb::WalEntry {
+                    seq: 3,
+                    epoch: 2,
+                    committed_at_ms: 21,
+                    kind: pb::wal_entry::Kind::Noop as i32,
+                    ciphertext: Default::default(),
+                    key_version: 0,
+                },
+            ],
+            commit_seq: 1,
+        },
+    )
+    .unwrap();
+
+    // Seed committed log on B & C in e3: NOOP(2, e3), DATA Y(3, e3), DATA Z(4, e3).
+    let committed_e3 = vec![
+        pb::WalEntry {
+            seq: 2,
+            epoch: 3,
+            committed_at_ms: 30,
+            kind: pb::wal_entry::Kind::Noop as i32,
+            ciphertext: Default::default(),
+            key_version: 0,
+        },
+        pb::WalEntry {
+            seq: 3,
+            epoch: 3,
+            committed_at_ms: 31,
+            kind: pb::wal_entry::Kind::Data as i32,
+            ciphertext: Bytes::from_static(b"committed-y"),
+            key_version: 1,
+        },
+        pb::WalEntry {
+            seq: 4,
+            epoch: 3,
+            committed_at_ms: 32,
+            kind: pb::wal_entry::Kind::Data as i32,
+            ciphertext: Bytes::from_static(b"committed-z"),
+            key_version: 1,
+        },
+    ];
+    for s in [&s_b, &s_c] {
+        s.reserve(&key, 3).unwrap();
+        s.claim(&key, &l3, 3).unwrap();
+        s.append(
+            &key,
+            &pb::AppendRequest {
+                dataset_id: DATASET.into(),
+                source_id: SOURCE.into(),
+                leader: Some(l3.clone()),
+                epoch: 3,
+                prev_seq: 1,
+                prev_epoch: 1,
+                entries: committed_e3.clone(),
+                commit_seq: 4,
+            },
+        )
+        .unwrap();
+    }
+
+    let cluster = Arc::new(InMemoryCluster::new([
+        s_a.clone(),
+        s_b.clone(),
+        s_c.clone(),
+    ]));
+    let keys = make_resolver(REGION).await;
+    let catalog = Arc::new(StubCatalog::new(0));
+    let writer = QuorumWriter::new(
+        DATASET,
+        TENANT,
+        SOURCE,
+        l3.clone(),
+        slot_endpoints(),
+        cluster,
+        catalog,
+        keys,
+        0,
+    );
+    // Claim epoch 4 (with NOOP at seq 5) so A catches up across the shorter divergent suffix.
+    writer.claim_leadership().await.unwrap();
+    writer
+        .append_batch(&event_batch(1_700_000_000_000_000_000, "w", 50), 50)
+        .await
+        .unwrap();
+
+    let entries_a = s_a.log(&key, &l3, 4, 1, 100).unwrap().1;
+    let entries_b = s_b.log(&key, &l3, 4, 1, 100).unwrap().1;
+    let entries_c = s_c.log(&key, &l3, 4, 1, 100).unwrap().1;
+    assert_eq!(entries_a, entries_b, "A must converge to B's exact log");
+    assert_eq!(entries_b, entries_c, "B and C logs must match");
+    assert_eq!(entries_a[1].epoch, 3);
+    assert_eq!(entries_a[2].ciphertext.as_ref(), b"committed-y");
+    assert_eq!(entries_a[3].ciphertext.as_ref(), b"committed-z");
+}
+
+#[tokio::test]
+async fn bootstrap_non_primary_ready_sibling_cannot_vote_or_drop_acked_rows() {
+    struct NoopPeers;
+    #[async_trait]
+    impl RepairPeers for NoopPeers {
+        async fn sources(&self, _start: u64, _end: u64) -> Result<Vec<Source>, Status> {
+            Ok(Vec::new())
+        }
+        async fn page(
+            &self,
+            _source: &Source,
+            _request: pb::RepairRequest,
+        ) -> Result<pb::RepairReply, Status> {
+            Err(Status::unavailable("unexpected repair page"))
+        }
+    }
+
+    let primary = make_store();
+    let sibling = make_store();
+    let peer_b = make_store();
+    let peer_c = make_store();
+    primary.initialize(true).unwrap();
+    sibling.initialize(true).unwrap();
+
+    let mut dir = Directory::new();
+    dir.insert(
+        0,
+        vec![
+            Owner {
+                node: "node-a".into(),
+                state: State::Ready,
+            },
+            Owner {
+                node: "node-b".into(),
+                state: State::Ready,
+            },
+        ],
+    );
+    let gens = BTreeMap::from([(
+        0u64,
+        BTreeMap::from([("node-a".into(), 1u64), ("node-b".into(), 1u64)]),
+    )]);
+
+    Repair::new(primary.clone(), Arc::new(NoopPeers), "node-a", "eu-1a")
+        .tick(&dir, &gens)
+        .await
+        .unwrap();
+    Repair::new(sibling.clone(), Arc::new(NoopPeers), "node-b", "eu-1a")
+        .tick(&dir, &gens)
+        .await
+        .unwrap();
+
+    // Primary stays voting; non-primary Ready sibling is marked non-voting on bootstrap.
+    let key = SlotKey::new(DATASET, SOURCE).unwrap();
+    assert!(!primary.repaired().overlaps(0, 0));
+    assert!(sibling.repaired().overlaps(0, 0));
+    assert_eq!(
+        sibling.reserve(&key, 1).unwrap().refused,
+        SlotRefusal::NotVoting as i32
+    );
+
+    // Acknowledge a batch on primary + peer_b while peer_c lags at seq 0.
+    let keys = make_resolver(REGION).await;
+    let catalog = Arc::new(StubCatalog::new(0));
+    let cluster = Arc::new(InMemoryCluster::new([
+        primary.clone(),
+        peer_b.clone(),
+        peer_c.clone(),
+    ]));
+    cluster.set_offline("slot-2", true);
+    let w1 = QuorumWriter::new(
+        DATASET,
+        TENANT,
+        SOURCE,
+        leader("slot-0"),
+        slot_endpoints(),
+        cluster,
+        catalog.clone(),
+        keys.clone(),
+        0,
+    );
+    w1.claim_leadership().await.unwrap();
+    let acked_seq = w1
+        .append_batch(&event_batch(1_700_000_000_000_000_000, "acked", 10), 10)
+        .await
+        .unwrap();
+    assert_eq!(acked_seq, 2);
+
+    // Now simulate primary + peer_b unreachable: promoted sibling + lagging peer_c MUST NOT
+    // form a voting claim quorum of 2.
+    let failover_cluster = Arc::new(InMemoryCluster::new([
+        sibling.clone(),
+        peer_b.clone(),
+        peer_c.clone(),
+    ]));
+    failover_cluster.set_offline("slot-1", true);
+    let w2 = QuorumWriter::new(
+        DATASET,
+        TENANT,
+        SOURCE,
+        leader("slot-0"),
+        slot_endpoints(),
+        failover_cluster,
+        catalog,
+        keys,
+        0,
+    );
+    let err = w2.claim_leadership().await.unwrap_err();
+    assert_eq!(err.code(), Code::Unavailable);
+    assert_eq!(peer_b.read_slot(&key).unwrap().committed, 2);
+}
+
+#[test]
+fn store_committed_entries_from_enforces_byte_budget_and_single_entry_progress() {
+    let store = Store::new(Arc::new(MemoryEngine::new("analytics"))).with_max_page_bytes(50);
+    let key = SlotKey::new(DATASET, SOURCE).unwrap();
+    let l = leader("slot-0");
+    store.reserve(&key, 1).unwrap();
+    store.claim(&key, &l, 1).unwrap();
+    let entries: Vec<pb::WalEntry> = (1..=3u64)
+        .map(|seq| pb::WalEntry {
+            seq,
+            epoch: 1,
+            committed_at_ms: 100,
+            kind: pb::wal_entry::Kind::Data as i32,
+            ciphertext: Bytes::from(vec![0xAB; 60]), // larger than 50-byte budget
+            key_version: 1,
+        })
+        .collect();
+    store
+        .append(
+            &key,
+            &pb::AppendRequest {
+                dataset_id: DATASET.into(),
+                source_id: SOURCE.into(),
+                leader: Some(l),
+                epoch: 1,
+                prev_seq: 0,
+                prev_epoch: 0,
+                entries,
+                commit_seq: 3,
+            },
+        )
+        .unwrap();
+
+    // First entry exceeds budget, so it is still emitted alone with `more = true`.
+    let (_, page1, more1) = store.committed_entries_from(&key, 0, 100).unwrap();
+    assert_eq!(page1.len(), 1);
+    assert_eq!(page1[0].seq, 1);
+    assert!(more1);
+
+    let (_, page2, more2) = store.committed_entries_from(&key, 1, 100).unwrap();
+    assert_eq!(page2.len(), 1);
+    assert_eq!(page2[0].seq, 2);
+    assert!(more2);
+
+    let (_, page3, more3) = store.committed_entries_from(&key, 2, 100).unwrap();
+    assert_eq!(page3.len(), 1);
+    assert_eq!(page3[0].seq, 3);
+    assert!(!more3);
+}
+
+#[tokio::test]
+async fn quorum_append_acks_on_two_voting_fsyncs_with_hung_third_replica() {
+    struct HungThirdCluster {
+        inner: Arc<InMemoryCluster>,
+        hang_slot: String,
+    }
+    #[async_trait]
+    impl SlotClient for HungThirdCluster {
+        async fn reserve(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::ReserveRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            self.inner.reserve(slot, req).await
+        }
+        async fn claim(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::ClaimRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            self.inner.claim(slot, req).await
+        }
+        async fn append(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::AppendRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            if slot.host == self.hang_slot {
+                std::future::pending::<()>().await;
+            }
+            self.inner.append(slot, req).await
+        }
+        async fn log(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::LogRequest,
+        ) -> Result<pb::LogReply, Status> {
+            SlotClient::log(&*self.inner, slot, req).await
+        }
+        async fn truncate(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::TruncateRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            self.inner.truncate(slot, req).await
+        }
+    }
+
+    let s0 = make_store();
+    let s1 = make_store();
+    let s2 = make_store();
+    let inner = Arc::new(InMemoryCluster::new([s0.clone(), s1.clone(), s2.clone()]));
+    let cluster = Arc::new(HungThirdCluster {
+        inner,
+        hang_slot: "slot-0".into(), // Hang slot-0 (first in array!) to prove true concurrency.
+    });
+    let keys = make_resolver(REGION).await;
+    let catalog = Arc::new(StubCatalog::new(0));
+    let writer = QuorumWriter::new(
+        DATASET,
+        TENANT,
+        SOURCE,
+        leader("slot-1"),
+        slot_endpoints(),
+        cluster,
+        catalog,
+        keys,
+        0,
+    );
+    let seq = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        writer.claim_leadership().await.unwrap();
+        writer
+            .append_batch(&event_batch(1_700_000_000_000_000_000, "fast", 10), 10)
+            .await
+            .unwrap()
+    })
+    .await
+    .expect("append must ack promptly on 2 voting fsyncs despite hung slot-0");
+    assert_eq!(seq, 2);
+}
+
+#[tokio::test]
+async fn flusher_advances_over_thousand_plus_leading_noops_and_registers_trailing_data() {
+    let s0 = make_store();
+    let s1 = make_store();
+    let s2 = make_store();
+    let key = SlotKey::new(DATASET, SOURCE).unwrap();
+    let l = leader("slot-0");
+    for s in [&s0, &s1, &s2] {
+        s.reserve(&key, 1).unwrap();
+        s.claim(&key, &l, 1).unwrap();
+    }
+
+    // Seed 1,005 leading NOOPs (exceeds MAX_LIMIT = 1,000).
+    let mut noop_entries = Vec::new();
+    for seq in 1..=1_005u64 {
+        noop_entries.push(pb::WalEntry {
+            seq,
+            epoch: 1,
+            committed_at_ms: 100 + seq,
+            kind: pb::wal_entry::Kind::Noop as i32,
+            ciphertext: Default::default(),
+            key_version: 0,
+        });
+    }
+    for s in [&s0, &s1, &s2] {
+        s.append(
+            &key,
+            &pb::AppendRequest {
+                dataset_id: DATASET.into(),
+                source_id: SOURCE.into(),
+                leader: Some(l.clone()),
+                epoch: 1,
+                prev_seq: 0,
+                prev_epoch: 0,
+                entries: noop_entries.clone(),
+                commit_seq: 1_005,
+            },
+        )
+        .unwrap();
+    }
+
+    let keys = make_resolver(REGION).await;
+    let (_, dek) = keys.resolve(DATASET, None, 0).await.unwrap();
+    let batch = event_batch(1_700_000_000_000_000_000, "after-noops", 999);
+    use prost::Message as _;
+    let ct = bedrock_lib::crypto::analytics::encrypt_wal_batch(
+        &dek,
+        TENANT,
+        DATASET,
+        SOURCE,
+        1,
+        1_006,
+        KeyVersion::new(1).unwrap(),
+        &batch.to_proto().encode_to_vec(),
+    )
+    .unwrap();
+    for s in [&s0, &s1, &s2] {
+        s.append(
+            &key,
+            &pb::AppendRequest {
+                dataset_id: DATASET.into(),
+                source_id: SOURCE.into(),
+                leader: Some(l.clone()),
+                epoch: 1,
+                prev_seq: 1_005,
+                prev_epoch: 1,
+                entries: vec![pb::WalEntry {
+                    seq: 1_006,
+                    epoch: 1,
+                    committed_at_ms: 2_000,
+                    kind: pb::wal_entry::Kind::Data as i32,
+                    ciphertext: ct.clone().into(),
+                    key_version: 1,
+                }],
+                commit_seq: 1_006,
+            },
+        )
+        .unwrap();
+    }
+
+    let cluster = Arc::new(InMemoryCluster::new([s0.clone(), s1, s2]));
+    let cat_store = Arc::new(MemoryCatalogStore::new());
+    let s3_catalog = Arc::new(S3Catalog::new(
+        cat_store,
+        keys.clone(),
+        S3CatalogConfig::default(),
+    ));
+    let catalog = Arc::new(S3CatalogClient::new(s3_catalog.clone()));
+    let pq = Arc::new(MemoryParquetStore::new());
+    let flusher = Flusher::new(pq, keys, cluster, None, 0);
+    let dataset = sample_dataset(REGION, DatasetState::Active);
+
+    // Page 1: 1,000 NOOPs -> advances watermark with 0 manifests and truncates to 1,000.
+    let (rec1, page1, more1) = s0
+        .committed_entries_from(&key, 0, bedrock_analytics::store::MAX_LIMIT)
+        .unwrap();
+    assert_eq!(page1.len(), 1_000);
+    assert!(more1);
+    let out1 = flusher
+        .flush_entries(
+            DATASET,
+            &dataset,
+            SOURCE,
+            rec1.flushed,
+            rec1.committed,
+            &page1,
+            catalog.as_ref(),
+            &slot_endpoints(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        out1.status,
+        RegisterOutcome::Registered {
+            watermark: 1_000,
+            manifest_ids: Vec::new(),
+        }
+    );
+    assert_eq!(out1.truncated_to, Some(1_000));
+
+    // Page 2: 5 NOOPs + trailing DATA(1006) -> registers Parquet file and becomes queryable.
+    let (rec2, page2, more2) = s0
+        .committed_entries_from(&key, 0, bedrock_analytics::store::MAX_LIMIT)
+        .unwrap();
+    assert!(!more2);
+    assert_eq!(page2.len(), 6);
+    let out2 = flusher
+        .flush_entries(
+            DATASET,
+            &dataset,
+            SOURCE,
+            rec2.flushed,
+            rec2.committed,
+            &page2,
+            catalog.as_ref(),
+            &slot_endpoints(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out2.files_written, 1);
+    assert_eq!(out2.catalog_watermark, 1_006);
+    assert_eq!(out2.truncated_to, Some(1_006));
+    let root = s3_catalog
+        .read_root(TENANT, DATASET)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(root.manifests.len(), 1);
+    assert_eq!(root.watermarks.get(SOURCE), Some(&1_006));
+}
+
+#[test]
+fn store_delete_dataset_isolates_siblings_and_prefix_collisions() {
+    let store = make_store();
+    store.initialize(true).unwrap();
+    let ds_target = "ds";
+    let ds_prefix_sibling = "ds2";
+    let k1 = SlotKey::new(ds_target, "eu:a:0").unwrap();
+    let k2 = SlotKey::new(ds_target, "eu:b:0").unwrap();
+    let k_other = SlotKey::new(ds_prefix_sibling, "eu:a:0").unwrap();
+    let l = leader("slot-0");
+    for k in [&k1, &k2, &k_other] {
+        store.reserve(k, 1).unwrap();
+        store.claim(k, &l, 1).unwrap();
+        store
+            .append(
+                k,
+                &pb::AppendRequest {
+                    dataset_id: k.dataset_id.clone(),
+                    source_id: k.source_id.clone(),
+                    leader: Some(l.clone()),
+                    epoch: 1,
+                    prev_seq: 0,
+                    prev_epoch: 0,
+                    entries: vec![pb::WalEntry {
+                        seq: 1,
+                        epoch: 1,
+                        committed_at_ms: 100,
+                        kind: pb::wal_entry::Kind::Noop as i32,
+                        ciphertext: Default::default(),
+                        key_version: 0,
+                    }],
+                    commit_seq: 1,
+                },
+            )
+            .unwrap();
+    }
+
+    assert_eq!(store.dirty_slots().len(), 3);
+    let deleted = store.delete_dataset(ds_target).unwrap();
+    assert_eq!(deleted, 4, "2 meta + 2 log entries deleted for target");
+    assert_eq!(
+        store.dirty_slots(),
+        vec![(ds_prefix_sibling.to_owned(), "eu:a:0".to_owned())]
+    );
+    assert_eq!(store.read_slot(&k1).unwrap().end_seq, 0);
+    assert_eq!(store.read_slot(&k2).unwrap().end_seq, 0);
+    assert_eq!(store.read_slot(&k_other).unwrap().end_seq, 1);
+    assert!(
+        store.trusts(0, 0),
+        "delete_dataset must never mark the hash span stale"
+    );
+}
+
+#[tokio::test]
+async fn maintainer_refreshes_clock_after_compaction_rpc_before_commit() {
+    struct ClockAdvancingCompactor {
+        clock: Arc<std::sync::atomic::AtomicU64>,
+        advance_ms: u64,
+    }
+    #[async_trait]
+    impl CompactionDispatcher for ClockAdvancingCompactor {
+        async fn compact(&self, req: pb::CompactRequest) -> Result<pb::CompactReply, Status> {
+            self.clock
+                .fetch_add(self.advance_ms, std::sync::atomic::Ordering::SeqCst);
+            let out = manifest_file_input("slow-out", 1_709_996_400_000_000_000, req.target_tier);
+            Ok(pb::CompactReply {
+                output_files: vec![out],
+            })
+        }
+    }
+
+    let keys = make_resolver(REGION).await;
+    let mem = Arc::new(MemoryCatalogStore::new());
+    let catalog = Arc::new(S3Catalog::new(mem, keys, S3CatalogConfig::default()));
+    let now_ms: u64 = 1_710_000_000_000;
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(now_ms));
+    let clock_fn = {
+        let clock = clock.clone();
+        Arc::new(move || clock.load(std::sync::atomic::Ordering::SeqCst))
+    };
+    let cfg = MaintainerConfig::default();
+    let maintainer = Maintainer::new(
+        REGION,
+        catalog.clone(),
+        Arc::new(StubDirectory {
+            datasets: Vec::new(),
+            removed: Mutex::new(Vec::new()),
+            events: Arc::new(Mutex::new(Vec::new())),
+        }),
+        Arc::new(ClockAdvancingCompactor {
+            clock: clock.clone(),
+            advance_ms: 90_000,
+        }),
+        Arc::new(StubOwner {
+            owned: true,
+            calls: Mutex::new(0),
+        }),
+        cfg.clone(),
+        None,
+    )
+    .with_clock(clock_fn);
+
+    let closed_ts_ns: i64 = ((now_ms - 3_600_000) as i64) * 1_000_000;
+    for i in 0..2u64 {
+        let f = manifest_file_input(&format!("slow-{i:02}"), closed_ts_ns + i as i64, 0);
+        catalog
+            .register_file(TENANT, DATASET, "eu:arn1:0", i, i + 1, vec![f])
+            .await
+            .unwrap();
+    }
+
+    let dataset = sample_dataset(REGION, DatasetState::Active);
+    let report = maintainer
+        .maintain_dataset(DATASET, &dataset)
+        .await
+        .unwrap();
+    assert_eq!(report.compactions_committed, 1);
+
+    let root = catalog.read_root(TENANT, DATASET).await.unwrap().unwrap();
+    let expected_gc_after = (now_ms + 90_000) as i64 + cfg.grace_ms;
+    assert!(
+        !root.gc_objects.is_empty()
+            && root
+                .gc_objects
+                .iter()
+                .all(|e| e.gc_after_ms >= expected_gc_after),
+        "GC gc_after_ms must use post-RPC clock (>= {expected_gc_after}), got {:?}",
+        root.gc_objects
+            .iter()
+            .map(|e| e.gc_after_ms)
+            .collect::<Vec<_>>()
+    );
 }
