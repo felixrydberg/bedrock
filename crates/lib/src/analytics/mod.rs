@@ -32,6 +32,7 @@ fn validate_path_segment(label: &str, value: &str) -> Result<(), Status> {
         || value == ".."
         || value.contains('/')
         || value.contains('\\')
+        || value.contains('%')
         || value.contains('\0')
         || value.chars().any(char::is_control)
     {
