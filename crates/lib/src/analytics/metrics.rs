@@ -40,6 +40,7 @@ pub struct AnalyticsMetrics {
     query_duration_seconds: DurationFamily,
     compaction_jobs: Family<AnalyticsLabels, Counter>,
     gc_deleted_objects: Family<AnalyticsLabels, Counter>,
+    telemetry_dropped_total: Family<AnalyticsLabels, Counter>,
 }
 
 impl AnalyticsMetrics {
@@ -55,6 +56,7 @@ impl AnalyticsMetrics {
             query_duration_seconds: Family::new_with_constructor(latency_histogram),
             compaction_jobs: Family::default(),
             gc_deleted_objects: Family::default(),
+            telemetry_dropped_total: Family::default(),
         };
         admin.register(
             "analytics_ingest_to_queryable_lag_seconds",
@@ -95,6 +97,11 @@ impl AnalyticsMetrics {
             "analytics_gc_deleted_objects",
             "Total expired or replaced analytics objects deleted from S3",
             metrics.gc_deleted_objects.clone(),
+        );
+        admin.register(
+            "analytics_telemetry_dropped",
+            "Total _system telemetry rows dropped before or during ingest",
+            metrics.telemetry_dropped_total.clone(),
         );
         metrics
     }
@@ -150,6 +157,12 @@ impl AnalyticsMetrics {
 
     pub fn record_gc_deleted(&self, tier: &'static str, outcome: &'static str, count: u64) {
         self.gc_deleted_objects
+            .get_or_create(&self.labels(tier, outcome))
+            .inc_by(count);
+    }
+
+    pub fn record_telemetry_dropped(&self, tier: &'static str, outcome: &'static str, count: u64) {
+        self.telemetry_dropped_total
             .get_or_create(&self.labels(tier, outcome))
             .inc_by(count);
     }
