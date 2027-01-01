@@ -251,7 +251,9 @@ impl ActorHost {
             let mut current = cell.lock().await;
             let elsewhere = self.0.stopping.get() && current.is_none();
             if let Some(awake) = current.as_ref() {
-                let storage = awake.stop().await;
+                let held = awake.storage();
+                let storage = awake.unless_revoked(held.as_ref(), awake.stop()).await;
+                drop(held);
                 *current = None;
                 if let Some(storage) = storage {
                     release(storage).await;
@@ -546,6 +548,8 @@ impl Inner {
             stopped: tokio::sync::Notify::new(),
             #[cfg(feature = "test-support")]
             watch_gate: tokio::sync::Mutex::new(()),
+            #[cfg(feature = "test-support")]
+            watch_locked: Watched::default(),
         }))
     }
 
@@ -613,10 +617,14 @@ async fn watch(
                 *current = None;
                 host.expired(&awake).await;
             } else if stop || awake.idle() {
+                #[cfg(feature = "test-support")]
+                awake.watch_locked.update(|locked| *locked = true);
                 if stop {
                     // The gate is first come, first served: the events already waiting run first. It opens again only
                     // once the actor no longer serves, so that every later event is redirected.
-                    let _gate = awake.unless_revoked(&storage, awake.instance.lock()).await;
+                    let _gate = awake
+                        .unless_revoked(Some(&storage), awake.instance.lock())
+                        .await;
                     let _ = awake.moved.set(host.elsewhere());
                     drop(awake.take());
                 }
@@ -659,7 +667,7 @@ async fn cleanup(awake: &Awake, storage: Storage, timer: AlarmTimer) {
             sleep(Duration::from_millis(10)).await;
         }
     };
-    awake.unless_revoked(&storage, answered).await;
+    awake.unless_revoked(Some(&storage), answered).await;
     storage.evict_crypto_state();
     // A healthy writer releases even after a local handler failed. A fenced writer refuses.
     release(storage).await;
@@ -774,6 +782,8 @@ pub struct Awake {
     stopped: tokio::sync::Notify,
     #[cfg(feature = "test-support")]
     watch_gate: tokio::sync::Mutex<()>,
+    #[cfg(feature = "test-support")]
+    watch_locked: Watched<bool>,
 }
 
 impl Awake {
@@ -781,6 +791,12 @@ impl Awake {
     #[cfg(feature = "test-support")]
     pub async fn pause_watcher(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.watch_gate.lock().await
+    }
+
+    /// Waits until the lifecycle watcher holds the wake lock.
+    #[cfg(feature = "test-support")]
+    pub async fn wait_watcher_locked(&self) {
+        self.watch_locked.wait_until(|locked| *locked).await;
     }
 
     fn alarm_ms(&self) -> Option<u64> {
@@ -1116,7 +1132,11 @@ impl Awake {
 
     /// Waits for `done`, polling meanwhile whether the actor's key was revoked, as the host's own poll skips an actor
     /// whose wake lock is held. A revoked actor loses its keys and storage at once, under the event still running.
-    async fn unless_revoked<T>(&self, storage: &Storage, done: impl Future<Output = T>) -> T {
+    async fn unless_revoked<T>(
+        &self,
+        storage: Option<&Storage>,
+        done: impl Future<Output = T>,
+    ) -> T {
         tokio::pin!(done);
         let revoked = async {
             loop {
@@ -1138,7 +1158,10 @@ impl Awake {
             () = revoked => {}
         }
         drop(self.take());
-        storage.evict_crypto_state();
+        self.actor_keys.clear_subkeys();
+        if let Some(storage) = storage {
+            storage.evict_crypto_state();
+        }
         self.stopped.notify_waiters();
         done.await
     }

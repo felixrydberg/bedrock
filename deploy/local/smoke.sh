@@ -143,6 +143,18 @@ refused() {
     return 1
   fi
 }
+refused_with() {
+  local want=$1 err
+  shift
+  if err=$(cli "$@" 2>&1 >/dev/null); then
+    echo "bedrock-cli $* succeeded, and must not" >&2
+    return 1
+  fi
+  grep -qF -- "$want" <<<"$err" || {
+    echo "bedrock-cli $* failed without '$want': $err" >&2
+    return 1
+  }
+}
 has() {
   local want=$1 got
   shift
@@ -203,12 +215,12 @@ expect 1 cli actor invoke "$counter" --name "$object"
 expect 2 cli actor invoke "$counter" --name "$object"
 has '"holder": {' cli actor get "$counter" --name "$object"
 has '"key"' cli actor scan "$counter" --name "$object"
-refused actor export "$counter" --name "$object" "$work/counter.sqlite"
+refused_with "raw slot export cannot decrypt it" actor export "$counter" --name "$object" "$work/counter.sqlite"
 has '"committed"' cli actor get d1 --id "$uuid"
 # One transaction frees pages that SQLite then never writes.
 retry d1 -d '{"sql":"CREATE TABLE big (b); INSERT INTO big VALUES (zeroblob(100000)); DROP TABLE big"}' \
   "http://127.0.0.1:8080/client/v4/accounts/local/d1/database/$uuid/query" >/dev/null
-refused actor export d1 --id "$uuid" "$work/d1.sqlite"
+refused_with "raw slot export cannot decrypt it" actor export d1 --id "$uuid" "$work/d1.sqlite"
 refused actor export d1 --id "$uuid" /dev/null
 refused --tenant "$tenant" actor export d1 --id "$uuid" "$work/d1.sqlite"
 has '"committed"' cli actor get "$seen"

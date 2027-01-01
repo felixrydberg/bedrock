@@ -1934,3 +1934,101 @@ async fn activation_refuses_secrets_replaced_since_the_start_but_not_rewrapped_o
     assert!(replace.lock().unwrap().is_none());
     assert_eq!(active(), Some(b"d1".to_vec()));
 }
+
+#[tokio::test]
+async fn deploy_preflight_accounts_for_cron_arming_and_owner_bulk_together() {
+    let cluster = setup_cluster().await;
+    let region = format!("eu-{}", "r".repeat(29));
+    let topology = bedrock_lib::actors::Topology {
+        format_version: bedrock_lib::actors::FORMAT_VERSION,
+        region: region.clone(),
+        version: 1,
+        dcs: vec![bedrock_lib::actors::Dc {
+            name: "dc1".into(),
+            cells: vec!["c1".into()],
+        }],
+        ..Default::default()
+    };
+    cluster.state.lock().unwrap().infra_entries.insert(
+        bedrock_lib::actors::topology_key(&region),
+        topology.encode_to_vec(),
+    );
+
+    let bundle = cdn::File::new(
+        None,
+        "application/javascript",
+        b"export default {};".to_vec(),
+    );
+    let record = Deployment {
+        worker_id: "w".into(),
+        owner: "t".into(),
+        settings: Settings {
+            crons: vec!["* * * * *".into()],
+            cron_region: region.clone(),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+        ..Default::default()
+    };
+
+    let sample_id = format!("{region}_{}", "a".repeat(26));
+    let cron_key = deploy::cron_key(&record.worker_id).unwrap();
+    let owner_key = deploy::cron_owner_key(&sample_id).unwrap();
+    let arming_val = format!("{}{sample_id}", deploy::ARMING).into_bytes();
+    let arming_bulk = encoded_len(&cron_key, Some(&arming_val))
+        + encoded_len(&owner_key, Some(record.owner.as_bytes()));
+    let largest_record = Deployment {
+        bundle: bundle.sha256.0.to_vec(),
+        assets: cdn::Hash::of(&[]).0.to_vec(),
+        cdn_revision: u64::MAX,
+        state: deploy::State::Deleted as i32,
+        ..record.clone()
+    };
+    let record_size = encoded_len(
+        &deploy::deployment_key("d").unwrap(),
+        Some(&largest_record.encode_to_vec()),
+    );
+    let activation_size = encoded_len(&deploy::active_key(&record.worker_id).unwrap(), Some(b"d"))
+        + encoded_len(&cron_key, Some(sample_id.as_bytes()));
+    assert!(
+        arming_bulk > record_size && arming_bulk > activation_size,
+        "test setup requires arming_bulk ({arming_bulk}) > record ({record_size}) and activation ({activation_size})"
+    );
+
+    let admin = Admin::new();
+    let deployer = deploy::Deployer {
+        client: Client::new(
+            &admin,
+            Arc::new(Peers::new(&admin)),
+            vec![cluster.relay_addr.clone()],
+            String::new(),
+        ),
+        publisher: cdn::Publisher {
+            origin: Arc::new(cdn::S3::new(
+                Arc::new(object_store::memory::InMemory::new()),
+                None,
+            )),
+            bulks: Arc::new(cluster.bulks.clone()),
+            bulk_max_bytes: arming_bulk - 1,
+        },
+    };
+    let files = [bundle];
+    let err = deployer
+        .deploy(deploy::Deploy {
+            deployment_id: "d",
+            record,
+            files: &files,
+            wait: None,
+            activate: true,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, cdn::Error::Invalid(reason) if reason.contains("bulk cap")),
+        "expected bulk cap error, got {err:?}"
+    );
+    assert!(
+        cluster.state.lock().unwrap().entries.is_empty(),
+        "preflight must reject before writing a pending deployment record"
+    );
+}

@@ -857,22 +857,30 @@ impl Deployer {
             return Err(Error::Invalid("cron schedules need a Worker bundle".into()));
         }
         let cron_key = cron_key(&record.worker_id)?;
-        // The marker the finalize may write. A Worker without one gets a new actor, whose region is checked before
-        // anything is published; only its ID's length counts here.
-        let marker = if activate && !settings.crons.is_empty() {
+        // The marker the activation may write, and the arming + owner bulk when the Worker has no cron actor yet. A
+        // Worker without one gets a new actor, whose region is checked before anything is published; only its ID's
+        // length counts here.
+        let (marker, arming) = if activate && !settings.crons.is_empty() {
             let (_, mut found) = self.snapshot(std::slice::from_ref(&cron_key), 0).await?;
             match found.pop().flatten() {
-                Some(marker) => Some(marker),
-                None => Some(self.new_cron_actor(&settings.cron_region).await?.into()),
+                Some(marker) => (Some(marker), None),
+                None => {
+                    let id = self.new_cron_actor(&settings.cron_region).await?;
+                    let owner_key = cron_owner_key(&id)?;
+                    let arming =
+                        encoded_change_len(&cron_key, Some(format!("{ARMING}{id}").as_bytes()))
+                            + encoded_change_len(&owner_key, Some(record.owner.as_bytes()));
+                    (Some(id.into_bytes()), Some(arming))
+                }
             }
         } else {
-            None
+            (None, None)
         };
         let wait = wait.map(distinct).transpose()?;
         let record_key = deployment_key(deployment_id)?;
         let active_key = active_key(&record.worker_id)?;
-        // The finalize, at its largest `cdn_revision`, and the activation must each fit one bulk, or the claim would stay
-        // pending or never become active.
+        // The finalize, at its largest `cdn_revision`, the cron arming bulk, and the activation must each fit one bulk,
+        // or the claim would stay pending or never become active.
         let largest = Deployment {
             cdn_revision: u64::MAX,
             state: State::Deleted as i32,
@@ -885,6 +893,9 @@ impl Deployer {
                 activation += encoded_change_len(&cron_key, Some(marker));
             }
             largest = largest.max(activation);
+            if let Some(arming) = arming {
+                largest = largest.max(arming);
+            }
         }
         if largest > self.publisher.bulk_max_bytes {
             return Err(Error::Invalid(format!(

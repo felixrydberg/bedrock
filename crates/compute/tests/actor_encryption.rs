@@ -3560,8 +3560,9 @@ async fn a_revocation_reaches_an_actor_that_drains_at_shutdown() {
         let host = host.clone();
         async move { host.stop().await }
     });
-    // Until the watcher holds the wake lock.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::timeout(Duration::from_secs(2), awake.wait_watcher_locked())
+        .await
+        .expect("the watcher must acquire the wake lock while draining");
     assert!(awake.serving(), "the event drains");
     env.manager.revoke("tenant-a", "eu").await.unwrap();
     assert_eq!(host.poll_revocations().await, 0);
@@ -3581,6 +3582,117 @@ async fn a_revocation_reaches_an_actor_that_drains_at_shutdown() {
         "{error:?}"
     );
     stopping.await.unwrap();
+    assert_eq!(host.awake().await, 0);
+}
+
+#[tokio::test]
+async fn a_revocation_reaches_an_actor_that_drains_during_delete() {
+    let env = Env::new("tenant-a", "eu").await;
+    let (_states, placement) = start_volume_slots().await;
+    let crypto = Arc::new(ActorCrypto::new(
+        env.resolver.clone(),
+        Arc::new(StaticTenant {
+            tenant_id: "tenant-a".into(),
+            region: "eu".into(),
+        }),
+    ));
+    let actor = pb::Actor {
+        namespace: "ns".into(),
+        id: "eu_jjjjjjjjjjjjjjjjjjjjjjjjja".into(),
+        kind: Kind::Do as i32,
+    };
+    let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let captured: Arc<Mutex<Option<Storage>>> = Arc::new(Mutex::new(None));
+    struct CapturingBlockingExecutor {
+        storage: Arc<Mutex<Option<Storage>>>,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+    #[async_trait]
+    impl Executor for CapturingBlockingExecutor {
+        async fn start(&self, spec: ExecutionSpec) -> Result<Box<dyn Instance>, Error> {
+            if let ExecutionSpec::Actor { storage, .. } = spec {
+                *self.storage.lock().unwrap() = Some(storage);
+            }
+            Ok(Box::new(BlockingInstance {
+                entered: self.entered.clone(),
+                release: self.release.clone(),
+            }))
+        }
+    }
+    let exec = Arc::new(CapturingBlockingExecutor {
+        storage: captured.clone(),
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+    let host = make_host(&env.qs.admin, placement, crypto, exec.clone(), exec);
+    let awake = host.acquire(&actor).await.unwrap();
+    let storage = captured
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("actor storage captured");
+    storage
+        .sql(|tx| tx.execute_batch("CREATE TABLE t (x TEXT); INSERT INTO t VALUES ('secret');"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!env.cache.is_empty());
+
+    let running = tokio::spawn({
+        let awake = awake.clone();
+        async move { awake.invoke(b"slow".to_vec()).await }
+    });
+    entered.notified().await;
+
+    let deleting = tokio::spawn({
+        let host = host.clone();
+        let actor = actor.clone();
+        async move { host.delete(&actor).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while awake.serving() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("delete must stop serving and wait on the running request");
+
+    env.manager.revoke("tenant-a", "eu").await.unwrap();
+    assert_eq!(host.poll_revocations().await, 0);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match storage
+                .sql(|tx| tx.query_row("SELECT x FROM t", [], |r| r.get::<_, String>(0)))
+                .await
+            {
+                Err(volume::Error::Rpc(status)) if status.code() == Code::PermissionDenied => {
+                    break;
+                }
+                Ok(Ok(value)) => {
+                    assert_eq!(value, "secret");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(volume::Error::Fenced(_)) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                other => panic!("unexpected storage result while draining delete: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("key invalidation must reach an actor draining in delete before release");
+    assert!(env.cache.is_empty());
+
+    drop(storage);
+    captured.lock().unwrap().take();
+    release.notify_one();
+    let error = running.await.unwrap().unwrap_err();
+    assert!(
+        matches!(error, Error::Volume(volume::Error::Fenced(_))),
+        "{error:?}"
+    );
+    deleting.await.unwrap().unwrap();
     assert_eq!(host.awake().await, 0);
 }
 
