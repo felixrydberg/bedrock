@@ -91,6 +91,10 @@ Runs are from 2026-12-29 with 4 workers. `scripts/tlc.sh` without arguments skip
 - Progress. A lost flush is uploaded again only if the code retries it.
 - S3 objects that no catalog row names, left by a rejected flush or an aborted compaction. Rejected flushes clean up
   uncommitted child manifests best-effort; abandoned objects are removed on dataset purge or offline sweep.
+- Dataset purge, which replaces the root with a tombstone that refuses every later read and commit. Deletion is not
+  modelled, and no acknowledged row is involved.
+- The `RegisterFile` with no files, which only advances a source's watermark past entries that hold no rows. No
+  acknowledged row is involved.
 
 ## Implementation mapping
 
