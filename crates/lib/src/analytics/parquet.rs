@@ -21,6 +21,7 @@ use super::schema::{EventRow, FileStats, LogRow, MetricRow, RowBatch, SpanRow, T
 use crate::crypto::{CryptoError, DerivedKey};
 
 const FILE_ID_METADATA_KEY: &str = "bedrock.file_id";
+const ENCRYPTED_MAGIC: &[u8] = b"PARE";
 
 /// Sorts `batch` by timestamp and writes an AES-256-GCM encrypted Parquet buffer with no plaintext fallback.
 pub fn write_encrypted_parquet(
@@ -81,6 +82,12 @@ pub fn read_encrypted_parquet(
     key: &DerivedKey,
     expected_file_id: Option<&str>,
 ) -> Result<RowBatch, CryptoError> {
+    // The decoder reads a plaintext file without using the key, so require an encrypted footer.
+    if !(bytes.starts_with(ENCRYPTED_MAGIC) && bytes.ends_with(ENCRYPTED_MAGIC)) {
+        return Err(CryptoError::Corruption(
+            "parquet file is not encrypted".into(),
+        ));
+    }
     let decryption = FileDecryptionProperties::builder(key.as_bytes().to_vec())
         .build()
         .map_err(|e| CryptoError::Corruption(format!("parquet decryption config: {e}")))?;
@@ -293,9 +300,9 @@ fn to_record_batch(batch: &RowBatch) -> Result<RecordBatch, CryptoError> {
 
 fn col<T: 'static>(batch: &RecordBatch, idx: usize) -> Result<&T, CryptoError> {
     batch
-        .column(idx)
-        .as_any()
-        .downcast_ref::<T>()
+        .columns()
+        .get(idx)
+        .and_then(|column| column.as_any().downcast_ref::<T>())
         .ok_or_else(|| CryptoError::Corruption(format!("unexpected column {idx} type")))
 }
 

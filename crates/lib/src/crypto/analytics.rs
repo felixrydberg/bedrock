@@ -635,14 +635,9 @@ impl AnalyticsKeyResolver {
         let tenant_floor = min_revision
             .max(self.min_revision.load(Ordering::Acquire))
             .max(rev);
-        if let Err(err) = self
-            .check_tenant_active(&record.tenant_id, &self.local_region, tenant_floor)
-            .await
-        {
-            self.cache
-                .evict_tenant_region(&record.tenant_id, &self.local_region);
-            return Err(err);
-        }
+        // Evicts the tenant's keys itself, and only for an established revocation.
+        self.check_tenant_active(&record.tenant_id, &self.local_region, tenant_floor)
+            .await?;
 
         let target_version = match version {
             Some(v) => v,

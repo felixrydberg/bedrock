@@ -2161,13 +2161,7 @@ fn validate_manifest_file_input(
             input.hr
         )));
     }
-    let path = partition_object_path(
-        tenant_id,
-        dataset_id,
-        &input.dt,
-        input.hr,
-        &input.file_id,
-    )?;
+    let path = partition_object_path(tenant_id, dataset_id, &input.dt, input.hr, &input.file_id)?;
     if input.s3_path != path {
         return Err(CatalogError::InvalidInput(format!(
             "s3_path {:?} must be {path:?}",
@@ -2231,9 +2225,7 @@ fn partition_date(dt: &str) -> Option<NaiveDate> {
 fn partition_end_ns(file: &pb::ManifestFile) -> Result<i64, CatalogError> {
     let midnight = partition_date(&file.dt)
         .and_then(|date| date.and_hms_opt(0, 0, 0))
-        .ok_or_else(|| {
-            CatalogError::Corruption(format!("invalid date partition {:?}", file.dt))
-        })?;
+        .ok_or_else(|| CatalogError::Corruption(format!("invalid date partition {:?}", file.dt)))?;
     let seconds = if file.tier == 0 {
         (i64::from(file.hr) + 1) * 3_600
     } else {

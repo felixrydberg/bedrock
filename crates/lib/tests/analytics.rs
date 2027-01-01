@@ -11,8 +11,9 @@ use bedrock_lib::analytics::dataset::{
     system_dataset_id,
 };
 use bedrock_lib::analytics::{
-    AnalyticsMetrics, EventRow, FileStats, LogRow, MetricRow, RowBatch, SpanRow, bucket_name,
-    hour_partition, object_path, read_encrypted_parquet, source_id, write_encrypted_parquet,
+    AnalyticsMetrics, EventRow, FileStats, LogRow, MetricRow, RowBatch, SpanRow, TableKind,
+    bucket_name, hour_partition, object_path, pb, read_encrypted_parquet, source_id,
+    write_encrypted_parquet,
 };
 use bedrock_lib::crypto::aead;
 use bedrock_lib::crypto::analytics::{
@@ -152,6 +153,48 @@ fn dataset_paths_and_residency_validation() {
     );
     let decoded = AnalyticsDataset::decode_record(&system.encode_to_vec()).unwrap();
     assert_eq!(decoded, system);
+}
+
+/// A Parquet file anyone can write without a key, carrying the expected file ID.
+fn plaintext_parquet(columns: arrow_array::RecordBatch) -> Bytes {
+    let props = parquet::file::properties::WriterProperties::builder()
+        .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new(
+            "bedrock.file_id".into(),
+            Some("file-1".to_owned()),
+        )]))
+        .build();
+    let mut out = Vec::new();
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(&mut out, columns.schema(), Some(props)).unwrap();
+    writer.write(&columns).unwrap();
+    writer.close().unwrap();
+    Bytes::from(out)
+}
+
+#[test]
+fn unencrypted_parquet_is_corruption() {
+    let key = derive_parquet_key(&Dek::generate(), "eu_ds1", KeyVersion::first());
+    // One column, where the events table needs six.
+    let column: Arc<dyn arrow_array::Array> =
+        Arc::new(arrow_array::TimestampNanosecondArray::from(vec![1i64]).with_timezone("UTC"));
+    let forged = plaintext_parquet(
+        arrow_array::RecordBatch::try_from_iter([("timestamp", column)]).unwrap(),
+    );
+    assert!(matches!(
+        read_encrypted_parquet(forged, TableKind::Events, &key, Some("file-1")),
+        Err(CryptoError::Corruption(_))
+    ));
+}
+
+#[test]
+fn row_batch_with_another_tables_rows_is_refused() {
+    let mixed = pb::RowBatchProto {
+        table: pb::TableKind::Events as i32,
+        events: vec![pb::EventRowProto::default()],
+        logs: vec![pb::LogRowProto::default()],
+        ..Default::default()
+    };
+    assert!(RowBatch::from_proto(mixed).is_err());
 }
 
 #[tokio::test]
@@ -2713,7 +2756,6 @@ mod s3_catalog_tests {
                 .await,
             Err(CatalogError::InvalidInput(_))
         ));
-
     }
 
     #[tokio::test]
@@ -3181,7 +3223,13 @@ mod s3_catalog_tests {
             .await
     }
 
-    fn event_file(tenant: &str, ds_id: &str, id: &str, ts_ns: i64, tier: u32) -> pb::ManifestFileInput {
+    fn event_file(
+        tenant: &str,
+        ds_id: &str,
+        id: &str,
+        ts_ns: i64,
+        tier: u32,
+    ) -> pb::ManifestFileInput {
         make_file(
             tenant,
             ds_id,
@@ -3212,9 +3260,15 @@ mod s3_catalog_tests {
         .await;
         let t0 = 1_767_000_000_000_000_000i64;
         let first = manifest_ids(
-            register_one(&catalog, &tenant, &ds_id, 0, event_file(&tenant, &ds_id, "f0", t0, 0))
-                .await
-                .unwrap(),
+            register_one(
+                &catalog,
+                &tenant,
+                &ds_id,
+                0,
+                event_file(&tenant, &ds_id, "f0", t0, 0),
+            )
+            .await
+            .unwrap(),
         );
         // An unreadable live manifest does not stop later flushes, which read only the root.
         store.put_raw(
@@ -3223,9 +3277,15 @@ mod s3_catalog_tests {
         );
         let before = store.get_count();
         manifest_ids(
-            register_one(&catalog, &tenant, &ds_id, 1, event_file(&tenant, &ds_id, "f1", t0, 0))
-                .await
-                .unwrap(),
+            register_one(
+                &catalog,
+                &tenant,
+                &ds_id,
+                1,
+                event_file(&tenant, &ds_id, "f1", t0, 0),
+            )
+            .await
+            .unwrap(),
         );
         assert_eq!(store.get_count() - before, 2);
     }
@@ -3350,9 +3410,15 @@ mod s3_catalog_tests {
         let (tenant, ds_id, _, store, catalog) = setup_faulty().await;
         let t0 = 1_767_000_000_000_000_000i64;
         let input = manifest_ids(
-            register_one(&catalog, &tenant, &ds_id, 0, event_file(&tenant, &ds_id, "f0", t0, 0))
-                .await
-                .unwrap(),
+            register_one(
+                &catalog,
+                &tenant,
+                &ds_id,
+                0,
+                event_file(&tenant, &ds_id, "f0", t0, 0),
+            )
+            .await
+            .unwrap(),
         );
         store
             .lose_root_reply
@@ -3533,6 +3599,7 @@ mod s3_catalog_tests {
 
 #[cfg(not(madsim))]
 mod analytics_key_revision_tests {
+    use bedrock_lib::crypto::cache::DekScope;
     use std::collections::BTreeMap;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -3552,7 +3619,9 @@ mod analytics_key_revision_tests {
         INFRASTRUCTURE_NAMESPACE, KeyVersionEntry, RecordState, TenantKeyRecord, tenant_key_path,
     };
     use bedrock_lib::crypto::sim::SimKeyProvider;
-    use bedrock_lib::crypto::{CryptoError, Dek, KekRef, KeyProvider, RegionKeyProviders};
+    use bedrock_lib::crypto::{
+        CryptoError, Dek, KekRef, KeyProvider, KeyVersion, RegionKeyProviders,
+    };
     use bedrock_lib::datasets::capabilities::QUICKSILVER;
     use bedrock_lib::replication::pb;
     use bedrock_lib::replication::writer::{Persistence, Writer};
@@ -3897,5 +3966,55 @@ mod analytics_key_revision_tests {
         // The authoritative head probe advances the namespace past `rev`.
         assert!(state.lock().unwrap().last_tenant_min_rev > rev);
         assert_eq!(eu_provider.wrap_count(), wraps_before);
+    }
+
+    #[tokio::test]
+    async fn a_stale_tenant_read_evicts_no_tenant_key() {
+        let (client, _bulks, state) = make_harness().await;
+        let ds_id = ActorId::unique(&test_regions(), "eu").unwrap().to_string();
+        let provider = Arc::new(SimKeyProvider::new("sim-eu"));
+        let kek = KekRef::new("sim://eu/transit/kek").unwrap();
+        let wrapped = provider.wrap(&kek, &Dek::generate()).await.unwrap();
+        let dataset = AnalyticsDatasetKeys {
+            format_version: KEY_VERSION,
+            tenant_id: "t1".into(),
+            dataset_id: ds_id.clone(),
+            home_region: "eu".into(),
+            active_version: 1,
+            versions: vec![AnalyticsKeyVersion {
+                key_version: 1,
+                wrapped_dek: wrapped.into_bytes(),
+                kek_ref: kek.as_str().into(),
+                created_at_ms: 1,
+            }],
+            updated_at_ms: 1,
+        };
+        {
+            let mut state = state.lock().unwrap();
+            state.revision = 7;
+            state.entries.insert(
+                dataset_key_path(&ds_id).unwrap().into_bytes(),
+                dataset.encode_record(),
+            );
+            state.force_tenant_reply_rev = Some(6);
+        }
+        // Compute shares one cache between actor keys and analytics keys.
+        let cache = Arc::new(DekCache::new(DekCacheConfig::default()));
+        cache.insert_scoped(
+            DekScope::Tenant,
+            "t1",
+            "eu",
+            KeyVersion::first(),
+            Dek::generate(),
+        );
+        let resolver = AnalyticsKeyResolver::new(
+            client,
+            cache.clone(),
+            Arc::new(RegionKeyProviders::new().with_region("eu", provider)),
+            "eu",
+        );
+        let err = resolver.resolve(&ds_id, None, 0).await.unwrap_err();
+        assert!(matches!(err, CryptoError::Unavailable(_)), "got {err:?}");
+        assert!(cache.get("t1", "eu", KeyVersion::first()).is_some());
     }
 }

@@ -437,6 +437,17 @@ impl RowBatch {
 
     pub fn from_proto(proto: pb::RowBatchProto) -> Result<Self, Status> {
         let table = TableKind::from_proto(proto.table)?;
+        let rows = [
+            (TableKind::Events, proto.events.len()),
+            (TableKind::Logs, proto.logs.len()),
+            (TableKind::Spans, proto.spans.len()),
+            (TableKind::Metrics, proto.metrics.len()),
+        ];
+        if rows.iter().any(|&(other, len)| other != table && len > 0) {
+            return Err(Status::invalid_argument(
+                "row batch holds rows of another table",
+            ));
+        }
         let batch = match table {
             TableKind::Events => Self::Events(
                 proto
