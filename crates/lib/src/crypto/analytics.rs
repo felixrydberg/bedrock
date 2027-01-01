@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -192,7 +193,6 @@ impl<B: Bulks> AnalyticsKeyManager<B> {
         let path = dataset_key_path(req.dataset_id)?;
         records::validate_segment("tenant_id", req.tenant_id)?;
         records::validate_segment("home_region", req.home_region)?;
-        ensure_tenant_not_revoked(&self.client, req.tenant_id, req.home_region).await?;
 
         let provider =
             resolve_region_provider(providers, req.dataset_id, req.home_region, req.kek_ref)?;
@@ -207,6 +207,25 @@ impl<B: Bulks> AnalyticsKeyManager<B> {
 
         for _ in 0..PLANS {
             let (existing, rev) = read_dataset_keys(&self.client, req.dataset_id, at).await?;
+            if verified_head.is_none() {
+                // Establish an authoritative head before trusting an Active/absent read or calling KMS.
+                let probe_changes = match &existing {
+                    Some(record) => vec![(key.clone(), Some(record.encode_record()))],
+                    None => vec![(key.clone(), None)],
+                };
+                match commit_with_retry(&self.bulks, probe_changes, rev).await {
+                    Ok(new_rev) => {
+                        at = new_rev;
+                        verified_head = Some(new_rev);
+                    }
+                    Err(CommitStepError::Conflict(head)) => {
+                        at = head;
+                        verified_head = Some(head);
+                    }
+                    Err(CommitStepError::Crypto(err)) => return Err(err),
+                }
+                continue;
+            }
             if let Some(record) = existing {
                 if record.tenant_id != req.tenant_id || record.home_region != req.home_region {
                     return Err(CryptoError::InvalidInput(format!(
@@ -214,20 +233,17 @@ impl<B: Bulks> AnalyticsKeyManager<B> {
                         req.dataset_id
                     )));
                 }
-                if verified_head.is_some() {
-                    return Ok(record);
-                }
-                let changes = vec![(key.clone(), Some(record.encode_record()))];
-                match commit_with_retry(&self.bulks, changes, rev).await {
-                    Ok(_) => return Ok(record),
-                    Err(CommitStepError::Conflict(head)) => {
-                        at = head;
-                        verified_head = Some(head);
-                        continue;
-                    }
-                    Err(CommitStepError::Crypto(err)) => return Err(err),
-                }
+                ensure_tenant_not_revoked(
+                    &self.client,
+                    req.tenant_id,
+                    req.home_region,
+                    at.max(rev),
+                )
+                .await?;
+                return Ok(record);
             }
+            ensure_tenant_not_revoked(&self.client, req.tenant_id, req.home_region, at.max(rev))
+                .await?;
 
             let entry = match prepared.clone() {
                 Some(entry) => entry,
@@ -280,21 +296,34 @@ impl<B: Bulks> AnalyticsKeyManager<B> {
 
         for _ in 0..PLANS {
             let (existing, rev) = read_dataset_keys(&self.client, dataset_id, at).await?;
-            let Some(mut record) = existing else {
-                if verified_head.is_some() {
-                    return Err(CryptoError::NotFound(path));
-                }
-                match commit_with_retry(&self.bulks, vec![(key.clone(), None)], rev).await {
-                    Ok(_) => return Err(CryptoError::NotFound(path)),
+            if verified_head.is_none() {
+                let probe_changes = match &existing {
+                    Some(record) => vec![(key.clone(), Some(record.encode_record()))],
+                    None => vec![(key.clone(), None)],
+                };
+                match commit_with_retry(&self.bulks, probe_changes, rev).await {
+                    Ok(new_rev) => {
+                        at = new_rev;
+                        verified_head = Some(new_rev);
+                    }
                     Err(CommitStepError::Conflict(head)) => {
                         at = head;
                         verified_head = Some(head);
-                        continue;
                     }
                     Err(CommitStepError::Crypto(err)) => return Err(err),
                 }
+                continue;
+            }
+            let Some(mut record) = existing else {
+                return Err(CryptoError::NotFound(path));
             };
-            ensure_tenant_not_revoked(&self.client, &record.tenant_id, &record.home_region).await?;
+            ensure_tenant_not_revoked(
+                &self.client,
+                &record.tenant_id,
+                &record.home_region,
+                at.max(rev),
+            )
+            .await?;
             let provider =
                 resolve_region_provider(providers, dataset_id, &record.home_region, kek_ref)?;
             if let Some(ref entry) = prepared
@@ -355,39 +384,40 @@ impl<B: Bulks> AnalyticsKeyManager<B> {
 
         for _ in 0..PLANS {
             let (existing, rev) = read_dataset_keys(&self.client, dataset_id, at).await?;
-            let Some(mut record) = existing else {
-                if verified_head.is_some() {
-                    return Err(CryptoError::NotFound(path));
-                }
-                match commit_with_retry(&self.bulks, vec![(key.clone(), None)], rev).await {
-                    Ok(_) => return Err(CryptoError::NotFound(path)),
+            if verified_head.is_none() {
+                let probe_changes = match &existing {
+                    Some(record) => vec![(key.clone(), Some(record.encode_record()))],
+                    None => vec![(key.clone(), None)],
+                };
+                match commit_with_retry(&self.bulks, probe_changes, rev).await {
+                    Ok(new_rev) => {
+                        at = new_rev;
+                        verified_head = Some(new_rev);
+                    }
                     Err(CommitStepError::Conflict(head)) => {
                         at = head;
                         verified_head = Some(head);
-                        continue;
                     }
                     Err(CommitStepError::Crypto(err)) => return Err(err),
                 }
+                continue;
+            }
+            let Some(mut record) = existing else {
+                return Err(CryptoError::NotFound(path));
             };
             if region != record.home_region {
-                if verified_head.is_none() {
-                    let changes = vec![(key.clone(), Some(record.encode_record()))];
-                    match commit_with_retry(&self.bulks, changes, rev).await {
-                        Ok(_) => {}
-                        Err(CommitStepError::Conflict(head)) => {
-                            at = head;
-                            verified_head = Some(head);
-                            continue;
-                        }
-                        Err(CommitStepError::Crypto(err)) => return Err(err),
-                    }
-                }
                 return Err(CryptoError::RegionDenied {
                     worker: dataset_id.to_owned(),
                     region: region.to_owned(),
                 });
             }
-            ensure_tenant_not_revoked(&self.client, &record.tenant_id, &record.home_region).await?;
+            ensure_tenant_not_revoked(
+                &self.client,
+                &record.tenant_id,
+                &record.home_region,
+                at.max(rev),
+            )
+            .await?;
             for entry in &mut record.versions {
                 let current_kek = KekRef::new(entry.kek_ref.as_str())?;
                 let current_wrapped = WrappedDek::new(entry.wrapped_dek.clone())?;
@@ -437,6 +467,7 @@ pub struct AnalyticsKeyResolver {
     providers: Arc<RegionKeyProviders>,
     local_region: String,
     metrics: Option<Arc<CryptoMetrics>>,
+    min_revision: AtomicU64,
     observed_revoked: Mutex<BTreeSet<(String, String)>>,
 }
 
@@ -453,6 +484,7 @@ impl AnalyticsKeyResolver {
             providers,
             local_region: local_region.into(),
             metrics: None,
+            min_revision: AtomicU64::new(0),
             observed_revoked: Mutex::new(BTreeSet::new()),
         }
     }
@@ -471,6 +503,7 @@ impl AnalyticsKeyResolver {
             providers,
             local_region: local_region.into(),
             metrics: None,
+            min_revision: AtomicU64::new(0),
             observed_revoked: Mutex::new(BTreeSet::new()),
         }
     }
@@ -484,14 +517,21 @@ impl AnalyticsKeyResolver {
         &self.local_region
     }
 
+    /// Advances the monotonic revision floor observed by this resolver.
+    pub fn advance_min_revision(&self, rev: u64) {
+        self.min_revision.fetch_max(rev, Ordering::AcqRel);
+    }
+
     async fn read_keys(
         &self,
         dataset_id: &str,
         min_revision: u64,
     ) -> Result<Option<(AnalyticsDatasetKeys, u64)>, CryptoError> {
+        let floor = min_revision.max(self.min_revision.load(Ordering::Acquire));
         match &self.source {
             AnalyticsKeySource::Client(client) => {
-                let (record, rev) = read_dataset_keys(client, dataset_id, min_revision).await?;
+                let (record, rev) = read_dataset_keys(client, dataset_id, floor).await?;
+                self.min_revision.fetch_max(rev, Ordering::AcqRel);
                 Ok(record.map(|r| (r, rev)))
             }
             #[cfg(any(test, madsim, feature = "test-support"))]
@@ -506,12 +546,17 @@ impl AnalyticsKeyResolver {
                         "analytics key record mismatch at {path}"
                     )));
                 }
-                Ok(Some((record, min_revision)))
+                Ok(Some((record, floor)))
             }
         }
     }
 
-    async fn check_tenant_active(&self, tenant_id: &str, region: &str) -> Result<(), CryptoError> {
+    async fn check_tenant_active(
+        &self,
+        tenant_id: &str,
+        region: &str,
+        min_revision: u64,
+    ) -> Result<(), CryptoError> {
         if self
             .observed_revoked
             .lock()
@@ -524,9 +569,16 @@ impl AnalyticsKeyResolver {
                 region: region.to_owned(),
             });
         }
+        let floor = min_revision.max(self.min_revision.load(Ordering::Acquire));
         let result = match &self.source {
             AnalyticsKeySource::Client(client) => {
-                ensure_tenant_not_revoked(client, tenant_id, region).await
+                match ensure_tenant_not_revoked(client, tenant_id, region, floor).await {
+                    Ok(rev) => {
+                        self.min_revision.fetch_max(rev, Ordering::AcqRel);
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                }
             }
             #[cfg(any(test, madsim, feature = "test-support"))]
             AnalyticsKeySource::Memory { tenants, .. } => {
@@ -568,7 +620,7 @@ impl AnalyticsKeyResolver {
         min_revision: u64,
     ) -> Result<(KeyVersion, Arc<Dek>), CryptoError> {
         let path = dataset_key_path(dataset_id)?;
-        let (record, _) = self
+        let (record, rev) = self
             .read_keys(dataset_id, min_revision)
             .await?
             .ok_or_else(|| CryptoError::NotFound(path.clone()))?;
@@ -580,8 +632,11 @@ impl AnalyticsKeyResolver {
             });
         }
 
+        let tenant_floor = min_revision
+            .max(self.min_revision.load(Ordering::Acquire))
+            .max(rev);
         if let Err(err) = self
-            .check_tenant_active(&record.tenant_id, &self.local_region)
+            .check_tenant_active(&record.tenant_id, &self.local_region, tenant_floor)
             .await
         {
             self.cache
@@ -832,7 +887,8 @@ async fn ensure_tenant_not_revoked(
     client: &Client,
     tenant_id: &str,
     region: &str,
-) -> Result<(), CryptoError> {
+    min_revision: u64,
+) -> Result<u64, CryptoError> {
     let path = records::tenant_key_path(tenant_id, region)?;
     let mut attempt = 1;
     loop {
@@ -842,9 +898,18 @@ async fn ensure_tenant_not_revoked(
                 QUICKSILVER,
                 INFRASTRUCTURE_NAMESPACE,
                 path.as_bytes(),
-                0,
+                min_revision,
             ));
         match found.await.map_err(status_to_crypto) {
+            Ok(found) if found.revision < min_revision => {
+                let err = CryptoError::Unavailable(format!(
+                    "answered at revision {}, below {min_revision}",
+                    found.revision
+                ));
+                if attempt >= READ_ATTEMPTS {
+                    return Err(err);
+                }
+            }
             Ok(found) => {
                 if let Some(bytes) = found.value {
                     let record = TenantKeyRecord::decode_record(&bytes)?;
@@ -855,7 +920,7 @@ async fn ensure_tenant_not_revoked(
                         });
                     }
                 }
-                return Ok(());
+                return Ok(found.revision);
             }
             Err(CryptoError::Unavailable(_)) if attempt < READ_ATTEMPTS => {}
             Err(err) => return Err(err),
