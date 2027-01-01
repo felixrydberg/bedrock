@@ -63,10 +63,22 @@ pub fn object_path(
     ts_ns: i64,
     file_id: &str,
 ) -> Result<String, Status> {
+    let (dt, hr) = hour_partition(ts_ns);
+    partition_object_path(tenant_id, dataset_id, &dt, hr, file_id)
+}
+
+/// Returns the only object key the catalog accepts for `file_id` in partition `(dt, hr)`.
+pub fn partition_object_path(
+    tenant_id: &str,
+    dataset_id: &str,
+    dt: &str,
+    hr: u32,
+    file_id: &str,
+) -> Result<String, Status> {
     validate_path_segment("tenant_id", tenant_id)?;
     validate_path_segment("dataset_id", dataset_id)?;
+    validate_path_segment("dt", dt)?;
     validate_path_segment("file_id", file_id)?;
-    let (dt, hr) = hour_partition(ts_ns);
     Ok(format!(
         "{tenant_id}/{dataset_id}/dt={dt}/hr={hr:02}/{file_id}.parquet"
     ))

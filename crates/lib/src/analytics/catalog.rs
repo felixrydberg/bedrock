@@ -15,13 +15,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use axum::body::Bytes;
+use chrono::NaiveDate;
 use lru::LruCache;
 use prost::Message;
 use tonic::Status;
 
 use super::pb;
 use super::schema::{FileStats, TableKind};
-use super::validate_path_segment;
+use super::{partition_object_path, validate_path_segment};
 use crate::crypto::CryptoError;
 use crate::crypto::KeyVersion;
 use crate::crypto::aead;
@@ -717,19 +718,8 @@ impl S3Catalog {
                     if root.purging {
                         return Err(purging_error(tenant_id, dataset_id));
                     }
-                    let wm = root.watermarks.get(source_id).copied().unwrap_or(0);
-                    if end_seq <= wm {
-                        return Ok(CasDecision::Noop(RegisterOutcome::AlreadyRegistered {
-                            watermark: wm,
-                        }));
-                    }
-                    if start_seq > wm {
-                        return Ok(CasDecision::Noop(RegisterOutcome::Gap { watermark: wm }));
-                    }
-                    if start_seq < wm {
-                        return Ok(CasDecision::Noop(RegisterOutcome::Overlap {
-                            watermark: wm,
-                        }));
+                    if let Some(outcome) = sequence_outcome(&root, source_id, start_seq, end_seq) {
+                        return Ok(CasDecision::Noop(outcome));
                     }
                     root.watermarks.insert(source_id.to_owned(), end_seq);
                     Ok(CasDecision::Commit {
@@ -791,58 +781,13 @@ impl S3Catalog {
             });
         }
 
-        // Pre-check purging, watermark, and live manifest duplicates before writing child manifests.
-        let mut remaining = self.config.max_cas_retries.max(1);
-        let mut checked_manifests = BTreeSet::new();
-        loop {
-            let Some((initial_root, _)) = self.load_root(tenant_id, dataset_id).await? else {
-                break;
-            };
-            if initial_root.purging {
+        // A replayed or early flush is answered before writing child manifests.
+        if let Some((root, _)) = self.load_root(tenant_id, dataset_id).await? {
+            if root.purging {
                 return Err(purging_error(tenant_id, dataset_id));
             }
-            let initial_wm = initial_root.watermarks.get(source_id).copied().unwrap_or(0);
-            if end_seq <= initial_wm {
-                return Ok(RegisterOutcome::AlreadyRegistered {
-                    watermark: initial_wm,
-                });
-            }
-            if start_seq > initial_wm {
-                return Ok(RegisterOutcome::Gap {
-                    watermark: initial_wm,
-                });
-            }
-            if start_seq < initial_wm {
-                return Ok(RegisterOutcome::Overlap {
-                    watermark: initial_wm,
-                });
-            }
-            match self
-                .check_live_duplicates(
-                    tenant_id,
-                    dataset_id,
-                    &initial_root,
-                    &seen_ids,
-                    &seen_paths,
-                    &mut checked_manifests,
-                )
-                .await
-            {
-                Ok(()) => break,
-                Err(CatalogError::NotFound(_)) => {
-                    self.root_cache
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .pop(&(tenant_id.to_owned(), dataset_id.to_owned()));
-                    if remaining <= 1 {
-                        return Err(CatalogError::Conflict(format!(
-                            "exceeded {} CAS retries checking live manifests",
-                            self.config.max_cas_retries
-                        )));
-                    }
-                    remaining -= 1;
-                }
-                Err(err) => return Err(err),
+            if let Some(outcome) = sequence_outcome(&root, source_id, start_seq, end_seq) {
+                return Ok(outcome);
             }
         }
 
@@ -882,120 +827,55 @@ impl S3Catalog {
             new_manifests.push((manifest, key_version));
         }
 
-        enum RegisterCasStep {
-            Done(RegisterOutcome),
-            NeedCheck(pb::CatalogRoot),
-        }
-
-        while remaining > 0 {
-            let cas_res = self
-                .cas_update_root_with_budget(tenant_id, dataset_id, &mut remaining, |current| {
-                    let mut root = current.cloned().unwrap_or_else(empty_root);
-                    if root.purging {
-                        return Err(purging_error(tenant_id, dataset_id));
-                    }
-                    let wm = root.watermarks.get(source_id).copied().unwrap_or(0);
-                    // Rule 7 & 8: strictly sequential per source_id; repeated/old flushes are no-ops.
-                    if end_seq <= wm {
-                        return Ok(CasDecision::Noop(RegisterCasStep::Done(
-                            RegisterOutcome::AlreadyRegistered { watermark: wm },
-                        )));
-                    }
-                    if start_seq > wm {
-                        return Ok(CasDecision::Noop(RegisterCasStep::Done(
-                            RegisterOutcome::Gap { watermark: wm },
-                        )));
-                    }
-                    if start_seq < wm {
-                        return Ok(CasDecision::Noop(RegisterCasStep::Done(
-                            RegisterOutcome::Overlap { watermark: wm },
-                        )));
-                    }
-                    if root
-                        .manifests
-                        .iter()
-                        .any(|s| !checked_manifests.contains(&s.manifest_id))
-                    {
-                        return Ok(CasDecision::Noop(RegisterCasStep::NeedCheck(root)));
-                    }
-                    root.watermarks.insert(source_id.to_owned(), end_seq);
-                    root.manifests.extend(summaries.clone());
-                    Ok(CasDecision::Commit {
-                        new_root: root,
-                        output: RegisterCasStep::Done(RegisterOutcome::Registered {
-                            watermark: end_seq,
-                            manifest_ids: manifest_ids.clone(),
-                        }),
-                    })
+        let cas_res = self
+            .cas_update_root(tenant_id, dataset_id, |current| {
+                let mut root = current.cloned().unwrap_or_else(empty_root);
+                if root.purging {
+                    return Err(purging_error(tenant_id, dataset_id));
+                }
+                if let Some(outcome) = sequence_outcome(&root, source_id, start_seq, end_seq) {
+                    return Ok(CasDecision::Noop(outcome));
+                }
+                check_not_queued(&root, &seen_paths)?;
+                root.watermarks.insert(source_id.to_owned(), end_seq);
+                root.manifests.extend(summaries.clone());
+                Ok(CasDecision::Commit {
+                    new_root: root,
+                    output: RegisterOutcome::Registered {
+                        watermark: end_seq,
+                        manifest_ids: manifest_ids.clone(),
+                    },
                 })
-                .await;
+            })
+            .await;
 
-            match cas_res {
-                Ok((_, RegisterCasStep::Done(outcome))) => {
-                    if matches!(outcome, RegisterOutcome::Registered { .. }) {
-                        self.cache_manifests(tenant_id, dataset_id, new_manifests);
-                    } else {
-                        self.cleanup_unreferenced_orphans(tenant_id, dataset_id, &written_paths)
-                            .await;
-                    }
-                    return Ok(outcome);
-                }
-                Ok((_, RegisterCasStep::NeedCheck(root))) => {
-                    match self
-                        .check_live_duplicates(
-                            tenant_id,
-                            dataset_id,
-                            &root,
-                            &seen_ids,
-                            &seen_paths,
-                            &mut checked_manifests,
-                        )
-                        .await
-                    {
-                        Ok(()) => {}
-                        Err(CatalogError::NotFound(_)) => {
-                            // Root snapshot went stale (e.g. concurrent compaction/GC or purge);
-                            // reload on the next iteration using the shared retry budget.
-                            self.root_cache
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .pop(&(tenant_id.to_owned(), dataset_id.to_owned()));
-                        }
-                        Err(err) => {
-                            self.cleanup_unreferenced_orphans(
-                                tenant_id,
-                                dataset_id,
-                                &written_paths,
-                            )
-                            .await;
-                            return Err(err);
-                        }
-                    }
-                }
-                Err(CasError::ConflictExhausted) => {
+        match cas_res {
+            Ok((_, outcome)) => {
+                if matches!(outcome, RegisterOutcome::Registered { .. }) {
+                    self.cache_manifests(tenant_id, dataset_id, new_manifests);
+                } else {
                     self.cleanup_unreferenced_orphans(tenant_id, dataset_id, &written_paths)
                         .await;
-                    return Err(CatalogError::Conflict(format!(
-                        "exceeded {} CAS retries registering flush",
-                        self.config.max_cas_retries
-                    )));
                 }
-                Err(CasError::Fatal(err)) => {
-                    // Do not delete on ambiguous Unavailable: the put may have committed server-side.
-                    if !matches!(err, CatalogError::Unavailable(_)) {
-                        self.cleanup_unreferenced_orphans(tenant_id, dataset_id, &written_paths)
-                            .await;
-                    }
-                    return Err(err);
+                Ok(outcome)
+            }
+            Err(CasError::ConflictExhausted) => {
+                self.cleanup_unreferenced_orphans(tenant_id, dataset_id, &written_paths)
+                    .await;
+                Err(CatalogError::Conflict(format!(
+                    "exceeded {} CAS retries registering flush",
+                    self.config.max_cas_retries
+                )))
+            }
+            Err(CasError::Fatal(err)) => {
+                // Do not delete on ambiguous Unavailable: the put may have committed server-side.
+                if !matches!(err, CatalogError::Unavailable(_)) {
+                    self.cleanup_unreferenced_orphans(tenant_id, dataset_id, &written_paths)
+                        .await;
                 }
+                Err(err)
             }
         }
-        self.cleanup_unreferenced_orphans(tenant_id, dataset_id, &written_paths)
-            .await;
-        Err(CatalogError::Conflict(format!(
-            "exceeded {} CAS retries registering flush",
-            self.config.max_cas_retries
-        )))
     }
 
     /// Prunes manifests via `current.bin` summaries, then prunes files via `FileStats`.
@@ -1268,6 +1148,8 @@ impl S3Catalog {
             }
         }
 
+        let output_paths: Vec<String> =
+            req.output_files.iter().map(|f| f.s3_path.clone()).collect();
         for output in req.output_files {
             let table = TableKind::from_proto(output.table)?;
             validate_manifest_file_input(tenant_id, dataset_id, &output)?;
@@ -1372,6 +1254,7 @@ impl S3Catalog {
                 {
                     return Ok(CasDecision::Noop(false));
                 }
+                check_not_queued(&root, &output_paths)?;
                 let elapsed_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
                 let gc_after_ms = req
                     .now_ms
@@ -2100,26 +1983,13 @@ impl S3Catalog {
         &self,
         tenant_id: &str,
         dataset_id: &str,
-        mutator: impl FnMut(Option<&pb::CatalogRoot>) -> Result<CasDecision<T>, CatalogError>,
-    ) -> Result<(Option<pb::CatalogRoot>, T), CasError> {
-        let mut remaining = self.config.max_cas_retries.max(1);
-        self.cas_update_root_with_budget(tenant_id, dataset_id, &mut remaining, mutator)
-            .await
-    }
-
-    async fn cas_update_root_with_budget<T>(
-        &self,
-        tenant_id: &str,
-        dataset_id: &str,
-        attempts_left: &mut usize,
         mut mutator: impl FnMut(Option<&pb::CatalogRoot>) -> Result<CasDecision<T>, CatalogError>,
     ) -> Result<(Option<pb::CatalogRoot>, T), CasError> {
         let path =
             catalog_root_path(tenant_id, dataset_id).map_err(|s| CasError::Fatal(s.into()))?;
         let cache_key = (tenant_id.to_owned(), dataset_id.to_owned());
 
-        while *attempts_left > 0 {
-            *attempts_left -= 1;
+        for _ in 0..self.config.max_cas_retries.max(1) {
             let loaded = self
                 .load_root(tenant_id, dataset_id)
                 .await
@@ -2194,41 +2064,6 @@ impl S3Catalog {
             }
         }
         Err(CasError::ConflictExhausted)
-    }
-
-    async fn check_live_duplicates(
-        &self,
-        tenant_id: &str,
-        dataset_id: &str,
-        root: &pb::CatalogRoot,
-        incoming_ids: &BTreeSet<String>,
-        incoming_paths: &BTreeSet<String>,
-        checked_manifests: &mut BTreeSet<String>,
-    ) -> Result<(), CatalogError> {
-        for summary in &root.manifests {
-            if checked_manifests.contains(&summary.manifest_id) {
-                continue;
-            }
-            let manifest = self
-                .load_manifest_for_summary(tenant_id, dataset_id, summary)
-                .await?;
-            for file in &manifest.files {
-                if incoming_ids.contains(&file.file_id) {
-                    return Err(CatalogError::InvalidInput(format!(
-                        "duplicate file_id {} already exists in live manifest {}",
-                        file.file_id, summary.manifest_id
-                    )));
-                }
-                if incoming_paths.contains(&file.s3_path) {
-                    return Err(CatalogError::InvalidInput(format!(
-                        "duplicate s3_path {:?} already exists in live manifest {}",
-                        file.s3_path, summary.manifest_id
-                    )));
-                }
-            }
-            checked_manifests.insert(summary.manifest_id.clone());
-        }
-        Ok(())
     }
 
     async fn cleanup_unreferenced_orphans(
@@ -2362,8 +2197,12 @@ fn validate_manifest_file_input(
     dataset_id: &str,
     input: &pb::ManifestFileInput,
 ) -> Result<(), CatalogError> {
-    validate_path_segment("file_id", &input.file_id)?;
-    validate_data_path(tenant_id, dataset_id, &input.s3_path)?;
+    if partition_date(&input.dt).is_none() {
+        return Err(CatalogError::InvalidInput(format!(
+            "invalid date partition {:?}",
+            input.dt
+        )));
+    }
     if input.key_version == 0 {
         return Err(CatalogError::InvalidInput(
             "manifest file key_version must be >= 1".into(),
@@ -2373,6 +2212,19 @@ fn validate_manifest_file_input(
         return Err(CatalogError::InvalidInput(format!(
             "invalid hour partition {}",
             input.hr
+        )));
+    }
+    let path = partition_object_path(
+        tenant_id,
+        dataset_id,
+        &input.dt,
+        input.hr,
+        &input.file_id,
+    )?;
+    if input.s3_path != path {
+        return Err(CatalogError::InvalidInput(format!(
+            "s3_path {:?} must be {path:?}",
+            input.s3_path
         )));
     }
     if input.min_ts_ns > input.max_ts_ns {
@@ -2419,6 +2271,47 @@ fn validate_manifest_file_input(
         }
     }
     Ok(())
+}
+
+/// Parses a `YYYY-MM-DD` partition date, refusing any other spelling of it.
+fn partition_date(dt: &str) -> Option<NaiveDate> {
+    NaiveDate::parse_from_str(dt, "%Y-%m-%d")
+        .ok()
+        .filter(|date| date.format("%Y-%m-%d").to_string() == dt)
+}
+
+/// Refuses a path already waiting for deletion: GC would delete the new file's object.
+fn check_not_queued<'a>(
+    root: &pb::CatalogRoot,
+    paths: impl IntoIterator<Item = &'a String>,
+) -> Result<(), CatalogError> {
+    let queued: BTreeSet<&str> = root.gc_objects.iter().map(|g| g.s3_path.as_str()).collect();
+    match paths.into_iter().find(|p| queued.contains(p.as_str())) {
+        Some(path) => Err(CatalogError::InvalidInput(format!(
+            "s3_path {path:?} is queued for deletion"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// `None` when `(start_seq, end_seq]` is next for a source at watermark `wm`.
+fn sequence_outcome(
+    root: &pb::CatalogRoot,
+    source_id: &str,
+    start_seq: u64,
+    end_seq: u64,
+) -> Option<RegisterOutcome> {
+    let watermark = root.watermarks.get(source_id).copied().unwrap_or(0);
+    // Rule 7 & 8: strictly sequential per source_id; repeated/old flushes are no-ops.
+    if end_seq <= watermark {
+        Some(RegisterOutcome::AlreadyRegistered { watermark })
+    } else if start_seq > watermark {
+        Some(RegisterOutcome::Gap { watermark })
+    } else if start_seq < watermark {
+        Some(RegisterOutcome::Overlap { watermark })
+    } else {
+        None
+    }
 }
 
 fn summarize_manifest(manifest: &pb::CatalogManifest) -> Result<pb::ManifestSummary, CatalogError> {

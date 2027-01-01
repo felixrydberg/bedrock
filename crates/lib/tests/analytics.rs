@@ -2624,10 +2624,9 @@ mod s3_catalog_tests {
     }
 
     #[tokio::test]
-    async fn duplicate_s3_path_rejected_in_batch_live_and_race() {
-        let (tenant, ds_id, store, catalog, datasets, eu_provider, eu_kek, dek) =
+    async fn register_rejects_paths_that_are_not_the_files_own() {
+        let (tenant, ds_id, store, catalog, _, _, _, _) =
             setup_catalog(S3CatalogConfig::default()).await;
-        let _ = (datasets, eu_provider, eu_kek);
         let t0 = 1_767_000_000_000_000_000i64;
         let dc1 = source_id("eu", "eu-dc1", 0);
         let dc2 = source_id("eu", "eu-dc2", 0);
@@ -2714,196 +2713,6 @@ mod s3_catalog_tests {
             Err(CatalogError::InvalidInput(_))
         ));
 
-        // Concurrent race: another writer commits f-race's s3_path after dc2's pre-check but before dc2's root CAS.
-        let f_race = make_file(
-            &tenant,
-            &ds_id,
-            "file-race-b",
-            TableKind::Events,
-            t0 + 3000,
-            0,
-            100,
-            None,
-            None,
-            None,
-        );
-        let mut f_race_competing = f_race.clone();
-        f_race_competing.file_id = "file-race-a".into();
-        let competing_mid = bedrock_lib::uuidv7();
-        let competing_manifest = pb::CatalogManifest {
-            format_version: bedrock_lib::analytics::catalog::CATALOG_FORMAT_VERSION,
-            manifest_id: competing_mid.clone(),
-            table: TableKind::Events.to_proto() as i32,
-            tier: 0,
-            files: vec![pb::ManifestFile {
-                file_id: f_race_competing.file_id.clone(),
-                table: f_race_competing.table,
-                source_id: "eu:eu-dc3:0".into(),
-                start_seq: 0,
-                end_seq: 1,
-                dt: f_race_competing.dt.clone(),
-                hr: f_race_competing.hr,
-                s3_path: f_race_competing.s3_path.clone(),
-                tier: f_race_competing.tier,
-                key_version: 1,
-                row_count: 10,
-                byte_size: 100,
-                min_ts_ns: f_race_competing.min_ts_ns,
-                max_ts_ns: f_race_competing.max_ts_ns,
-                stats_json: f_race_competing.stats_json.clone(),
-                committed_at_min_ms: f_race_competing.committed_at_min_ms,
-                created_at_ms: f_race_competing.created_at_ms,
-            }],
-        };
-        let competing_m_path = catalog_manifest_path(&tenant, &ds_id, &competing_mid).unwrap();
-        let competing_m_ct = bedrock_lib::crypto::analytics::encrypt_catalog_object(
-            &dek,
-            &tenant,
-            &ds_id,
-            bedrock_lib::analytics::catalog::CATALOG_MANIFEST_KIND,
-            &competing_mid,
-            KeyVersion::first(),
-            &competing_manifest.encode_to_vec(),
-        )
-        .unwrap();
-        let root_path = catalog_root_path(&tenant, &ds_id).unwrap();
-        let competing_root_bytes = {
-            let ct = store.get_raw(&root_path).unwrap();
-            let (_, pt) = decrypt_catalog_object(
-                &dek,
-                &tenant,
-                &ds_id,
-                CATALOG_ROOT_KIND,
-                CATALOG_ROOT_OBJECT_ID,
-                &ct,
-            )
-            .unwrap();
-            let mut decoded = pb::CatalogRoot::decode(pt.as_slice()).unwrap();
-            decoded.watermarks.insert("eu:eu-dc3:0".into(), 1);
-            decoded.manifests.push(pb::ManifestSummary {
-                manifest_id: competing_mid.clone(),
-                table: TableKind::Events.to_proto() as i32,
-                tier: 0,
-                file_count: 1,
-                total_bytes: 100,
-                min_ts_ns: f_race_competing.min_ts_ns,
-                max_ts_ns: f_race_competing.max_ts_ns,
-                min_dt: f_race_competing.dt.clone(),
-                max_dt: f_race_competing.dt.clone(),
-            });
-            decoded.generation += 1;
-            bedrock_lib::crypto::analytics::encrypt_catalog_object(
-                &dek,
-                &tenant,
-                &ds_id,
-                CATALOG_ROOT_KIND,
-                CATALOG_ROOT_OBJECT_ID,
-                KeyVersion::first(),
-                &decoded.encode_to_vec(),
-            )
-            .unwrap()
-        };
-        use axum::body::Bytes;
-        use bedrock_lib::analytics::catalog::{CatalogGet, CatalogPutMode};
-
-        type InjectedWrite = (String, Vec<u8>, Vec<u8>);
-
-        struct RaceInjectStore {
-            inner: Arc<MemoryCatalogStore>,
-            root_path: String,
-            inject: Mutex<Option<InjectedWrite>>,
-        }
-
-        #[async_trait::async_trait]
-        impl CatalogObjectStore for RaceInjectStore {
-            async fn put_if(
-                &self,
-                path: &str,
-                body: Bytes,
-                mode: CatalogPutMode,
-            ) -> Result<String, CatalogError> {
-                if path == self.root_path
-                    && let Some((m_path, m_ct, root_ct)) = self.inject.lock().unwrap().take()
-                {
-                    self.inner.put_raw(m_path, m_ct);
-                    self.inner.put_raw(path, root_ct);
-                }
-                self.inner.put_if(path, body, mode).await
-            }
-
-            async fn get_if_none_match(
-                &self,
-                path: &str,
-                if_none_match: Option<&str>,
-            ) -> Result<CatalogGet, CatalogError> {
-                self.inner.get_if_none_match(path, if_none_match).await
-            }
-
-            async fn delete(&self, path: &str) -> Result<(), CatalogError> {
-                self.inner.delete(path).await
-            }
-
-            async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, CatalogError> {
-                self.inner.list_prefix(prefix).await
-            }
-        }
-
-        let race_store = Arc::new(RaceInjectStore {
-            inner: store.clone(),
-            root_path: root_path.clone(),
-            inject: Mutex::new(Some((
-                competing_m_path,
-                competing_m_ct,
-                competing_root_bytes,
-            ))),
-        });
-        let eu_provider_r = Arc::new(SimKeyProvider::new("sim-eu"));
-        let eu_kek_r = KekRef::new("sim://eu/transit/kek").unwrap();
-        let w_r = eu_provider_r.wrap(&eu_kek_r, &dek).await.unwrap();
-        let ds_r = Arc::new(Mutex::new(BTreeMap::from([(
-            ds_id.clone(),
-            AnalyticsDatasetKeys {
-                format_version: KEY_VERSION,
-                tenant_id: tenant.clone(),
-                dataset_id: ds_id.clone(),
-                home_region: "eu".into(),
-                active_version: 1,
-                versions: vec![AnalyticsKeyVersion {
-                    key_version: 1,
-                    wrapped_dek: w_r.into_bytes(),
-                    kek_ref: eu_kek_r.as_str().into(),
-                    created_at_ms: 1,
-                }],
-                updated_at_ms: 1,
-            },
-        )])));
-        let race_resolver = Arc::new(AnalyticsKeyResolver::in_memory(
-            Arc::new(DekCache::new(DekCacheConfig::default())),
-            Arc::new(RegionKeyProviders::new().with_region("eu", eu_provider_r)),
-            "eu",
-            ds_r,
-            Arc::new(Mutex::new(BTreeMap::new())),
-        ));
-        let race_catalog = S3Catalog::new(race_store, race_resolver, S3CatalogConfig::default());
-        assert!(matches!(
-            race_catalog
-                .register_file(&tenant, &ds_id, &dc2, 0, 1, vec![f_race])
-                .await,
-            Err(CatalogError::InvalidInput(_))
-        ));
-        assert_eq!(
-            catalog.get_watermark(&tenant, &ds_id, &dc2).await.unwrap(),
-            0
-        );
-        // Only the 2 committed manifests (f1 and competing_mid) should remain.
-        assert_eq!(
-            store
-                .list_prefix(&format!("{tenant}/{ds_id}/_catalog/manifests/"))
-                .await
-                .unwrap()
-                .len(),
-            2
-        );
     }
 
     #[tokio::test]
@@ -3395,6 +3204,100 @@ mod s3_catalog_tests {
                 .unwrap()
                 .purging
         );
+    }
+    async fn register_one(
+        catalog: &S3Catalog,
+        tenant: &str,
+        ds_id: &str,
+        seq: u64,
+        file: pb::ManifestFileInput,
+    ) -> Result<RegisterOutcome, CatalogError> {
+        let dc1 = source_id("eu", "eu-dc1", 0);
+        catalog
+            .register_file(tenant, ds_id, &dc1, seq, seq + 1, vec![file])
+            .await
+    }
+
+    fn event_file(tenant: &str, ds_id: &str, id: &str, ts_ns: i64, tier: u32) -> pb::ManifestFileInput {
+        make_file(
+            tenant,
+            ds_id,
+            id,
+            TableKind::Events,
+            ts_ns,
+            tier,
+            100,
+            None,
+            None,
+            None,
+        )
+    }
+
+    fn manifest_ids(outcome: RegisterOutcome) -> Vec<String> {
+        match outcome {
+            RegisterOutcome::Registered { manifest_ids, .. } => manifest_ids,
+            other => panic!("expected Registered, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn register_reads_no_live_manifest() {
+        let (tenant, ds_id, store, catalog, _, _, _, _) = setup_catalog(S3CatalogConfig {
+            manifest_cache_capacity: 1,
+            ..S3CatalogConfig::default()
+        })
+        .await;
+        let t0 = 1_767_000_000_000_000_000i64;
+        let first = manifest_ids(
+            register_one(&catalog, &tenant, &ds_id, 0, event_file(&tenant, &ds_id, "f0", t0, 0))
+                .await
+                .unwrap(),
+        );
+        // An unreadable live manifest does not stop later flushes, which read only the root.
+        store.put_raw(
+            catalog_manifest_path(&tenant, &ds_id, &first[0]).unwrap(),
+            vec![9u8; 64],
+        );
+        let before = store.get_count();
+        manifest_ids(
+            register_one(&catalog, &tenant, &ds_id, 1, event_file(&tenant, &ds_id, "f1", t0, 0))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(store.get_count() - before, 2);
+    }
+
+    #[tokio::test]
+    async fn register_rejects_a_path_queued_for_deletion() {
+        let (tenant, ds_id, _, catalog, _, _, _, _) =
+            setup_catalog(S3CatalogConfig::default()).await;
+        let t0 = 1_767_000_000_000_000_000i64;
+        let old = event_file(&tenant, &ds_id, "f0", t0, 0);
+        let input = manifest_ids(
+            register_one(&catalog, &tenant, &ds_id, 0, old.clone())
+                .await
+                .unwrap(),
+        );
+        assert!(
+            catalog
+                .commit_compaction(
+                    &tenant,
+                    &ds_id,
+                    CommitCompactionRequest {
+                        input_manifest_ids: input,
+                        replaced_file_ids: vec!["f0".into()],
+                        output_files: vec![event_file(&tenant, &ds_id, "c", t0, 1)],
+                        now_ms: 1,
+                        grace_ms: 60_000,
+                    },
+                )
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            register_one(&catalog, &tenant, &ds_id, 1, old).await,
+            Err(CatalogError::InvalidInput(_))
+        ));
     }
 }
 
