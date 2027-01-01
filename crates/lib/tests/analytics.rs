@@ -1834,15 +1834,15 @@ mod s3_catalog_tests {
             7
         );
 
-        // purge_dataset deletes every object under {tenant}/{ds_id}/ and evicts caches.
+        // purge_dataset leaves only the tombstone under {tenant}/{ds_id}/ and evicts caches.
         let deleted = catalog.purge_dataset(&tenant, &ds_id).await.unwrap();
-        assert!(deleted >= 2);
-        assert!(
+        assert!(deleted >= 1);
+        assert_eq!(
             store
                 .list_prefix(&format!("{tenant}/{ds_id}/"))
                 .await
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            vec![catalog_root_path(&tenant, &ds_id).unwrap()]
         );
         assert_eq!(catalog.root_cache_len(), 0);
         assert_eq!(catalog.manifest_cache_len(), 0);
@@ -2717,7 +2717,7 @@ mod s3_catalog_tests {
 
     #[tokio::test]
     async fn mark_purging_fences_all_mutations_and_purge_leaves_empty_prefix() {
-        let (tenant, ds_id, store, catalog, datasets, eu_provider, eu_kek, _) =
+        let (tenant, ds_id, store, catalog, _, _, _, _) =
             setup_catalog(S3CatalogConfig::default()).await;
         let t0 = 1_767_000_000_000_000_000i64;
         let dc1 = source_id("eu", "eu-dc1", 0);
@@ -2769,17 +2769,13 @@ mod s3_catalog_tests {
             panic!();
         };
 
-        // mark_purging sets tombstone flag and is idempotent.
+        // mark_purging writes the tombstone and is idempotent.
         catalog.mark_purging(&tenant, &ds_id).await.unwrap();
         catalog.mark_purging(&tenant, &ds_id).await.unwrap();
-        assert!(
-            catalog
-                .read_root(&tenant, &ds_id)
-                .await
-                .unwrap()
-                .unwrap()
-                .purging
-        );
+        assert!(matches!(
+            catalog.read_root(&tenant, &ds_id).await,
+            Err(CatalogError::Purging(_))
+        ));
 
         let f3 = make_file(
             &tenant,
@@ -2844,52 +2840,22 @@ mod s3_catalog_tests {
             Err(CatalogError::Purging(_))
         ));
 
+        let root_path = catalog_root_path(&tenant, &ds_id).unwrap();
         let deleted = catalog.purge_dataset(&tenant, &ds_id).await.unwrap();
-        assert!(deleted >= 5); // f1, f2, m1, m2, current.bin
-        assert!(
+        assert!(deleted >= 4); // f1, f2, m1, m2
+        assert_eq!(
             store
                 .list_prefix(&format!("{tenant}/{ds_id}/"))
                 .await
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            vec![root_path]
         );
+        assert_eq!(catalog.purge_dataset(&tenant, &ds_id).await.unwrap(), 0);
 
-        // Purging an absent dataset creates a tombstone, then deletes it cleanly, leaving zero objects.
+        // Purging an absent dataset leaves only the tombstone.
         let empty_ds = ActorId::unique(&test_regions(), "eu").unwrap().to_string();
-        let empty_wrapped = eu_provider.wrap(&eu_kek, &Dek::generate()).await.unwrap();
-        datasets.lock().unwrap().insert(
-            empty_ds.clone(),
-            AnalyticsDatasetKeys {
-                format_version: KEY_VERSION,
-                tenant_id: tenant.clone(),
-                dataset_id: empty_ds.clone(),
-                home_region: "eu".into(),
-                active_version: 1,
-                versions: vec![AnalyticsKeyVersion {
-                    key_version: 1,
-                    wrapped_dek: empty_wrapped.into_bytes(),
-                    kek_ref: eu_kek.as_str().into(),
-                    created_at_ms: 1,
-                }],
-                updated_at_ms: 1,
-            },
-        );
-        assert!(
-            catalog
-                .read_root(&tenant, &empty_ds)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        let empty_deleted = catalog.purge_dataset(&tenant, &empty_ds).await.unwrap();
-        assert_eq!(empty_deleted, 1);
-        assert!(
-            store
-                .list_prefix(&format!("{tenant}/{empty_ds}/"))
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(catalog.purge_dataset(&tenant, &empty_ds).await.unwrap(), 0);
+        assert!(store.contains(&catalog_root_path(&tenant, &empty_ds).unwrap()));
     }
 
     #[tokio::test]
@@ -3196,14 +3162,10 @@ mod s3_catalog_tests {
             mem.contains(&root_path),
             "current.bin tombstone must be preserved while prefix stays non-empty"
         );
-        assert!(
-            catalog
-                .read_root(&tenant, &ds_id)
-                .await
-                .unwrap()
-                .unwrap()
-                .purging
-        );
+        assert!(matches!(
+            catalog.read_root(&tenant, &ds_id).await,
+            Err(CatalogError::Purging(_))
+        ));
     }
     async fn register_one(
         catalog: &S3Catalog,
@@ -3298,6 +3260,119 @@ mod s3_catalog_tests {
             register_one(&catalog, &tenant, &ds_id, 1, old).await,
             Err(CatalogError::InvalidInput(_))
         ));
+    }
+    /// Holds the next child manifest PUT until released.
+    struct HeldManifestStore {
+        inner: Arc<MemoryCatalogStore>,
+        hold: std::sync::atomic::AtomicBool,
+        reached: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl CatalogObjectStore for HeldManifestStore {
+        async fn put_if(
+            &self,
+            path: &str,
+            body: axum::body::Bytes,
+            mode: bedrock_lib::analytics::CatalogPutMode,
+        ) -> Result<String, CatalogError> {
+            if path.contains("/manifests/")
+                && self.hold.swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.reached.notify_one();
+                self.release.notified().await;
+            }
+            self.inner.put_if(path, body, mode).await
+        }
+
+        async fn get_if_none_match(
+            &self,
+            path: &str,
+            if_none_match: Option<&str>,
+        ) -> Result<bedrock_lib::analytics::CatalogGet, CatalogError> {
+            self.inner.get_if_none_match(path, if_none_match).await
+        }
+
+        async fn delete(&self, path: &str) -> Result<(), CatalogError> {
+            self.inner.delete(path).await
+        }
+
+        async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, CatalogError> {
+            self.inner.list_prefix(prefix).await
+        }
+    }
+
+    #[tokio::test]
+    async fn first_flush_in_flight_cannot_recreate_a_purged_dataset() {
+        let (tenant, ds_id, mem, _, datasets, eu_provider, _, _) =
+            setup_catalog(S3CatalogConfig::default()).await;
+        let store = Arc::new(HeldManifestStore {
+            inner: mem.clone(),
+            hold: true.into(),
+            reached: Default::default(),
+            release: Default::default(),
+        });
+        let resolver = Arc::new(AnalyticsKeyResolver::in_memory(
+            Arc::new(DekCache::new(DekCacheConfig::default())),
+            Arc::new(RegionKeyProviders::new().with_region("eu", eu_provider)),
+            "eu",
+            datasets,
+            Arc::new(Mutex::new(BTreeMap::new())),
+        ));
+        let catalog = Arc::new(S3Catalog::new(
+            store.clone(),
+            resolver,
+            S3CatalogConfig::default(),
+        ));
+        let file = event_file(&tenant, &ds_id, "f1", 1_767_000_000_000_000_000, 0);
+        let flush = tokio::spawn({
+            let (catalog, tenant, ds_id) = (catalog.clone(), tenant.clone(), ds_id.clone());
+            async move { register_one(&catalog, &tenant, &ds_id, 0, file).await }
+        });
+        store.reached.notified().await;
+        catalog.purge_dataset(&tenant, &ds_id).await.unwrap();
+        store.release.notify_one();
+
+        assert!(matches!(
+            flush.await.unwrap(),
+            Err(CatalogError::Purging(_))
+        ));
+        assert_eq!(
+            mem.list_prefix(&format!("{tenant}/{ds_id}/"))
+                .await
+                .unwrap(),
+            vec![catalog_root_path(&tenant, &ds_id).unwrap()]
+        );
+    }
+
+    #[tokio::test]
+    async fn purge_needs_no_dataset_key() {
+        for damage in ["key removed", "corrupt root"] {
+            let (tenant, ds_id, store, catalog, datasets, _, _, _) =
+                setup_catalog(S3CatalogConfig::default()).await;
+            let file = event_file(&tenant, &ds_id, "f1", 1_767_000_000_000_000_000, 0);
+            store.put_raw(&file.s3_path, vec![1u8; 4]);
+            register_one(&catalog, &tenant, &ds_id, 0, file)
+                .await
+                .unwrap();
+            let root_path = catalog_root_path(&tenant, &ds_id).unwrap();
+            match damage {
+                "key removed" => datasets.lock().unwrap().clear(),
+                _ => {
+                    store.put_raw(&root_path, vec![9u8; 64]);
+                }
+            }
+            assert_eq!(catalog.purge_dataset(&tenant, &ds_id).await.unwrap(), 2);
+            assert_eq!(
+                store
+                    .list_prefix(&format!("{tenant}/{ds_id}/"))
+                    .await
+                    .unwrap(),
+                vec![root_path],
+                "{damage}"
+            );
+        }
     }
 }
 

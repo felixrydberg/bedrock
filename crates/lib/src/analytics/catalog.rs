@@ -6,7 +6,8 @@
 //! - Parquet data: `{tenant_id}/{dataset_id}/dt=YYYY-MM-DD/hr=HH/{file_id}.parquet`
 //!
 //! Every catalog object is encrypted with [`encrypt_catalog_object`] (E-05) and carries no
-//! plaintext metadata on S3.
+//! plaintext metadata on S3. The one exception is a purged dataset's `current.bin`, a fixed
+//! tombstone holding no customer data.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -39,6 +40,8 @@ pub const CATALOG_ROOT_KIND: &str = "root";
 pub const CATALOG_MANIFEST_KIND: &str = "manifest";
 /// Fixed AAD `object_id` for the dataset root manifest.
 pub const CATALOG_ROOT_OBJECT_ID: &str = "current";
+/// Body of a purged dataset's `current.bin`. Unencrypted, so purging needs no dataset key.
+const PURGE_TOMBSTONE: &[u8] = b"bedrock-analytics-purged";
 
 /// Errors returned by [`CatalogObjectStore`] and [`S3Catalog`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -715,9 +718,6 @@ impl S3Catalog {
             let cas_res = self
                 .cas_update_root(tenant_id, dataset_id, |current| {
                     let mut root = current.cloned().unwrap_or_else(empty_root);
-                    if root.purging {
-                        return Err(purging_error(tenant_id, dataset_id));
-                    }
                     if let Some(outcome) = sequence_outcome(&root, source_id, start_seq, end_seq) {
                         return Ok(CasDecision::Noop(outcome));
                     }
@@ -783,9 +783,6 @@ impl S3Catalog {
 
         // A replayed or early flush is answered before writing child manifests.
         if let Some((root, _)) = self.load_root(tenant_id, dataset_id).await? {
-            if root.purging {
-                return Err(purging_error(tenant_id, dataset_id));
-            }
             if let Some(outcome) = sequence_outcome(&root, source_id, start_seq, end_seq) {
                 return Ok(outcome);
             }
@@ -830,9 +827,6 @@ impl S3Catalog {
         let cas_res = self
             .cas_update_root(tenant_id, dataset_id, |current| {
                 let mut root = current.cloned().unwrap_or_else(empty_root);
-                if root.purging {
-                    return Err(purging_error(tenant_id, dataset_id));
-                }
                 if let Some(outcome) = sequence_outcome(&root, source_id, start_seq, end_seq) {
                     return Ok(CasDecision::Noop(outcome));
                 }
@@ -1071,9 +1065,6 @@ impl S3Catalog {
         let Some((initial_root, _)) = self.load_root(tenant_id, dataset_id).await? else {
             return Ok(false);
         };
-        if initial_root.purging {
-            return Err(purging_error(tenant_id, dataset_id));
-        }
         let active_summaries: BTreeMap<&str, &pb::ManifestSummary> = initial_root
             .manifests
             .iter()
@@ -1239,9 +1230,6 @@ impl S3Catalog {
                 let Some(mut root) = current.cloned() else {
                     return Ok(CasDecision::Noop(false));
                 };
-                if root.purging {
-                    return Err(purging_error(tenant_id, dataset_id));
-                }
                 // Rule 11: verify every replaced manifest_id is still live in current.bin.
                 let present: BTreeSet<&str> = root
                     .manifests
@@ -1348,9 +1336,6 @@ impl S3Catalog {
         let Some((initial_root, _)) = self.load_root(tenant_id, dataset_id).await? else {
             return Ok(None);
         };
-        if initial_root.purging {
-            return Err(purging_error(tenant_id, dataset_id));
-        }
         let active_summaries: BTreeMap<&str, &pb::ManifestSummary> = initial_root
             .manifests
             .iter()
@@ -1415,9 +1400,6 @@ impl S3Catalog {
                 let Some(mut root) = current.cloned() else {
                     return Ok(CasDecision::Noop(None));
                 };
-                if root.purging {
-                    return Err(purging_error(tenant_id, dataset_id));
-                }
                 // Rule 11: verify every source manifest is still live.
                 let present: BTreeSet<&str> = root
                     .manifests
@@ -1497,9 +1479,6 @@ impl S3Catalog {
                 let Some(mut root) = current.cloned() else {
                     return Ok(CasDecision::Noop(Vec::new()));
                 };
-                if root.purging {
-                    return Err(purging_error(tenant_id, dataset_id));
-                }
                 let mut expired = Vec::new();
                 let mut kept = Vec::with_capacity(root.manifests.len());
                 for summary in root.manifests {
@@ -1556,9 +1535,6 @@ impl S3Catalog {
         let Some((root, _)) = self.load_root(tenant_id, dataset_id).await? else {
             return Ok(GcReport::default());
         };
-        if root.purging {
-            return Err(purging_error(tenant_id, dataset_id));
-        }
         let due: Vec<pb::PendingGc> = root
             .gc_objects
             .into_iter()
@@ -1621,9 +1597,6 @@ impl S3Catalog {
                 let Some(mut root) = current.cloned() else {
                     return Ok(CasDecision::Noop(0u64));
                 };
-                if root.purging {
-                    return Err(purging_error(tenant_id, dataset_id));
-                }
                 let before = root.gc_objects.len();
                 root.gc_objects.retain(|item| {
                     !completed.contains(&(
@@ -1656,46 +1629,40 @@ impl S3Catalog {
         }
     }
 
-    /// Atomically fences a dataset against further mutations by setting `CatalogRoot.purging = true`.
-    ///
-    /// Creates a tombstone root if absent, updates via ETag CAS if present, and is idempotent when
-    /// already marked purging.
+    /// Replaces `current.bin` with the purge tombstone, after which every read and mutation of the
+    /// dataset returns [`CatalogError::Purging`]. Resolves no key and decrypts nothing, so it works
+    /// for a revoked or missing key and a corrupt root. Idempotent.
     pub async fn mark_purging(
         &self,
         tenant_id: &str,
         dataset_id: &str,
     ) -> Result<(), CatalogError> {
-        validate_path_segment("tenant_id", tenant_id)?;
-        validate_path_segment("dataset_id", dataset_id)?;
-        let cas_res = self
-            .cas_update_root(tenant_id, dataset_id, |current| {
-                if current.is_some_and(|r| r.purging) {
-                    return Ok(CasDecision::Noop(()));
-                }
-                let mut root = current.cloned().unwrap_or_else(empty_root);
-                root.purging = true;
-                Ok(CasDecision::Commit {
-                    new_root: root,
-                    output: (),
-                })
-            })
-            .await;
-        match cas_res {
-            Ok(_) => Ok(()),
-            Err(CasError::ConflictExhausted) => Err(CatalogError::Conflict(format!(
-                "exceeded {} CAS retries marking dataset purging",
-                self.config.max_cas_retries
-            ))),
-            Err(CasError::Fatal(err)) => Err(err),
+        let path = catalog_root_path(tenant_id, dataset_id)?;
+        for _ in 0..self.config.max_cas_retries.max(1) {
+            let mode = match self.store.get_if_none_match(&path, None).await? {
+                CatalogGet::Found { bytes, .. } if bytes == PURGE_TOMBSTONE => return Ok(()),
+                CatalogGet::Found { etag, .. } => CatalogPutMode::Update(etag),
+                _ => CatalogPutMode::Create,
+            };
+            let tombstone = Bytes::from_static(PURGE_TOMBSTONE);
+            match self.store.put_if(&path, tombstone, mode).await {
+                Ok(_) => return Ok(()),
+                Err(CatalogError::Conflict(_)) => {}
+                Err(err) => return Err(err),
+            }
         }
+        Err(CatalogError::Conflict(format!(
+            "exceeded {} CAS retries marking dataset purging",
+            self.config.max_cas_retries
+        )))
     }
 
-    /// Fences the dataset, deletes every object under `{tenant_id}/{dataset_id}/`, and clears caches.
+    /// Fences the dataset, deletes every other object under `{tenant_id}/{dataset_id}/`, and clears
+    /// caches. Returns the number of objects deleted.
     ///
-    /// Callers must quiesce or drain writers (or revoke dataset keys) before calling `purge_dataset`
-    /// so the prefix settles. The final `current.bin` tombstone is deleted only after a listing
-    /// pass observes no remaining non-root objects; otherwise it is preserved and
-    /// [`CatalogError::Unavailable`] is returned so the caller can retry.
+    /// The tombstone stays for good, so a flush still in flight cannot recreate the dataset: its
+    /// commit fails and it deletes its own child manifests. Returns
+    /// [`CatalogError::Unavailable`] while new objects keep arriving, so the caller can retry.
     pub async fn purge_dataset(
         &self,
         tenant_id: &str,
@@ -1704,41 +1671,24 @@ impl S3Catalog {
         let prefix = dataset_prefix(tenant_id, dataset_id)?;
         let root_path = catalog_root_path(tenant_id, dataset_id)?;
         self.mark_purging(tenant_id, dataset_id).await?;
+        self.evict_dataset(tenant_id, dataset_id);
 
         let mut deleted = 0u64;
-        let mut saw_root = false;
-        let mut empty_confirmed = false;
-        // Loop up to 4 passes to remove objects that were in-flight before `mark_purging` landed.
+        // Bounded passes remove objects that were in flight when the tombstone landed.
         for _ in 0..4 {
-            let keys = self.store.list_prefix(&prefix).await?;
-            let mut non_root_found = false;
-            // Delete data and child manifests before `current.bin`.
+            let mut keys = self.store.list_prefix(&prefix).await?;
+            keys.retain(|key| *key != root_path);
+            if keys.is_empty() {
+                return Ok(deleted);
+            }
             for key in keys {
-                if key == root_path {
-                    saw_root = true;
-                    continue;
-                }
-                non_root_found = true;
                 self.store.delete(&key).await?;
                 deleted += 1;
             }
-            if !non_root_found {
-                empty_confirmed = true;
-                break;
-            }
         }
-        if !empty_confirmed {
-            return Err(CatalogError::Unavailable(
-                "dataset prefix still receiving objects during purge; retry after writers drain"
-                    .into(),
-            ));
-        }
-        if saw_root {
-            self.store.delete(&root_path).await?;
-            deleted += 1;
-        }
-        self.evict_dataset(tenant_id, dataset_id);
-        Ok(deleted)
+        Err(CatalogError::Unavailable(
+            "dataset prefix still receiving objects during purge; retry after writers drain".into(),
+        ))
     }
 
     async fn check_key_active(
@@ -1806,6 +1756,10 @@ impl S3Catalog {
                     .unwrap_or_else(PoisonError::into_inner)
                     .pop(&cache_key);
                 Ok(None)
+            }
+            CatalogGet::Found { bytes, .. } if bytes == PURGE_TOMBSTONE => {
+                self.evict_dataset(tenant_id, dataset_id);
+                Err(purging_error(tenant_id, dataset_id))
             }
             CatalogGet::Found { bytes, etag } => {
                 let (root, key_version) = self.decrypt_root(tenant_id, dataset_id, &bytes).await?;
@@ -2082,6 +2036,8 @@ impl S3Catalog {
             .pop(&cache_key);
         let loaded = match self.load_root(tenant_id, dataset_id).await {
             Ok(loaded) => loaded,
+            // A purged dataset references nothing.
+            Err(CatalogError::Purging(_)) => None,
             Err(err) => {
                 tracing::warn!(
                     tenant_id,
@@ -2188,7 +2144,6 @@ fn empty_root() -> pb::CatalogRoot {
         manifests: Vec::new(),
         gc_objects: Vec::new(),
         updated_at_ms: 0,
-        purging: false,
     }
 }
 

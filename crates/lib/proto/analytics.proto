@@ -322,7 +322,6 @@ message CatalogRoot {
   repeated ManifestSummary manifests = 4;
   repeated PendingGc gc_objects = 5;
   uint64 updated_at_ms = 6;
-  bool purging = 7;
 }
 
 message CatalogManifest {
