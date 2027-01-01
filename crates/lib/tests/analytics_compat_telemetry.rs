@@ -15,12 +15,13 @@ use bedrock_lib::analytics::compat::{
 };
 use bedrock_lib::analytics::dataset::system_dataset_id;
 use bedrock_lib::analytics::telemetry::{
-    MAX_QUEUE_CAPACITY, MemoryTelemetryTransport, TelemetryConfig, TelemetrySink,
-    TelemetryTransport, system_dataset_id_for_region,
+    DEFAULT_MAX_MESSAGE_BYTES, MAX_QUEUE_CAPACITY, MemoryTelemetryTransport, TelemetryConfig,
+    TelemetrySink, TelemetryTransport, system_dataset_id_for_region,
 };
 use bedrock_lib::analytics::{
-    AnalyticsMetrics, EventRow, LogRow, MetricRow, RowBatch, SpanRow, TableKind,
+    AnalyticsMetrics, EventRow, LogRow, MetricRow, RowBatch, SpanRow, TableKind, pb as analytics_pb,
 };
+use prost::Message as _;
 use tokio::sync::Notify;
 use tonic::{Code, Status};
 
@@ -423,6 +424,96 @@ async fn telemetry_sink_drops_non_blocking_handles_errors_and_times_out_hung_sen
     assert!(rendered.contains("outcome=\"send_error\""));
 }
 
+#[tokio::test]
+async fn telemetry_sink_splits_oversized_batches_and_drops_single_oversized_row() {
+    let admin = Admin::new();
+    let metrics = AnalyticsMetrics::register(&admin, "eu-c1", "eu-dc1");
+    let transport = Arc::new(MemoryTelemetryTransport::new());
+
+    let (sink, handle) = TelemetrySink::start(
+        TelemetryConfig {
+            region: "eu".into(),
+            service_name: "gateway".into(),
+            max_batch_rows: 100,
+            max_queue_batches: 4,
+            flush_interval: Duration::from_secs(60),
+            ..Default::default()
+        },
+        "eu_sys",
+        transport.clone(),
+        metrics.clone(),
+    );
+
+    // 6 rows x 1 MiB = 6 MiB > 4 MiB gRPC limit -> split into multiple valid sub-batches.
+    let chunk = "x".repeat(1024 * 1024);
+    for i in 0..6 {
+        assert!(sink.emit_log(log_row("", &format!("{i}-{chunk}"))));
+    }
+    handle.shutdown().await;
+
+    let batches = transport.take_all();
+    assert!(
+        batches.len() >= 2,
+        "expected oversized batch to split, got {}",
+        batches.len()
+    );
+    let mut seen_prefixes = Vec::new();
+    for (ds_id, batch) in batches {
+        let encoded = analytics_pb::IngestRequest {
+            dataset_id: ds_id,
+            table: batch.table().to_proto() as i32,
+            rows: Some(batch.to_proto()),
+            min_revision: 0,
+        }
+        .encoded_len();
+        assert!(
+            encoded + 5 <= DEFAULT_MAX_MESSAGE_BYTES,
+            "encoded batch ({encoded} bytes + 5 frame) exceeds {DEFAULT_MAX_MESSAGE_BYTES}"
+        );
+        let RowBatch::Logs(rows) = batch else {
+            panic!("expected logs batch");
+        };
+        for row in rows {
+            seen_prefixes.push(row.body[..2].to_owned());
+        }
+    }
+    assert_eq!(seen_prefixes, vec!["0-", "1-", "2-", "3-", "4-", "5-"]);
+
+    // Single row exceeding DEFAULT_MAX_MESSAGE_BYTES is dropped alone without losing neighbors.
+    let (sink2, handle2) = TelemetrySink::start(
+        TelemetryConfig {
+            region: "eu".into(),
+            service_name: "gateway".into(),
+            max_batch_rows: 100,
+            max_queue_batches: 4,
+            flush_interval: Duration::from_secs(60),
+            ..Default::default()
+        },
+        "eu_sys",
+        transport.clone(),
+        metrics,
+    );
+    assert!(sink2.emit_log(log_row("", "before")));
+    assert!(sink2.emit_log(log_row("", &"z".repeat(DEFAULT_MAX_MESSAGE_BYTES + 1024))));
+    assert!(sink2.emit_log(log_row("", "after")));
+    handle2.shutdown().await;
+
+    let delivered: Vec<String> = transport
+        .take_all()
+        .into_iter()
+        .flat_map(|(_, b)| match b {
+            RowBatch::Logs(rows) => rows.into_iter().map(|r| r.body).collect::<Vec<_>>(),
+            _ => panic!("expected logs batch"),
+        })
+        .collect();
+    assert_eq!(delivered, vec!["before", "after"]);
+
+    let rendered = admin.render();
+    assert!(rendered.contains("analytics_telemetry_dropped_total"));
+    assert!(rendered.contains("tier=\"logs\""));
+    assert!(rendered.contains("outcome=\"oversized\""));
+}
+
 #[test]
 fn ae_data_point_validation_and_event_row_mapping() {
     let dp = AeDataPoint {
@@ -626,6 +717,81 @@ fn rewrite_ae_sql_rewrites_supported_syntax_and_preserves_context() {
         rewrite_ae_sql("SELECT d.table FROM ds d", "ds").unwrap(),
         "SELECT d.table FROM events d"
     );
+
+    // Expression FROM (IS [NOT] DISTINCT FROM and expression-FROM functions) must not enter table-clause state.
+    let distinct_out = rewrite_ae_sql("SELECT blob1 IS DISTINCT FROM 'x' FROM ds", "ds").unwrap();
+    assert!(distinct_out.contains("COALESCE(json_extract_string(attributes, '$.blobs[0]'), '')"));
+    assert!(distinct_out.ends_with("FROM events"));
+
+    let not_distinct_out =
+        rewrite_ae_sql("SELECT blob1 IS NOT DISTINCT FROM blob2 FROM ds", "ds").unwrap();
+    assert!(
+        not_distinct_out.contains("COALESCE(json_extract_string(attributes, '$.blobs[0]'), '')")
+    );
+    assert!(
+        not_distinct_out.contains("COALESCE(json_extract_string(attributes, '$.blobs[1]'), '')")
+    );
+    assert!(not_distinct_out.ends_with("FROM events"));
+
+    let trim_out = rewrite_ae_sql("SELECT trim('x' FROM blob1) FROM ds", "ds").unwrap();
+    assert!(
+        trim_out
+            .contains("trim('x' FROM COALESCE(json_extract_string(attributes, '$.blobs[0]'), ''))")
+    );
+    assert!(trim_out.ends_with("FROM events"));
+
+    let substr_out = rewrite_ae_sql("SELECT substring(blob1 FROM 1 FOR 3) FROM ds", "ds").unwrap();
+    assert!(substr_out.contains("COALESCE(json_extract_string(attributes, '$.blobs[0]'), '')"));
+    assert!(substr_out.ends_with("FROM events"));
+
+    let extract_out = rewrite_ae_sql("SELECT extract(epoch FROM timestamp) FROM ds", "ds").unwrap();
+    assert_eq!(
+        extract_out,
+        "SELECT extract(epoch FROM timestamp) FROM events"
+    );
+
+    // GROUP BY comma list after FROM still expands all columns.
+    let group_out =
+        rewrite_ae_sql("SELECT blob1, blob2 FROM ds GROUP BY blob1, blob2", "ds").unwrap();
+    assert_eq!(
+        group_out
+            .matches("COALESCE(json_extract_string(attributes, '$.blobs[1]'), '')")
+            .count(),
+        2
+    );
+
+    // Line-comment newline terminators are preserved when trimming rewritten function arguments.
+    let intdiv_comment =
+        rewrite_ae_sql("SELECT intDiv(double1 -- note\n, 2) FROM ds", "ds").unwrap();
+    assert!(intdiv_comment.contains("-- note\n) / (2)"));
+    assert!(intdiv_comment.ends_with("FROM events"));
+
+    let interval_comment = rewrite_ae_sql(
+        "SELECT toStartOfInterval(timestamp -- ts\n, INTERVAL '5' MINUTE -- iv\n) FROM ds",
+        "ds",
+    )
+    .unwrap();
+    assert!(
+        interval_comment.contains("time_bucket(INTERVAL '5' MINUTE -- iv\n, timestamp -- ts\n)")
+    );
+
+    let fmt_comment = rewrite_ae_sql(
+        "SELECT formatDateTime(timestamp -- ts\n, '%Y-%m-%d' -- fmt\n) FROM ds",
+        "ds",
+    )
+    .unwrap();
+    assert!(fmt_comment.contains("strftime(timestamp -- ts\n, '%Y-%m-%d' -- fmt\n)"));
+
+    // ClickHouse formatDateTime specifiers are translated to DuckDB strftime equivalents.
+    let fmt_translated = rewrite_ae_sql(
+        "SELECT formatDateTime(timestamp, '%M %d, %Y %H:%i:%S 100%%') FROM ds",
+        "ds",
+    )
+    .unwrap();
+    assert_eq!(
+        fmt_translated,
+        "SELECT strftime(timestamp, '%B %d, %Y %H:%M:%S 100%%') FROM events"
+    );
 }
 
 #[test]
@@ -666,6 +832,20 @@ fn rewrite_ae_sql_rejects_dangerous_and_malformed_queries() {
         "SELECT u&'abc' FROM ds",
         "SELECT * FROM (TABLE '/etc/passwd')",
         "SELECT * FROM (TABLE \"/etc/passwd\")",
+        "SELECT * FROM parquet_bloom_probe('/tmp/x.parquet', 'c', 1)",
+        "SELECT * FROM ds JOIN parquet_bloom_probe('/tmp/x.parquet', 'c', 1) ON 1=1",
+        "SELECT * FROM ds AS format, '/tmp/x.csv'",
+        "SELECT * FROM ds format, '/tmp/x.csv'",
+        "SELECT * FROM ds AS settings, '/tmp/x.csv'",
+        "SELECT * FROM ds settings, '/tmp/x.csv'",
+        "SELECT trim('x' FROM (SELECT blob1 FROM '/tmp/x.csv')) FROM ds",
+        "SELECT trim('x' FROM blob1) FROM '/tmp/x.csv'",
+        "SELECT formatDateTime(timestamp, '%Q') FROM ds",
+        "SELECT formatDateTime(timestamp, '%s') FROM ds",
+        "SELECT formatDateTime(timestamp, '%W') FROM ds",
+        "SELECT formatDateTime(timestamp, '%h') FROM ds",
+        "SELECT formatDateTime(timestamp, '%Y%') FROM ds",
+        "SELECT formatDateTime(timestamp, blob1) FROM ds",
         "/* leading */ DROP TABLE events",
         "UPDATE events SET x = 1",
         "SELECT 'unterminated",
@@ -872,6 +1052,25 @@ fn otlp_parsers_decode_logs_traces_metrics_and_enforce_limits() {
     assert_eq!(metrics[1].metric_type, 2);
     assert_eq!(metrics[1].value_f64, None);
     assert_eq!(metrics[1].value_i64, Some(99));
+
+    // OTLP DATA_POINT_FLAGS_NO_RECORDED_VALUE_MASK (bit 0) clears value but preserves the row.
+    let flagged_only = br#"{
+      "resourceMetrics": [{
+        "scopeMetrics": [{
+          "metrics": [{
+            "name": "no_val",
+            "sum": { "dataPoints": [{ "timeUnixNano": "300", "flags": 1, "asInt": "123" }] }
+          }]
+        }]
+      }]
+    }"#;
+    let RowBatch::Metrics(flagged_rows) = parse_otlp_metrics(flagged_only, 99).unwrap() else {
+        panic!("expected metrics batch for flagged no-recorded-value point");
+    };
+    assert_eq!(flagged_rows.len(), 1);
+    assert_eq!(flagged_rows[0].value_i64, None);
+    assert_eq!(flagged_rows[0].value_f64, None);
+    assert_eq!(flagged_rows[0].timestamp_ns, 300);
 
     // Invalid JSON, empty batch, body cap.
     assert!(parse_otlp_logs(b"{not json", 1).is_err());

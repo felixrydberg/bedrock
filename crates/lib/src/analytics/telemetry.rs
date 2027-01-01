@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use prost::Message;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tonic::Status;
@@ -24,6 +25,8 @@ pub const MAX_QUEUE_CAPACITY: usize = 65_536;
 pub const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 pub const DEFAULT_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+const REQUEST_SIZE_SLACK_BYTES: usize = 64;
+const MAX_ENCODED_REQUEST_BYTES: usize = DEFAULT_MAX_MESSAGE_BYTES - REQUEST_SIZE_SLACK_BYTES;
 
 /// Configuration for [`TelemetrySink`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -402,26 +405,39 @@ impl Buffers {
         let Some(batch) = self.take(table) else {
             return;
         };
-        let count = batch.len() as u64;
-        match tokio::time::timeout(send_timeout, transport.send(dataset_id, batch)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                metrics.record_telemetry_dropped(table.as_str(), "send_error", count);
-                tracing::warn!(
-                    table = table.as_str(),
-                    rows = count,
-                    error = %err,
-                    "failed to flush _system telemetry batch"
-                );
-            }
-            Err(_) => {
-                metrics.record_telemetry_dropped(table.as_str(), "send_error", count);
-                tracing::warn!(
-                    table = table.as_str(),
-                    rows = count,
-                    timeout_ms = send_timeout.as_millis() as u64,
-                    "timed out flushing _system telemetry batch"
-                );
+        let (sub_batches, oversized_dropped) =
+            split_batch_by_encoded_size(dataset_id, batch, MAX_ENCODED_REQUEST_BYTES);
+        if oversized_dropped > 0 {
+            metrics.record_telemetry_dropped(table.as_str(), "oversized", oversized_dropped);
+            tracing::warn!(
+                table = table.as_str(),
+                rows = oversized_dropped,
+                max_bytes = MAX_ENCODED_REQUEST_BYTES,
+                "dropped oversized _system telemetry rows exceeding message limit"
+            );
+        }
+        for sub_batch in sub_batches {
+            let count = sub_batch.len() as u64;
+            match tokio::time::timeout(send_timeout, transport.send(dataset_id, sub_batch)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    metrics.record_telemetry_dropped(table.as_str(), "send_error", count);
+                    tracing::warn!(
+                        table = table.as_str(),
+                        rows = count,
+                        error = %err,
+                        "failed to flush _system telemetry batch"
+                    );
+                }
+                Err(_) => {
+                    metrics.record_telemetry_dropped(table.as_str(), "send_error", count);
+                    tracing::warn!(
+                        table = table.as_str(),
+                        rows = count,
+                        timeout_ms = send_timeout.as_millis() as u64,
+                        "timed out flushing _system telemetry batch"
+                    );
+                }
             }
         }
     }
@@ -443,6 +459,65 @@ impl Buffers {
                 .await;
         }
     }
+}
+
+fn encoded_request_bytes(dataset_id: &str, batch: &RowBatch) -> usize {
+    pb::IngestRequest {
+        dataset_id: dataset_id.to_owned(),
+        table: batch.table().to_proto() as i32,
+        rows: Some(batch.to_proto()),
+        min_revision: 0,
+    }
+    .encoded_len()
+}
+
+fn split_batch(batch: RowBatch) -> (RowBatch, RowBatch) {
+    match batch {
+        RowBatch::Events(mut rows) => {
+            let right = rows.split_off(rows.len() / 2);
+            (RowBatch::Events(rows), RowBatch::Events(right))
+        }
+        RowBatch::Logs(mut rows) => {
+            let right = rows.split_off(rows.len() / 2);
+            (RowBatch::Logs(rows), RowBatch::Logs(right))
+        }
+        RowBatch::Spans(mut rows) => {
+            let right = rows.split_off(rows.len() / 2);
+            (RowBatch::Spans(rows), RowBatch::Spans(right))
+        }
+        RowBatch::Metrics(mut rows) => {
+            let right = rows.split_off(rows.len() / 2);
+            (RowBatch::Metrics(rows), RowBatch::Metrics(right))
+        }
+    }
+}
+
+fn split_batch_by_encoded_size(
+    dataset_id: &str,
+    batch: RowBatch,
+    max_bytes: usize,
+) -> (Vec<RowBatch>, u64) {
+    let mut ready = Vec::new();
+    let mut dropped = 0u64;
+    let mut stack = vec![batch];
+
+    while let Some(current) = stack.pop() {
+        if current.is_empty() {
+            continue;
+        }
+        if encoded_request_bytes(dataset_id, &current) <= max_bytes {
+            ready.push(current);
+        } else if current.len() == 1 {
+            dropped += 1;
+        } else {
+            let (left, right) = split_batch(current);
+            // Push right first so left is emitted first, preserving row order.
+            stack.push(right);
+            stack.push(left);
+        }
+    }
+
+    (ready, dropped)
 }
 
 #[allow(clippy::too_many_arguments)]

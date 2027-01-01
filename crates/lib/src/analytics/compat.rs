@@ -111,6 +111,17 @@ const FROM_CLAUSE_END_KEYWORDS: &[&str] = &[
     "INTO",
 ];
 
+const EXPR_FROM_FUNCTIONS: &[&str] = &[
+    "TRIM",
+    "LTRIM",
+    "RTRIM",
+    "BTRIM",
+    "EXTRACT",
+    "SUBSTRING",
+    "SUBSTR",
+    "OVERLAY",
+];
+
 /// Cloudflare Workers Analytics Engine write payload mapped onto Bedrock `events`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AeDataPoint {
@@ -754,6 +765,98 @@ fn is_from_clause_end(word: &str) -> bool {
         .any(|kw| word.eq_ignore_ascii_case(kw))
 }
 
+fn is_expr_from_function(word: &str) -> bool {
+    EXPR_FROM_FUNCTIONS
+        .iter()
+        .any(|kw| word.eq_ignore_ascii_case(kw))
+}
+
+fn is_word(tok: Option<Token<'_>>, kw: &str) -> bool {
+    tok.is_some_and(|t| t.kind == TokenKind::Word && t.text.eq_ignore_ascii_case(kw))
+}
+
+fn push_sig<'a>(history: &mut [Option<Token<'a>>; 3], tok: Token<'a>) {
+    history[2] = history[1];
+    history[1] = history[0];
+    history[0] = Some(tok);
+}
+
+fn trim_arg(s: &str) -> &str {
+    s.trim_start().trim_end_matches([' ', '\t'])
+}
+
+fn translate_format_datetime(raw_literal: &str) -> Result<String, Status> {
+    let unescaped = unescape_quoted(raw_literal, '\'');
+    let mut out = String::with_capacity(unescaped.len() + 2);
+    out.push('\'');
+    let mut chars = unescaped.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            out.push_str("''");
+            continue;
+        }
+        if ch != '%' {
+            out.push(ch);
+            continue;
+        }
+        let Some(spec) = chars.next() else {
+            return Err(Status::invalid_argument(
+                "dangling '%' in formatDateTime format string",
+            ));
+        };
+        match spec {
+            '%' => out.push_str("%%"),
+            'i' => out.push_str("%M"),
+            'M' => out.push_str("%B"),
+            'Y' | 'y' | 'm' | 'd' | 'H' | 'I' | 'S' | 'p' | 'j' | 'a' | 'b' | 'n' | 't' | 'w'
+            | 'U' | 'F' | 'T' | 'R' => {
+                out.push('%');
+                out.push(spec);
+            }
+            other => {
+                return Err(Status::invalid_argument(format!(
+                    "unsupported formatDateTime specifier: %{other}"
+                )));
+            }
+        }
+    }
+    out.push('\'');
+    Ok(out)
+}
+
+fn rewrite_format_datetime_arg(tokens: &[Token<'_>]) -> Result<String, Status> {
+    let mut sig_idx = None;
+    for (idx, tok) in tokens.iter().enumerate() {
+        if !matches!(tok.kind, TokenKind::Whitespace | TokenKind::Comment) {
+            if sig_idx.is_some() {
+                return Err(Status::invalid_argument(
+                    "formatDateTime format must be a single string literal",
+                ));
+            }
+            sig_idx = Some(idx);
+        }
+    }
+    let Some(idx) = sig_idx else {
+        return Err(Status::invalid_argument(
+            "formatDateTime format must be a string literal",
+        ));
+    };
+    if tokens[idx].kind != TokenKind::SingleQuoted {
+        return Err(Status::invalid_argument(
+            "formatDateTime format must be a string literal",
+        ));
+    }
+    let mut out = String::new();
+    for tok in &tokens[..idx] {
+        out.push_str(tok.text);
+    }
+    out.push_str(&translate_format_datetime(tokens[idx].text)?);
+    for tok in &tokens[idx + 1..] {
+        out.push_str(tok.text);
+    }
+    Ok(out)
+}
+
 fn emit_token(out: &mut String, tok: Token<'_>) {
     if tok.kind == TokenKind::BacktickQuoted {
         out.push_str(&backtick_to_double_quoted(tok.text));
@@ -768,7 +871,7 @@ fn rewrite_tokens(
     ctes: &BTreeSet<String>,
     depth: usize,
 ) -> Result<String, Status> {
-    rewrite_tokens_inner(tokens, dataset_name, ctes, depth, false)
+    rewrite_tokens_inner(tokens, dataset_name, ctes, depth, false, false)
 }
 
 fn starts_subquery(tokens: &[Token<'_>]) -> bool {
@@ -789,6 +892,7 @@ fn rewrite_tokens_inner(
     ctes: &BTreeSet<String>,
     depth: usize,
     initial_expect_table: bool,
+    allow_expr_from: bool,
 ) -> Result<String, Status> {
     if depth > AE_MAX_SQL_DEPTH {
         return Err(Status::invalid_argument(format!(
@@ -798,9 +902,11 @@ fn rewrite_tokens_inner(
 
     let mut out = String::new();
     let mut i = 0;
-    let mut prev_sig: Option<Token<'_>> = None;
+    let mut sig_history = [None::<Token<'_>>; 3];
     let mut in_from_clause = initial_expect_table;
     let mut expect_table = initial_expect_table;
+    let mut after_table_operand = false;
+    let mut allow_expr_from_remaining = allow_expr_from;
 
     while i < tokens.len() {
         let tok = tokens[i];
@@ -810,9 +916,13 @@ fn rewrite_tokens_inner(
             continue;
         }
 
+        let prev_sig = sig_history[0];
         let prev_is_dot = prev_sig.is_some_and(|t| t.kind == TokenKind::Dot);
-        let prev_is_as = prev_sig
-            .is_some_and(|t| t.kind == TokenKind::Word && t.text.eq_ignore_ascii_case("AS"));
+        let prev2_is_dot = sig_history[1].is_some_and(|t| t.kind == TokenKind::Dot);
+        let prev_is_as = is_word(prev_sig, "AS");
+        let is_distinct_from = is_word(sig_history[0], "DISTINCT")
+            && (is_word(sig_history[1], "IS")
+                || (is_word(sig_history[1], "NOT") && is_word(sig_history[2], "IS")));
 
         if expect_table {
             match tok.kind {
@@ -834,10 +944,12 @@ fn rewrite_tokens_inner(
                         &child_ctes,
                         depth + 1,
                         nested_expect_table,
+                        false,
                     )?);
                     out.push(')');
-                    prev_sig = Some(tokens[rparen]);
+                    push_sig(&mut sig_history, tokens[rparen]);
                     expect_table = false;
+                    after_table_operand = true;
                     i = rparen + 1;
                     continue;
                 }
@@ -846,11 +958,18 @@ fn rewrite_tokens_inner(
                         || tok.text.eq_ignore_ascii_case("ONLY") =>
                 {
                     out.push_str(tok.text);
-                    prev_sig = Some(tok);
+                    push_sig(&mut sig_history, tok);
+                    after_table_operand = false;
                     i += 1;
                     continue;
                 }
                 TokenKind::Word => {
+                    if next_sig(tokens, i + 1).is_some_and(|n| tokens[n].kind == TokenKind::LParen)
+                    {
+                        return Err(Status::invalid_argument(
+                            "table functions are not allowed in FROM or JOIN clauses",
+                        ));
+                    }
                     let followed_by_dot =
                         next_sig(tokens, i + 1).is_some_and(|n| tokens[n].kind == TokenKind::Dot);
                     if !followed_by_dot
@@ -861,8 +980,9 @@ fn rewrite_tokens_inner(
                     } else {
                         emit_token(&mut out, tok);
                     }
-                    prev_sig = Some(tok);
+                    push_sig(&mut sig_history, tok);
                     expect_table = false;
+                    after_table_operand = !followed_by_dot;
                     i += 1;
                     continue;
                 }
@@ -890,13 +1010,15 @@ fn rewrite_tokens_inner(
                             "quoted table name is not allowed in FROM or JOIN clauses",
                         ));
                     }
-                    prev_sig = Some(tok);
+                    push_sig(&mut sig_history, tok);
                     expect_table = false;
+                    after_table_operand = true;
                     i += 1;
                     continue;
                 }
                 _ => {
                     expect_table = false;
+                    after_table_operand = false;
                 }
             }
         }
@@ -904,35 +1026,52 @@ fn rewrite_tokens_inner(
         if tok.kind == TokenKind::Comma && in_from_clause {
             out.push(',');
             expect_table = true;
-            prev_sig = Some(tok);
+            after_table_operand = false;
+            push_sig(&mut sig_history, tok);
             i += 1;
             continue;
         }
 
         if tok.kind == TokenKind::LParen {
+            let expr_from_fn = prev_sig.is_some_and(|t| {
+                t.kind == TokenKind::Word && !prev2_is_dot && is_expr_from_function(t.text)
+            });
             let rparen = find_matching_rparen(tokens, i)?;
             let inner = &tokens[i + 1..rparen];
             let mut child_ctes = ctes.clone();
             child_ctes.extend(collect_cte_names(inner));
+            let child_allow_expr_from = expr_from_fn && !starts_subquery(inner);
             out.push('(');
-            out.push_str(&rewrite_tokens(
+            out.push_str(&rewrite_tokens_inner(
                 inner,
                 dataset_name,
                 &child_ctes,
                 depth + 1,
+                false,
+                child_allow_expr_from,
             )?);
             out.push(')');
-            prev_sig = Some(tokens[rparen]);
+            push_sig(&mut sig_history, tokens[rparen]);
+            after_table_operand = false;
             i = rparen + 1;
             continue;
         }
 
+        let was_after_table_operand = after_table_operand;
+        after_table_operand = false;
+
         if tok.kind == TokenKind::Word {
             if !prev_is_dot && !prev_is_as && tok.text.eq_ignore_ascii_case("FROM") {
                 out.push_str(tok.text);
-                in_from_clause = true;
-                expect_table = true;
-                prev_sig = Some(tok);
+                if !is_distinct_from {
+                    if allow_expr_from_remaining {
+                        allow_expr_from_remaining = false;
+                    } else {
+                        in_from_clause = true;
+                        expect_table = true;
+                    }
+                }
+                push_sig(&mut sig_history, tok);
                 i += 1;
                 continue;
             }
@@ -940,18 +1079,32 @@ fn rewrite_tokens_inner(
                 out.push_str(tok.text);
                 in_from_clause = true;
                 expect_table = true;
-                prev_sig = Some(tok);
+                push_sig(&mut sig_history, tok);
                 i += 1;
                 continue;
             }
             if !prev_is_dot && !prev_is_as && tok.text.eq_ignore_ascii_case("TABLE") {
                 out.push_str(tok.text);
                 expect_table = true;
-                prev_sig = Some(tok);
+                push_sig(&mut sig_history, tok);
                 i += 1;
                 continue;
             }
-            if !prev_is_dot && in_from_clause && is_from_clause_end(tok.text) {
+            let bare_alias = was_after_table_operand
+                && next_sig(tokens, i + 1).is_some_and(|n| {
+                    tokens[n].kind == TokenKind::Comma
+                        || (tokens[n].kind == TokenKind::Word
+                            && (tokens[n].text.eq_ignore_ascii_case("JOIN")
+                                || tokens[n].text.eq_ignore_ascii_case("ON")
+                                || tokens[n].text.eq_ignore_ascii_case("USING")
+                                || is_from_clause_end(tokens[n].text)))
+                });
+            if !prev_is_dot
+                && in_from_clause
+                && !prev_is_as
+                && !bare_alias
+                && is_from_clause_end(tok.text)
+            {
                 in_from_clause = false;
             }
 
@@ -969,11 +1122,11 @@ fn rewrite_tokens_inner(
                     let expr = rewrite_tokens(args[0], dataset_name, ctes, depth + 1)?;
                     let interval = rewrite_tokens(args[1], dataset_name, ctes, depth + 1)?;
                     out.push_str("time_bucket(");
-                    out.push_str(interval.trim());
+                    out.push_str(trim_arg(&interval));
                     out.push_str(", ");
-                    out.push_str(expr.trim());
+                    out.push_str(trim_arg(&expr));
                     out.push(')');
-                    prev_sig = Some(tokens[next_i - 1]);
+                    push_sig(&mut sig_history, tokens[next_i - 1]);
                     i = next_i;
                     continue;
                 }
@@ -985,11 +1138,11 @@ fn rewrite_tokens_inner(
                     let a = rewrite_tokens(args[0], dataset_name, ctes, depth + 1)?;
                     let b = rewrite_tokens(args[1], dataset_name, ctes, depth + 1)?;
                     out.push_str("CAST(TRUNC((");
-                    out.push_str(a.trim());
+                    out.push_str(trim_arg(&a));
                     out.push_str(") / (");
-                    out.push_str(b.trim());
+                    out.push_str(trim_arg(&b));
                     out.push_str(")) AS BIGINT)");
-                    prev_sig = Some(tokens[next_i - 1]);
+                    push_sig(&mut sig_history, tokens[next_i - 1]);
                     i = next_i;
                     continue;
                 }
@@ -1001,13 +1154,13 @@ fn rewrite_tokens_inner(
                         ));
                     }
                     let ts = rewrite_tokens(args[0], dataset_name, ctes, depth + 1)?;
-                    let fmt = rewrite_tokens(args[1], dataset_name, ctes, depth + 1)?;
+                    let fmt = rewrite_format_datetime_arg(args[1])?;
                     out.push_str("strftime(");
-                    out.push_str(ts.trim());
+                    out.push_str(trim_arg(&ts));
                     out.push_str(", ");
-                    out.push_str(fmt.trim());
+                    out.push_str(trim_arg(&fmt));
                     out.push(')');
-                    prev_sig = Some(tokens[next_i - 1]);
+                    push_sig(&mut sig_history, tokens[next_i - 1]);
                     i = next_i;
                     continue;
                 }
@@ -1017,7 +1170,7 @@ fn rewrite_tokens_inner(
                         return Err(Status::invalid_argument("NOW expects 0 arguments"));
                     }
                     out.push_str("now()");
-                    prev_sig = Some(tokens[next_i - 1]);
+                    push_sig(&mut sig_history, tokens[next_i - 1]);
                     i = next_i;
                     continue;
                 }
@@ -1028,14 +1181,17 @@ fn rewrite_tokens_inner(
                 && let Some(rewritten) = rewrite_ae_column(tok.text)
             {
                 out.push_str(&rewritten);
-                prev_sig = Some(tok);
+                push_sig(&mut sig_history, tok);
                 i += 1;
                 continue;
+            }
+            if prev_is_dot && in_from_clause {
+                after_table_operand = true;
             }
         }
 
         emit_token(&mut out, tok);
-        prev_sig = Some(tok);
+        push_sig(&mut sig_history, tok);
         i += 1;
     }
 
@@ -1462,6 +1618,13 @@ fn parse_i32_field(value: Option<&Value>, field: &str) -> Result<i32, Status> {
 }
 
 fn parse_dp_value(dp: &Value) -> Result<(Option<f64>, Option<i64>), Status> {
+    if dp
+        .get("flags")
+        .and_then(Value::as_u64)
+        .is_some_and(|f| (f & 1) == 1)
+    {
+        return Ok((None, None));
+    }
     if let Some(v) = dp.get("asDouble") {
         let f = match v {
             Value::Number(n) => n.as_f64(),
