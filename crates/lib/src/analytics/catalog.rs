@@ -690,8 +690,8 @@ impl S3Catalog {
     ///
     /// When `files` is empty, advances only the source watermark (for NOOP-only flushes) without
     /// writing any child manifest. Otherwise, files are grouped by `(table, tier, dt)`, so that
-    /// retention can expire each day on its own, into immutable child manifests written with `PutMode::Create`, then linked into `current.bin` in a single
-    /// ETag CAS commit.
+    /// retention can expire each day on its own, into immutable child manifests written with
+    /// `PutMode::Create`, then linked into `current.bin` in a single ETag CAS commit.
     pub async fn register_file(
         &self,
         tenant_id: &str,
