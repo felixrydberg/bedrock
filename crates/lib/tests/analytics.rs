@@ -155,14 +155,26 @@ fn dataset_paths_and_residency_validation() {
     assert_eq!(decoded, system);
 }
 
-/// A Parquet file anyone can write without a key, carrying the expected file ID.
-fn plaintext_parquet(columns: arrow_array::RecordBatch) -> Bytes {
-    let props = parquet::file::properties::WriterProperties::builder()
-        .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new(
-            "bedrock.file_id".into(),
-            Some("file-1".to_owned()),
-        )]))
-        .build();
+/// A one-column Parquet file carrying file ID `file-1`, encrypted only when given a key.
+fn one_column_parquet(key: Option<&[u8]>) -> Bytes {
+    let column: Arc<dyn arrow_array::Array> =
+        Arc::new(arrow_array::TimestampNanosecondArray::from(vec![1i64]).with_timezone("UTC"));
+    let columns = arrow_array::RecordBatch::try_from_iter([("timestamp", column)]).unwrap();
+    let mut props =
+        parquet::file::properties::WriterProperties::builder().set_key_value_metadata(Some(vec![
+            parquet::file::metadata::KeyValue::new(
+                "bedrock.file_id".into(),
+                Some("file-1".to_owned()),
+            ),
+        ]));
+    if let Some(key) = key {
+        props = props.with_file_encryption_properties(
+            parquet::encryption::encrypt::FileEncryptionProperties::builder(key.to_vec())
+                .build()
+                .unwrap(),
+        );
+    }
+    let props = props.build();
     let mut out = Vec::new();
     let mut writer =
         parquet::arrow::ArrowWriter::try_new(&mut out, columns.schema(), Some(props)).unwrap();
@@ -172,18 +184,18 @@ fn plaintext_parquet(columns: arrow_array::RecordBatch) -> Bytes {
 }
 
 #[test]
-fn unencrypted_parquet_is_corruption() {
+fn unencrypted_or_short_parquet_is_corruption() {
     let key = derive_parquet_key(&Dek::generate(), "eu_ds1", KeyVersion::first());
-    // One column, where the events table needs six.
-    let column: Arc<dyn arrow_array::Array> =
-        Arc::new(arrow_array::TimestampNanosecondArray::from(vec![1i64]).with_timezone("UTC"));
-    let forged = plaintext_parquet(
-        arrow_array::RecordBatch::try_from_iter([("timestamp", column)]).unwrap(),
-    );
-    assert!(matches!(
-        read_encrypted_parquet(forged, TableKind::Events, &key, Some("file-1")),
-        Err(CryptoError::Corruption(_))
-    ));
+    // Without a key anyone can write the first; the second has one column where events need six.
+    for file in [
+        one_column_parquet(None),
+        one_column_parquet(Some(key.as_bytes())),
+    ] {
+        assert!(matches!(
+            read_encrypted_parquet(file, TableKind::Events, &key, Some("file-1")),
+            Err(CryptoError::Corruption(_))
+        ));
+    }
 }
 
 #[test]
@@ -3611,10 +3623,11 @@ mod s3_catalog_tests {
         let (tenant, ds_id, _, catalog, _, _, _, _) =
             setup_catalog(S3CatalogConfig::default()).await;
         let dc1 = source_id("eu", "eu-dc1", 0);
-        // Two flushes that each cross 01:00: each writes one manifest holding both hours.
-        for seq in 0..2u64 {
-            let files = (0..2i64)
-                .map(|hour| {
+        // One flush crosses 01:00, so its manifest holds both hours; each other one adds to one hour.
+        for (seq, hours) in [(0, vec![0, 1]), (1, vec![0]), (2, vec![1]), (3, vec![1])] {
+            let files = hours
+                .into_iter()
+                .map(|hour: i64| {
                     let id = format!("h{hour}-{seq}");
                     event_file(&tenant, &ds_id, &id, MIDNIGHT_NS + hour * HOUR_NS, 0)
                 })
@@ -3629,7 +3642,9 @@ mod s3_catalog_tests {
             .plan_compactions(&tenant, &ds_id, now_ms, 0)
             .await
             .unwrap();
+        // Hour 1 waits whole, although two of its files are in manifests hour 0 does not use.
         assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].hr, 0);
     }
 
     #[tokio::test]

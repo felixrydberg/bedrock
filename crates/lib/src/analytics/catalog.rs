@@ -782,10 +782,10 @@ impl S3Catalog {
         }
 
         // A replayed or early flush is answered before writing child manifests.
-        if let Some((root, _)) = self.load_root(tenant_id, dataset_id).await? {
-            if let Some(outcome) = sequence_outcome(&root, source_id, start_seq, end_seq) {
-                return Ok(outcome);
-            }
+        if let Some((root, _)) = self.load_root(tenant_id, dataset_id).await?
+            && let Some(outcome) = sequence_outcome(&root, source_id, start_seq, end_seq)
+        {
+            return Ok(outcome);
         }
 
         // Write immutable child manifests before the root CAS commit.
@@ -980,7 +980,10 @@ impl S3Catalog {
         // A commit replaces its input manifests, so plans of one call must not share any.
         let mut planned: BTreeSet<String> = BTreeSet::new();
         for ((target_tier, table, dt, hr), mut entries) in groups {
-            entries.retain(|(manifest_id, _)| !planned.contains(manifest_id));
+            // Skipped whole: planning only its other files could leave one that never merges.
+            if entries.iter().any(|(id, _)| planned.contains(id)) {
+                continue;
+            }
             entries.sort_by(|a, b| a.1.file_id.cmp(&b.1.file_id));
             let chunk =
                 take_compaction_batch(entries, self.config.compaction_target_bytes, min_files);
