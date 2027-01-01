@@ -34,6 +34,7 @@ impl Default for DekCacheConfig {
 pub enum DekScope {
     Tenant,
     WorkerSecret,
+    AnalyticsDataset,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -421,19 +422,23 @@ impl DekCache {
     }
 
     /// Evicts all cached [`DekScope::Tenant`] entries for `(tenant, region)`, any
-    /// [`DekScope::WorkerSecret`] entries for that tenant and region, and invalidates in-flight loads.
+    /// [`DekScope::WorkerSecret`] or [`DekScope::AnalyticsDataset`] entries for that tenant and
+    /// region, and invalidates in-flight loads.
     pub fn evict_tenant_region(&self, tenant: &str, region: &str) {
         self.evict_scoped(DekScope::Tenant, tenant, region);
         let worker_prefix = format!("worker:{}:{tenant}:", tenant.len());
+        let analytics_prefix = format!("analytics:{}:{tenant}:", tenant.len());
+        let matches = |k: &CacheKey| {
+            k.region == region
+                && ((k.scope == DekScope::WorkerSecret && k.tenant.starts_with(&worker_prefix))
+                    || (k.scope == DekScope::AnalyticsDataset
+                        && k.tenant.starts_with(&analytics_prefix)))
+        };
         let mut state = self.state.lock().unwrap();
         let cached: Vec<CacheKey> = state
             .entries
             .keys()
-            .filter(|k| {
-                k.scope == DekScope::WorkerSecret
-                    && k.region == region
-                    && k.tenant.starts_with(&worker_prefix)
-            })
+            .filter(|k| matches(k))
             .cloned()
             .collect();
         for key in cached {
@@ -442,11 +447,7 @@ impl DekCache {
         let inflight: Vec<CacheKey> = state
             .inflight
             .keys()
-            .filter(|k| {
-                k.scope == DekScope::WorkerSecret
-                    && k.region == region
-                    && k.tenant.starts_with(&worker_prefix)
-            })
+            .filter(|k| matches(k))
             .cloned()
             .collect();
         for key in inflight {

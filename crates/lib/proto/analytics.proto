@@ -1,0 +1,343 @@
+syntax = "proto3";
+
+// Bedrock Analytics protocols (#232 / Track P, `docs/spec/analytics.md`).
+package bedrock.analytics;
+
+enum TableKind {
+  TABLE_KIND_UNSPECIFIED = 0;
+  EVENTS = 1;
+  LOGS = 2;
+  SPANS = 3;
+  METRICS = 4;
+}
+
+enum SlotRefusal {
+  SLOT_REFUSAL_NONE = 0;
+  STALE_EPOCH = 1;
+  NOT_PROMISED = 2;
+  LOG_GAP = 3;
+  NOT_VOTING = 4;
+  BEHIND = 5;
+  SEALED = 6;
+}
+
+message SlotLeader {
+  string cell = 1;
+  string host = 2;
+}
+
+message WalEntry {
+  enum Kind {
+    DATA = 0;
+    NOOP = 1;
+  }
+  uint64 seq = 1;
+  uint64 epoch = 2;
+  uint64 committed_at_ms = 3;
+  Kind kind = 4;
+  // AEAD ciphertext (`Aad::analytics_wal`) when kind == DATA; empty for NOOP.
+  bytes ciphertext = 5;
+  uint32 key_version = 6;
+}
+
+message SlotState {
+  bool voting = 1;
+  uint64 reserved = 2;
+  uint64 epoch = 3;
+  SlotLeader leader = 4;
+  uint64 end_seq = 5;
+  uint64 end_epoch = 6;
+  uint64 committed = 7;
+  uint64 flushed = 8;
+  uint64 flushed_epoch = 9;
+}
+
+message SlotAnswer {
+  SlotRefusal refused = 1;
+  SlotState slot = 2;
+}
+
+message ReserveRequest {
+  string dataset_id = 1;
+  string source_id = 2;
+  uint64 epoch = 3;
+}
+
+message ClaimRequest {
+  string dataset_id = 1;
+  string source_id = 2;
+  SlotLeader leader = 3;
+  uint64 epoch = 4;
+}
+
+message AppendRequest {
+  string dataset_id = 1;
+  string source_id = 2;
+  SlotLeader leader = 3;
+  uint64 epoch = 4;
+  uint64 prev_seq = 5;
+  uint64 prev_epoch = 6;
+  repeated WalEntry entries = 7;
+  uint64 commit_seq = 8;
+}
+
+message LogRequest {
+  string dataset_id = 1;
+  string source_id = 2;
+  SlotLeader leader = 3;
+  uint64 epoch = 4;
+  uint64 from_seq = 5;
+  uint32 limit = 6;
+}
+
+message LogReply {
+  SlotAnswer answer = 1;
+  repeated WalEntry entries = 2;
+  bool more = 3;
+}
+
+message TruncateRequest {
+  string dataset_id = 1;
+  string source_id = 2;
+  uint64 through_seq = 3;
+}
+
+message RepairRecord {
+  bytes key = 1;
+  bytes value = 2;
+}
+
+message RepairHashSpan {
+  uint64 start = 1;
+  uint64 end = 2;
+}
+
+message RepairRequest {
+  uint64 start = 1;
+  uint64 end = 2;
+  bytes after = 3;
+  uint32 limit = 4;
+  bool seal = 5;
+}
+
+message RepairReply {
+  repeated RepairRecord records = 1;
+  bool more = 2;
+  repeated RepairHashSpan repaired = 3;
+}
+
+// 3-slot intra-DC analytics WAL quorum and repair service.
+service AnalyticsSlot {
+  rpc Reserve(ReserveRequest) returns (SlotAnswer);
+  rpc Claim(ClaimRequest) returns (SlotAnswer);
+  rpc Append(AppendRequest) returns (SlotAnswer);
+  rpc Log(LogRequest) returns (LogReply);
+  rpc Truncate(TruncateRequest) returns (SlotAnswer);
+  rpc Repair(RepairRequest) returns (RepairReply);
+}
+
+message EventRowProto {
+  int64 timestamp_ns = 1;
+  int64 committed_at_ms = 2;
+  string event_name = 3;
+  optional string index_key = 4;
+  optional double value = 5;
+  optional string attributes_json = 6;
+}
+
+message LogRowProto {
+  int64 timestamp_ns = 1;
+  int64 committed_at_ms = 2;
+  int32 severity_number = 3;
+  string severity_text = 4;
+  string service_name = 5;
+  optional string trace_id = 6;
+  optional string span_id = 7;
+  string body = 8;
+  optional string attributes_json = 9;
+}
+
+message SpanRowProto {
+  int64 timestamp_ns = 1;
+  int64 end_timestamp_ns = 2;
+  int64 duration_ns = 3;
+  int64 committed_at_ms = 4;
+  string service_name = 5;
+  string trace_id = 6;
+  string span_id = 7;
+  optional string parent_span_id = 8;
+  string name = 9;
+  int32 kind = 10;
+  int32 status_code = 11;
+  optional string status_message = 12;
+  optional string attributes_json = 13;
+}
+
+message MetricRowProto {
+  int64 timestamp_ns = 1;
+  int64 committed_at_ms = 2;
+  string service_name = 3;
+  string metric_name = 4;
+  int32 metric_type = 5;
+  optional double value_f64 = 6;
+  optional int64 value_i64 = 7;
+  optional string unit = 8;
+  optional string attributes_json = 9;
+}
+
+message RowBatchProto {
+  TableKind table = 1;
+  repeated EventRowProto events = 2;
+  repeated LogRowProto logs = 3;
+  repeated SpanRowProto spans = 4;
+  repeated MetricRowProto metrics = 5;
+}
+
+message IngestRequest {
+  string dataset_id = 1;
+  TableKind table = 2;
+  RowBatchProto rows = 3;
+  uint64 min_revision = 4;
+}
+
+message IngestReply {
+  uint64 committed_at_ms = 1;
+  uint64 seq = 2;
+  string source_id = 3;
+  string leader_redirect = 4;
+}
+
+service AnalyticsIngest {
+  rpc Ingest(IngestRequest) returns (IngestReply);
+}
+
+message QueryRequest {
+  string dataset_id = 1;
+  string owner = 2;
+  string sql = 3;
+  uint64 min_revision = 4;
+  int64 start_ts_ns = 5;
+  int64 end_ts_ns = 6;
+  uint32 max_rows = 7;
+  bool ae_compat = 8;
+}
+
+message QueryReply {
+  repeated string columns = 1;
+  repeated string rows_json = 2;
+  uint32 files_scanned = 3;
+  uint64 bytes_scanned = 4;
+  bool truncated = 5;
+}
+
+message CompactFileInput {
+  string file_id = 1;
+  string s3_path = 2;
+  uint32 key_version = 3;
+  uint64 byte_size = 4;
+}
+
+message CompactRequest {
+  string dataset_id = 1;
+  string owner = 2;
+  TableKind table = 3;
+  uint32 target_tier = 4;
+  repeated CompactFileInput input_files = 5;
+  string output_dt = 6;
+  uint32 output_hr = 7;
+  uint32 key_version = 8;
+}
+
+message ManifestFileInput {
+  string file_id = 1;
+  TableKind table = 2;
+  string dt = 3;
+  uint32 hr = 4;
+  string s3_path = 5;
+  uint32 tier = 6;
+  uint32 key_version = 7;
+  uint64 row_count = 8;
+  uint64 byte_size = 9;
+  int64 min_ts_ns = 10;
+  int64 max_ts_ns = 11;
+  string stats_json = 12;
+  int64 committed_at_min_ms = 13;
+  int64 created_at_ms = 14;
+}
+
+message CompactReply {
+  repeated ManifestFileInput output_files = 1;
+}
+
+// Stateless regional DuckDB query and compaction service on `bedrock-compute`.
+service AnalyticsQuery {
+  rpc Query(QueryRequest) returns (QueryReply);
+  rpc Compact(CompactRequest) returns (CompactReply);
+}
+
+// 2-level encrypted S3 CAS manifest catalog messages (`_catalog/current.bin` and `_catalog/manifests/{id}.bin`).
+message ManifestFile {
+  reserved 10, 19, 20;
+  string file_id = 1;
+  TableKind table = 2;
+  string source_id = 3;
+  uint64 start_seq = 4;
+  uint64 end_seq = 5;
+  string dt = 6;
+  uint32 hr = 7;
+  string s3_path = 8;
+  uint32 tier = 9;
+  uint32 key_version = 11;
+  uint64 row_count = 12;
+  uint64 byte_size = 13;
+  int64 min_ts_ns = 14;
+  int64 max_ts_ns = 15;
+  string stats_json = 16;
+  int64 committed_at_min_ms = 17;
+  int64 created_at_ms = 18;
+}
+
+message ManifestSummary {
+  string manifest_id = 1;
+  TableKind table = 2;
+  uint32 tier = 3;
+  uint64 file_count = 4;
+  uint64 total_bytes = 5;
+  int64 min_ts_ns = 6;
+  int64 max_ts_ns = 7;
+  string min_dt = 8;
+  string max_dt = 9;
+}
+
+message PendingGc {
+  string s3_path = 1;
+  int64 gc_after_ms = 2;
+  bool delete_referenced_files = 3;
+}
+
+message CatalogRoot {
+  uint32 format_version = 1;
+  uint64 generation = 2;
+  map<string, uint64> watermarks = 3;
+  repeated ManifestSummary manifests = 4;
+  repeated PendingGc gc_objects = 5;
+  uint64 updated_at_ms = 6;
+}
+
+message CatalogManifest {
+  uint32 format_version = 1;
+  string manifest_id = 2;
+  TableKind table = 3;
+  uint32 tier = 4;
+  repeated ManifestFile files = 5;
+}
+
+message CompactionPlan {
+  string job_id = 1;
+  TableKind table = 2;
+  uint32 target_tier = 3;
+  string dt = 4;
+  uint32 hr = 5;
+  repeated string input_manifest_ids = 6;
+  repeated CompactFileInput input_files = 7;
+}

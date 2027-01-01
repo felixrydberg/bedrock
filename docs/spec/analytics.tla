@@ -3,9 +3,10 @@ EXTENDS Naturals, Sequences, FiniteSets, TLC
 \* A-02 (#232): Track P, the Bedrock Analytics pipeline of one dataset, from ingest to delayed S3 deletion.
 \* analytics.md describes the state machine, the rules the code must keep, and what the model leaves out.
 \*
-\* The home region's WAL is modeled slot by slot. A WAL in DirectSources commits a batch in one step instead: the second
-\* region's always (unpinned datasets), the home region's in the configs that check the catalog. A batch is the entry
-\* [src, seq, epoch]: two leaders can give one sequence to different batches, so checks compare entries, not sequences.
+\* The home source WAL is modeled slot by slot. A WAL in DirectSources commits a batch in one step instead: the second
+\* source WAL (e.g. a second DC in home_region) always, the home source in the configs that check the catalog. A batch is
+\* the entry [src, seq, epoch]: two leaders can give one sequence to different batches, so checks compare entries, not
+\* sequences.
 \*
 \* Bug names a deliberate bug for scripts/tlc.sh; "none" is the protocol.
 \*   "ack_single_slot"           : one slot's fsync commits (NoLostAck)
@@ -17,7 +18,7 @@ EXTENDS Naturals, Sequences, FiniteSets, TLC
 \*   "register_no_watermark_cas" : RegisterFile does not compare the flush with the watermark (NoDuplicateFlush)
 \*   "register_gap"              : RegisterFile takes a flush that starts above the watermark (NoLostCompactedRows)
 \*   "register_per_file"         : each hour's file of a flush registers alone (NoLostCompactedRows)
-\*   "register_one_watermark"    : both regions' WALs share one watermark (NoLostCompactedRows)
+\*   "register_one_watermark"    : both source WALs share one watermark (NoLostCompactedRows)
 \*   "register_reactivates"      : a repeated RegisterFile makes its files ACTIVE again (NoDuplicateFlush)
 \*   "truncate_before_register"  : a slot drops committed entries above the watermark (NoEarlyTruncate)
 \*   "compact_clobbers_late"     : CommitCompaction replaces every ACTIVE file (NoLostCompactedRows)
@@ -46,7 +47,7 @@ VARIABLES
     acked, ackedEpoch,
     \* Uploaded flushes whose RegisterFile call is outstanding
     pendingFlushes,
-    \* Catalog Actor (SQLite state), one watermark per source WAL
+    \* 2-level encrypted S3 CAS manifest catalog (`_catalog/current.bin` + child manifests), one watermark per source WAL
     catalogWatermark, manifest, compactionInFlight,
     \* Queries & discrete logical clock
     now, activeQueries

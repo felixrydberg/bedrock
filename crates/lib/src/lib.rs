@@ -2,6 +2,7 @@
 
 pub mod actors;
 pub mod admin;
+pub mod analytics;
 pub mod auth;
 pub mod cdn;
 pub mod client;
@@ -65,6 +66,27 @@ pub fn uuid() -> String {
     // RFC 9562: version 4 in bits 76..80, variant `10` in bits 62..64.
     let bits = (bits & !(0xf << 76) & !(0x3 << 62)) | (0x4 << 76) | (0x2 << 62);
     format!("{bits:032x}")
+}
+
+/// A random version 7 UUID (RFC 9562) as 36 lowercase hyphenated characters, ordered by [`wall_ms`].
+/// Draws random bits from the runtime RNG (seeded under madsim) for deterministic replay.
+#[allow(clippy::disallowed_methods)]
+pub fn uuidv7() -> String {
+    let ts_ms = u128::from(wall_ms()) & 0xffff_ffff_ffff;
+    let rand: u128 = madsim::rand::random();
+    let bits = (ts_ms << 80)
+        | (0x7 << 76)
+        | (rand & 0x0fff_0000_0000_0000_0000)
+        | (0x2 << 62)
+        | (rand & 0x3fff_ffff_ffff_ffff);
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        (bits >> 96) as u32,
+        (bits >> 80) as u16,
+        (bits >> 64) as u16,
+        (bits >> 48) as u16,
+        (bits & 0xffff_ffff_ffff) as u64,
+    )
 }
 
 /// Runs blocking work on Tokio's blocking pool, or inline under madsim where worker threads are absent.
