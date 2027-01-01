@@ -3300,6 +3300,102 @@ mod s3_catalog_tests {
             .collect();
         assert_eq!(ids2, vec!["f-1-small", "f-2-small"]);
     }
+
+    #[tokio::test]
+    async fn purge_dataset_keeps_tombstone_when_prefix_stays_nonempty() {
+        use axum::body::Bytes;
+        use bedrock_lib::analytics::catalog::{CatalogGet, CatalogPutMode};
+
+        struct PersistentObjectStore {
+            inner: Arc<MemoryCatalogStore>,
+            lingering_key: String,
+        }
+
+        #[async_trait::async_trait]
+        impl CatalogObjectStore for PersistentObjectStore {
+            async fn put_if(
+                &self,
+                path: &str,
+                body: Bytes,
+                mode: CatalogPutMode,
+            ) -> Result<String, CatalogError> {
+                self.inner.put_if(path, body, mode).await
+            }
+
+            async fn get_if_none_match(
+                &self,
+                path: &str,
+                if_none_match: Option<&str>,
+            ) -> Result<CatalogGet, CatalogError> {
+                self.inner.get_if_none_match(path, if_none_match).await
+            }
+
+            async fn delete(&self, path: &str) -> Result<(), CatalogError> {
+                self.inner.delete(path).await
+            }
+
+            async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, CatalogError> {
+                let mut keys = self.inner.list_prefix(prefix).await?;
+                if !keys.contains(&self.lingering_key) {
+                    keys.push(self.lingering_key.clone());
+                    keys.sort();
+                }
+                Ok(keys)
+            }
+        }
+
+        let (tenant, ds_id, mem, _, datasets, _, _, _) =
+            setup_catalog(S3CatalogConfig::default()).await;
+        let lingering_key = format!("{tenant}/{ds_id}/dt=2025-12-29/hr=09/inflight.parquet");
+        let store = Arc::new(PersistentObjectStore {
+            inner: mem.clone(),
+            lingering_key,
+        });
+        let eu_provider = Arc::new(SimKeyProvider::new("sim-eu"));
+        let eu_kek = KekRef::new("sim://eu/transit/kek").unwrap();
+        let w = eu_provider.wrap(&eu_kek, &Dek::generate()).await.unwrap();
+        datasets.lock().unwrap().insert(
+            ds_id.clone(),
+            AnalyticsDatasetKeys {
+                format_version: KEY_VERSION,
+                tenant_id: tenant.clone(),
+                dataset_id: ds_id.clone(),
+                home_region: "eu".into(),
+                active_version: 1,
+                versions: vec![AnalyticsKeyVersion {
+                    key_version: 1,
+                    wrapped_dek: w.into_bytes(),
+                    kek_ref: eu_kek.as_str().into(),
+                    created_at_ms: 1,
+                }],
+                updated_at_ms: 1,
+            },
+        );
+        let resolver = Arc::new(AnalyticsKeyResolver::in_memory(
+            Arc::new(DekCache::new(DekCacheConfig::default())),
+            Arc::new(RegionKeyProviders::new().with_region("eu", eu_provider)),
+            "eu",
+            datasets,
+            Arc::new(Mutex::new(BTreeMap::new())),
+        ));
+        let catalog = S3Catalog::new(store, resolver, S3CatalogConfig::default());
+
+        let err = catalog.purge_dataset(&tenant, &ds_id).await.unwrap_err();
+        assert!(matches!(err, CatalogError::Unavailable(_)), "got {err:?}");
+        let root_path = catalog_root_path(&tenant, &ds_id).unwrap();
+        assert!(
+            mem.contains(&root_path),
+            "current.bin tombstone must be preserved while prefix stays non-empty"
+        );
+        assert!(
+            catalog
+                .read_root(&tenant, &ds_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .purging
+        );
+    }
 }
 
 #[cfg(not(madsim))]
@@ -3594,16 +3690,18 @@ mod analytics_key_revision_tests {
         assert!(matches!(err, CryptoError::Unavailable(_)), "got {err:?}");
         assert!(state.lock().unwrap().last_tenant_min_rev >= 7);
 
-        // Once tenant replies at revision 8, resolver's monotonic floor advances to 8.
-        {
-            let mut s = state.lock().unwrap();
-            s.force_tenant_reply_rev = Some(8);
-            s.revision = 8;
-        }
+        // Keep state.revision = 7 while tenant replies at 8 to prove check_tenant_active itself
+        // advances min_revision to 8.
+        state.lock().unwrap().force_tenant_reply_rev = Some(8);
         resolver.resolve(&ds_id, None, 0).await.unwrap();
-        assert_eq!(state.lock().unwrap().last_tenant_min_rev, 8);
+        assert_eq!(state.lock().unwrap().last_tenant_min_rev, 7);
 
-        // Explicit advance_min_revision(10) forces subsequent resolve(.., 0) to request >= 10 and fail on rev 8.
+        // Next resolve(.., 0) must request >= 8 and fail closed against stale dataset revision 7.
+        let err = resolver.resolve(&ds_id, None, 0).await.unwrap_err();
+        assert!(matches!(err, CryptoError::Unavailable(_)), "got {err:?}");
+        assert_eq!(state.lock().unwrap().last_dataset_min_rev, 8);
+
+        // Explicit advance_min_revision(10) forces subsequent resolve(.., 0) to request >= 10.
         resolver.advance_min_revision(10);
         let err = resolver.resolve(&ds_id, None, 0).await.unwrap_err();
         assert!(matches!(err, CryptoError::Unavailable(_)), "got {err:?}");
@@ -3663,7 +3761,8 @@ mod analytics_key_revision_tests {
             .await
             .unwrap_err();
         assert!(matches!(err, CryptoError::Unavailable(_)), "got {err:?}");
-        assert!(state.lock().unwrap().last_tenant_min_rev >= rev);
+        // The authoritative head probe advances the namespace past `rev`.
+        assert!(state.lock().unwrap().last_tenant_min_rev > rev);
         assert_eq!(eu_provider.wrap_count(), wraps_before);
     }
 }

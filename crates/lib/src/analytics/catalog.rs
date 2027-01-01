@@ -792,8 +792,12 @@ impl S3Catalog {
         }
 
         // Pre-check purging, watermark, and live manifest duplicates before writing child manifests.
+        let mut remaining = self.config.max_cas_retries.max(1);
         let mut checked_manifests = BTreeSet::new();
-        if let Some((initial_root, _)) = self.load_root(tenant_id, dataset_id).await? {
+        loop {
+            let Some((initial_root, _)) = self.load_root(tenant_id, dataset_id).await? else {
+                break;
+            };
             if initial_root.purging {
                 return Err(purging_error(tenant_id, dataset_id));
             }
@@ -813,15 +817,33 @@ impl S3Catalog {
                     watermark: initial_wm,
                 });
             }
-            self.check_live_duplicates(
-                tenant_id,
-                dataset_id,
-                &initial_root,
-                &seen_ids,
-                &seen_paths,
-                &mut checked_manifests,
-            )
-            .await?;
+            match self
+                .check_live_duplicates(
+                    tenant_id,
+                    dataset_id,
+                    &initial_root,
+                    &seen_ids,
+                    &seen_paths,
+                    &mut checked_manifests,
+                )
+                .await
+            {
+                Ok(()) => break,
+                Err(CatalogError::NotFound(_)) => {
+                    self.root_cache
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .pop(&(tenant_id.to_owned(), dataset_id.to_owned()));
+                    if remaining <= 1 {
+                        return Err(CatalogError::Conflict(format!(
+                            "exceeded {} CAS retries checking live manifests",
+                            self.config.max_cas_retries
+                        )));
+                    }
+                    remaining -= 1;
+                }
+                Err(err) => return Err(err),
+            }
         }
 
         // Write immutable child manifests before the root CAS commit.
@@ -865,9 +887,9 @@ impl S3Catalog {
             NeedCheck(pb::CatalogRoot),
         }
 
-        for _ in 0..self.config.max_cas_retries.max(1) {
+        while remaining > 0 {
             let cas_res = self
-                .cas_update_root(tenant_id, dataset_id, |current| {
+                .cas_update_root_with_budget(tenant_id, dataset_id, &mut remaining, |current| {
                     let mut root = current.cloned().unwrap_or_else(empty_root);
                     if root.purging {
                         return Err(purging_error(tenant_id, dataset_id));
@@ -919,7 +941,7 @@ impl S3Catalog {
                     return Ok(outcome);
                 }
                 Ok((_, RegisterCasStep::NeedCheck(root))) => {
-                    if let Err(err) = self
+                    match self
                         .check_live_duplicates(
                             tenant_id,
                             dataset_id,
@@ -930,9 +952,24 @@ impl S3Catalog {
                         )
                         .await
                     {
-                        self.cleanup_unreferenced_orphans(tenant_id, dataset_id, &written_paths)
+                        Ok(()) => {}
+                        Err(CatalogError::NotFound(_)) => {
+                            // Root snapshot went stale (e.g. concurrent compaction/GC or purge);
+                            // reload on the next iteration using the shared retry budget.
+                            self.root_cache
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .pop(&(tenant_id.to_owned(), dataset_id.to_owned()));
+                        }
+                        Err(err) => {
+                            self.cleanup_unreferenced_orphans(
+                                tenant_id,
+                                dataset_id,
+                                &written_paths,
+                            )
                             .await;
-                        return Err(err);
+                            return Err(err);
+                        }
                     }
                 }
                 Err(CasError::ConflictExhausted) => {
@@ -1771,6 +1808,11 @@ impl S3Catalog {
     }
 
     /// Fences the dataset, deletes every object under `{tenant_id}/{dataset_id}/`, and clears caches.
+    ///
+    /// Callers must quiesce or drain writers (or revoke dataset keys) before calling `purge_dataset`
+    /// so the prefix settles. The final `current.bin` tombstone is deleted only after a listing
+    /// pass observes no remaining non-root objects; otherwise it is preserved and
+    /// [`CatalogError::Unavailable`] is returned so the caller can retry.
     pub async fn purge_dataset(
         &self,
         tenant_id: &str,
@@ -1782,6 +1824,7 @@ impl S3Catalog {
 
         let mut deleted = 0u64;
         let mut saw_root = false;
+        let mut empty_confirmed = false;
         // Loop up to 4 passes to remove objects that were in-flight before `mark_purging` landed.
         for _ in 0..4 {
             let keys = self.store.list_prefix(&prefix).await?;
@@ -1797,8 +1840,15 @@ impl S3Catalog {
                 deleted += 1;
             }
             if !non_root_found {
+                empty_confirmed = true;
                 break;
             }
+        }
+        if !empty_confirmed {
+            return Err(CatalogError::Unavailable(
+                "dataset prefix still receiving objects during purge; retry after writers drain"
+                    .into(),
+            ));
         }
         if saw_root {
             self.store.delete(&root_path).await?;
@@ -2050,13 +2100,26 @@ impl S3Catalog {
         &self,
         tenant_id: &str,
         dataset_id: &str,
+        mutator: impl FnMut(Option<&pb::CatalogRoot>) -> Result<CasDecision<T>, CatalogError>,
+    ) -> Result<(Option<pb::CatalogRoot>, T), CasError> {
+        let mut remaining = self.config.max_cas_retries.max(1);
+        self.cas_update_root_with_budget(tenant_id, dataset_id, &mut remaining, mutator)
+            .await
+    }
+
+    async fn cas_update_root_with_budget<T>(
+        &self,
+        tenant_id: &str,
+        dataset_id: &str,
+        attempts_left: &mut usize,
         mut mutator: impl FnMut(Option<&pb::CatalogRoot>) -> Result<CasDecision<T>, CatalogError>,
     ) -> Result<(Option<pb::CatalogRoot>, T), CasError> {
         let path =
             catalog_root_path(tenant_id, dataset_id).map_err(|s| CasError::Fatal(s.into()))?;
         let cache_key = (tenant_id.to_owned(), dataset_id.to_owned());
 
-        for _ in 0..self.config.max_cas_retries.max(1) {
+        while *attempts_left > 0 {
+            *attempts_left -= 1;
             let loaded = self
                 .load_root(tenant_id, dataset_id)
                 .await
@@ -2430,6 +2493,8 @@ fn stats_match_filters(stats: &FileStats, req: &QueryPlanRequest) -> bool {
     true
 }
 
+/// Selects up to `target_bytes` of undersized files, treating `target_bytes` as a soft limit until
+/// `min_files` inputs are selected (up to `min_files * target_bytes`).
 fn take_compaction_batch(
     inputs: Vec<(String, pb::CompactFileInput)>,
     target_bytes: u64,
