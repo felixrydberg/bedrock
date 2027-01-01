@@ -109,7 +109,11 @@ const FORBIDDEN_SQL_TOKENS: &[&str] = &[
     "UNPIVOT",
     "EXPLAIN",
     "ST_READ",
+    "JSON_EXECUTE_SERIALIZED_SQL",
+    "JSON_SERIALIZE_SQL",
 ];
+
+const ALLOWED_TABLE_FUNCTIONS: &[&str] = &["UNNEST", "RANGE", "GENERATE_SERIES"];
 
 fn is_forbidden_sql_token(upper: &str) -> bool {
     FORBIDDEN_SQL_TOKENS.contains(&upper)
@@ -393,6 +397,7 @@ fn catalog_to_status(err: CatalogError) -> Status {
         CatalogError::InvalidInput(msg) => Status::invalid_argument(msg),
         CatalogError::NotFound(msg) => Status::not_found(msg),
         CatalogError::Conflict(msg) => Status::aborted(msg),
+        CatalogError::Purging(msg) => Status::failed_precondition(msg),
         CatalogError::Corruption(msg) => Status::data_loss(msg),
         CatalogError::Crypto(err) => crypto_to_status(err),
         CatalogError::Unavailable(msg) => Status::unavailable(msg),
@@ -1222,6 +1227,20 @@ impl QueryEngine for InMemoryQueryEngine {
             let col = plan
                 .count_alias
                 .unwrap_or_else(|| "count_star()".to_owned());
+            if plan.limit == Some(0) {
+                return Ok(QueryResult {
+                    columns: vec![col],
+                    rows_json: Vec::new(),
+                    truncated: false,
+                });
+            }
+            if exec.max_rows == 0 {
+                return Ok(QueryResult {
+                    columns: vec![col],
+                    rows_json: Vec::new(),
+                    truncated: true,
+                });
+            }
             let mut obj = Map::new();
             obj.insert(col.clone(), Value::from(rows.len() as u64));
             let row_json = serde_json::to_string(&Value::Object(obj))
@@ -1242,18 +1261,30 @@ impl QueryEngine for InMemoryQueryEngine {
             });
         }
 
-        let effective_limit = match plan.limit {
-            Some(lim) => (lim as usize).min(exec.max_rows as usize),
-            None => exec.max_rows as usize,
+        let schema_cols = default_columns(plan.table);
+        let selected_cols = plan.columns.unwrap_or_else(|| schema_cols.clone());
+        let known_cols: BTreeSet<&str> =
+            schema_cols.iter().map(|(name, _)| name.as_str()).collect();
+        for (src, _) in &selected_cols {
+            if !known_cols.contains(src.as_str()) {
+                return Err(Status::invalid_argument(format!(
+                    "unknown column {src:?} on table {}",
+                    plan.table.as_str()
+                )));
+            }
+        }
+        let sql_result_len = match plan.limit {
+            Some(lim) => rows.len().min(usize::try_from(lim).unwrap_or(usize::MAX)),
+            None => rows.len(),
         };
-        let truncated = rows.len() > effective_limit;
-        let selected_cols = plan.columns.unwrap_or_else(|| default_columns(plan.table));
+        let effective_limit = sql_result_len.min(exec.max_rows as usize);
+        let truncated = sql_result_len > exec.max_rows as usize;
         let output_columns: Vec<String> = selected_cols
             .iter()
             .map(|(_, alias)| alias.clone())
             .collect();
 
-        let mut rows_json = Vec::with_capacity(rows.len().min(effective_limit));
+        let mut rows_json = Vec::with_capacity(effective_limit);
         for (_, row_map) in rows.into_iter().take(effective_limit) {
             let mut out = Vec::with_capacity(selected_cols.len());
             for (src, alias) in &selected_cols {
@@ -1664,10 +1695,40 @@ impl SqlToken {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct FromState {
     in_from: bool,
     expecting_source: bool,
+    is_func_call: bool,
+    func_name: Option<String>,
+    saw_query: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum IsClause {
+    #[default]
+    None,
+    Is,
+    IsNot,
+    IsDistinct,
+}
+
+fn is_from_expr_func(frame: &FromState) -> bool {
+    frame.is_func_call
+        && !frame.saw_query
+        && frame.func_name.as_deref().is_some_and(|name| {
+            matches!(
+                name,
+                "TRIM"
+                    | "LTRIM"
+                    | "RTRIM"
+                    | "BTRIM"
+                    | "EXTRACT"
+                    | "SUBSTRING"
+                    | "SUBSTR"
+                    | "OVERLAY"
+            )
+        })
 }
 
 fn collect_cte_names(tokens: &[SqlToken]) -> BTreeSet<String> {
@@ -1782,22 +1843,41 @@ pub fn validate_read_only_sql(sql: &str) -> Result<String, Status> {
 
     let cte_names = collect_cte_names(&tokens);
     let mut stack = vec![FromState::default()];
-    for tok in &tokens {
+    let mut prev_word: Option<String> = None;
+    let mut prev_is_func_ident = false;
+    let mut is_clause = IsClause::None;
+    for (idx, tok) in tokens.iter().enumerate() {
+        let next = tokens.get(idx + 1);
         match tok {
             SqlToken::LParen => {
                 let inherit_expect = stack.last().is_some_and(|s| s.expecting_source);
                 if let Some(parent) = stack.last_mut() {
                     parent.expecting_source = false;
                 }
+                let is_func_call = prev_is_func_ident;
+                let func_name = if is_func_call {
+                    prev_word.clone()
+                } else {
+                    None
+                };
                 stack.push(FromState {
                     in_from: inherit_expect,
                     expecting_source: inherit_expect,
+                    is_func_call,
+                    func_name,
+                    saw_query: false,
                 });
+                prev_word = None;
+                prev_is_func_ident = false;
+                is_clause = IsClause::None;
             }
             SqlToken::RParen => {
                 if stack.len() > 1 {
                     stack.pop();
                 }
+                prev_word = None;
+                prev_is_func_ident = false;
+                is_clause = IsClause::None;
             }
             SqlToken::Comma => {
                 if let Some(cur) = stack.last_mut()
@@ -1805,6 +1885,9 @@ pub fn validate_read_only_sql(sql: &str) -> Result<String, Status> {
                 {
                     cur.expecting_source = true;
                 }
+                prev_word = None;
+                prev_is_func_ident = false;
+                is_clause = IsClause::None;
             }
             SqlToken::StringLiteral => {
                 if stack.last().is_some_and(|s| s.expecting_source) {
@@ -1812,11 +1895,19 @@ pub fn validate_read_only_sql(sql: &str) -> Result<String, Status> {
                         "string literal table sources are not permitted",
                     ));
                 }
+                prev_word = None;
+                prev_is_func_ident = false;
+                is_clause = IsClause::None;
             }
             SqlToken::DoubleQuoted(ident) => {
                 if let Some(cur) = stack.last_mut()
                     && cur.expecting_source
                 {
+                    if matches!(next, Some(SqlToken::LParen)) {
+                        return Err(Status::invalid_argument(
+                            "quoted table function calls are not permitted",
+                        ));
+                    }
                     let lower = ident.to_ascii_lowercase();
                     let allowed = TableKind::parse(&lower).is_some() || cte_names.contains(&lower);
                     if is_path_or_uri_like(ident) || !allowed {
@@ -1826,10 +1917,27 @@ pub fn validate_read_only_sql(sql: &str) -> Result<String, Status> {
                     }
                     cur.expecting_source = false;
                 }
+                prev_word = None;
+                prev_is_func_ident = true;
+                is_clause = IsClause::None;
             }
             SqlToken::Word(word) => {
                 let upper = word.to_ascii_uppercase();
+                let next_is_lparen = matches!(next, Some(SqlToken::LParen));
                 if let Some(cur) = stack.last_mut() {
+                    if cur.expecting_source
+                        && next_is_lparen
+                        && !ALLOWED_TABLE_FUNCTIONS.contains(&upper.as_str())
+                    {
+                        return Err(Status::invalid_argument(format!(
+                            "table function {upper} is not permitted"
+                        )));
+                    }
+                    if matches!(upper.as_str(), "SELECT" | "WITH") {
+                        cur.saw_query = true;
+                    }
+                    let is_expr_from = upper == "FROM"
+                        && (is_clause == IsClause::IsDistinct || is_from_expr_func(cur));
                     if matches!(
                         upper.as_str(),
                         "FROM"
@@ -1840,11 +1948,22 @@ pub fn validate_read_only_sql(sql: &str) -> Result<String, Status> {
                             | "DESCRIBE"
                             | "SUMMARIZE"
                             | "SHOW"
-                    ) {
+                    ) && !is_expr_from
+                    {
                         cur.in_from = true;
                         cur.expecting_source = true;
                     } else if cur.expecting_source && matches!(upper.as_str(), "LATERAL" | "ONLY") {
                         cur.expecting_source = true;
+                    } else if cur.in_from
+                        && upper == "WITH"
+                        && matches!(
+                            next,
+                            Some(SqlToken::Word(n)) if n.eq_ignore_ascii_case("ORDINALITY")
+                        )
+                    {
+                        // Keep `cur.in_from = true` so comma-separated sources after
+                        // `WITH ORDINALITY` remain validated as table sources.
+                        cur.expecting_source = false;
                     } else if cur.in_from
                         && matches!(
                             upper.as_str(),
@@ -1870,6 +1989,14 @@ pub fn validate_read_only_sql(sql: &str) -> Result<String, Status> {
                         cur.expecting_source = false;
                     }
                 }
+                is_clause = match (is_clause, upper.as_str()) {
+                    (_, "IS") => IsClause::Is,
+                    (IsClause::Is, "NOT") => IsClause::IsNot,
+                    (IsClause::Is | IsClause::IsNot, "DISTINCT") => IsClause::IsDistinct,
+                    _ => IsClause::None,
+                };
+                prev_word = Some(upper);
+                prev_is_func_ident = true;
             }
         }
     }

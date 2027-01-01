@@ -249,6 +249,21 @@ fn sql_validator_enforces_read_only_safety() {
     assert!(
         validate_read_only_sql("SELECT * FROM events WHERE event_name = 'it''s DELETE ok'").is_ok()
     );
+    assert!(validate_read_only_sql("SELECT * FROM range(3)").is_ok());
+    assert!(
+        validate_read_only_sql("SELECT * FROM events JOIN unnest([1,2]) AS t(x) ON true").is_ok()
+    );
+    assert!(
+        validate_read_only_sql("SELECT * FROM logs WHERE service_name IS DISTINCT FROM 'x'")
+            .is_ok()
+    );
+    assert!(
+        validate_read_only_sql("SELECT * FROM logs WHERE service_name IS NOT DISTINCT FROM 'x'")
+            .is_ok()
+    );
+    assert!(validate_read_only_sql("SELECT trim('x' FROM 'xxx') FROM events").is_ok());
+    assert!(validate_read_only_sql("SELECT extract(year FROM timestamp) FROM events").is_ok());
+    assert!(validate_read_only_sql("SELECT substring(body FROM 1 FOR 3) FROM logs").is_ok());
     assert_eq!(
         detect_referenced_tables("SELECT * FROM events WHERE body = 'logs spans'"),
         vec![TableKind::Events]
@@ -299,6 +314,14 @@ fn sql_validator_enforces_read_only_safety() {
         "SELECT * FROM (TABLE 'http://169.254.169.254/latest/meta-data/')",
         "SELECT * FROM (TABLE \"http://169.254.169.254/latest/meta-data/\")",
         "SELECT * FROM events, VALUES ('a'), 'http://169.254.169.254/latest/meta-data/'",
+        "SELECT * FROM json_execute_serialized_sql(json_serialize_sql('SELECT * FROM read_text(''http://host/x'')'))",
+        "SELECT * FROM range(1) WITH ORDINALITY, 'http://host/x.parquet'",
+        "SELECT * FROM custom_tbl_fn(1)",
+        "SELECT * FROM \"events\"()",
+        "SELECT * FROM events WHERE event_name IN (SELECT event_name FROM 'http://host/x.parquet')",
+        "SELECT * FROM events WHERE event_name IS DISTINCT FROM (SELECT event_name FROM 'http://host/x.parquet')",
+        "SELECT trim('x' FROM (SELECT event_name FROM 'http://host/x.parquet')) FROM events",
+        "SELECT * FROM (SELECT * FROM 'http://host/x.parquet')",
         "SELECT * FROM \"http://169.254.169.254/latest/meta-data/\"",
         "SELECT * FROM \"/etc/passwd\"",
         "SELECT * FROM \"other_unknown_table\"",
@@ -377,6 +400,10 @@ fn catalog_error_mapping_to_grpc_status() {
     assert_eq!(
         catalog_to_status(CatalogError::Conflict("etag".into())).code(),
         Code::Aborted
+    );
+    assert_eq!(
+        catalog_to_status(CatalogError::Purging("purging".into())).code(),
+        Code::FailedPrecondition
     );
     assert_eq!(
         catalog_to_status(CatalogError::Corruption("corrupt".into())).code(),
@@ -1198,6 +1225,124 @@ async fn query_multi_key_version_truncation_and_empty_table() {
     assert_eq!(empty.files_scanned, 0);
     assert!(!empty.truncated);
     assert_eq!(empty.rows_json, vec![r#"{"cnt":0}"#]);
+}
+
+#[tokio::test]
+async fn in_memory_engine_limit_truncation_and_column_validation() {
+    let env = setup_env(AnalyticsQueryConfig::default()).await;
+    let base_ts = 1_767_225_600_000_000_000i64;
+    let f1 = write_events_file(
+        &env,
+        "lim-f1",
+        1,
+        vec![
+            event_row(base_ts + 10, 1001, "a", 1.0),
+            event_row(base_ts + 20, 1002, "b", 2.0),
+            event_row(base_ts + 30, 1003, "c", 3.0),
+        ],
+    );
+    let qfile = QueryFile {
+        file_id: f1.file_id.clone(),
+        s3_path: f1.s3_path.clone(),
+        table: TableKind::Events,
+        key_version: 1,
+        byte_size: f1.byte_size,
+    };
+    let dek1 = env.deks.get(&1).unwrap();
+    let engine = InMemoryQueryEngine::new(env.io.clone());
+    let run = |sql: &str, max_rows: u32, files: Vec<QueryFile>| {
+        let mut keys = BTreeMap::new();
+        keys.insert(
+            1,
+            derive_parquet_key(dek1, &env.dataset_id, KeyVersion::new(1).unwrap()),
+        );
+        engine.execute(QueryExecution {
+            validated_sql: sql.to_owned(),
+            files,
+            keys,
+            max_rows,
+            timeout: Duration::from_secs(5),
+            presign_ttl: Duration::from_secs(60),
+            memory_limit: "256MB".into(),
+            threads: 1,
+        })
+    };
+
+    // COUNT(*) LIMIT 0 returns 0 rows and truncated = false.
+    let c0 = run(
+        "SELECT COUNT(*) AS cnt FROM events LIMIT 0",
+        10,
+        vec![qfile.clone()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(c0.columns, vec!["cnt"]);
+    assert!(c0.rows_json.is_empty());
+    assert!(!c0.truncated);
+
+    // COUNT(*) LIMIT 1 with max_rows > 0 returns 1 row, truncated = false.
+    let c1 = run(
+        "SELECT COUNT(*) AS cnt FROM events LIMIT 1",
+        10,
+        vec![qfile.clone()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(c1.columns, vec!["cnt"]);
+    assert_eq!(c1.rows_json, vec![r#"{"cnt":3}"#]);
+    assert!(!c1.truncated);
+
+    // COUNT(*) with max_rows == 0 reports truncated = true for both LIMIT >= 1 and no LIMIT.
+    let c1_zero = run(
+        "SELECT COUNT(*) AS cnt FROM events LIMIT 1",
+        0,
+        vec![qfile.clone()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(c1_zero.columns, vec!["cnt"]);
+    assert!(c1_zero.rows_json.is_empty());
+    assert!(c1_zero.truncated);
+
+    let c_none_zero = run("SELECT COUNT(*) AS cnt FROM events", 0, vec![qfile.clone()])
+        .await
+        .unwrap();
+    assert_eq!(c_none_zero.columns, vec!["cnt"]);
+    assert!(c_none_zero.rows_json.is_empty());
+    assert!(c_none_zero.truncated);
+
+    // SQL LIMIT smaller than max_rows must NOT report truncated = true.
+    let lim1 = run(
+        "SELECT event_name FROM events LIMIT 1",
+        10,
+        vec![qfile.clone()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(lim1.rows_json.len(), 1);
+    assert!(!lim1.truncated);
+
+    // SQL result larger than max_rows reports truncated = true.
+    let lim3 = run(
+        "SELECT event_name FROM events LIMIT 3",
+        2,
+        vec![qfile.clone()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(lim3.rows_json.len(), 2);
+    assert!(lim3.truncated);
+
+    // Unknown column rejected even on empty table or LIMIT 0.
+    let empty_err = run("SELECT nonexistent FROM logs", 10, Vec::new())
+        .await
+        .unwrap_err();
+    assert_eq!(empty_err.code(), Code::InvalidArgument);
+
+    let lim0_err = run("SELECT nonexistent FROM events LIMIT 0", 10, vec![qfile])
+        .await
+        .unwrap_err();
+    assert_eq!(lim0_err.code(), Code::InvalidArgument);
 }
 
 #[tokio::test]
