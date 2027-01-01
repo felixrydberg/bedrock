@@ -182,7 +182,7 @@ record, including `handoff-volume-faulty`, which did not finish locally:
 | `merge` | 262 | 112 | 1 s |
 | `materialized` | 2,207 | 888 | 1 s |
 | `publisher` | 2,965 | 436 | 1 s |
-| `deploy` (2026-12-26) | 102,598 | 23,822 | 2 s |
+| `deploy` (2026-12-31, GitHub runner) | 4,434,002 | 588,438 | 11 s |
 | `cron` (2026-12-22) | 75,553 | 19,198 | 2 s |
 | `workflow` (2026-12-25, GitHub runner) | 921,154 | 176,562 | 8 s |
 | `restart` (2026-12-23) | 34,509,260 | 13,650,378 | 66 s |

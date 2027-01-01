@@ -41,14 +41,16 @@ fn a_record_round_trips_and_names_its_bundle() {
         assets: Hash::of(b"assets").0.to_vec(),
         owner: "tenant".into(),
         preview_urls: true,
+        replaces: "0a".into(),
     };
     let decoded = decode(Some(record.encode_to_vec())).unwrap().unwrap();
     assert_eq!(decoded, record);
     assert_eq!(decoded.bundle(), Some(bundle));
     assert_eq!(Deployment::default().bundle(), None);
-    // A rerun's publish answers a newer revision; the request is the same.
+    // A rerun's publish answers a newer revision, and it finds a later activation; the request is the same.
     let rerun = Deployment {
         cdn_revision: 12,
+        replaces: "0b".into(),
         ..record.clone()
     };
     assert_eq!(rerun.requested(), record.requested());
@@ -66,6 +68,30 @@ fn a_record_round_trips_and_names_its_bundle() {
     assert!(decode(Some(vec![0xff])).is_err());
     let unknown = Deployment { state: 7, ..record };
     assert!(decode(Some(unknown.encode_to_vec())).is_err());
+}
+
+/// Every tenant's name for a Worker fits one hostname label and stays the same (#305).
+#[test]
+fn a_unique_name_is_one_label_of_its_tenant() {
+    assert_eq!(unique("one", "shop"), unique("one", "shop"));
+    assert_ne!(unique("one", "shop"), unique("two", "shop"));
+    // The owner and the name are kept apart.
+    assert_ne!(unique("on", "eshop"), unique("one", "shop"));
+    assert!(unique("one", "shop").starts_with("shop-"));
+    let long = "x".repeat(63);
+    for name in ["shop", "a", "my-app_2", &long, &long[..62], &long[..32]] {
+        let unique = unique("one", name);
+        assert!(is_label(name) && is_label(&unique), "{unique}");
+        assert_eq!(unique.len(), (name.len() + 7).min(63));
+    }
+    // Cut to the same start, they still differ.
+    assert_ne!(unique("one", &long), unique("one", &long[..62]));
+    let id = "0123456789abcdef0123456789abcdef";
+    for name in ["", "-a", "MyApp", "a.b", "é", id, &"a".repeat(64)] {
+        assert!(!is_label(name), "{name}");
+    }
+    // Any name can be looked up, also one that no Worker can have.
+    assert_eq!(unique("one", &"é".repeat(80)).chars().count(), 63);
 }
 
 /// A Worker ID that a Gateway would take for a deployment ID (#301) is refused before anything is read or written.

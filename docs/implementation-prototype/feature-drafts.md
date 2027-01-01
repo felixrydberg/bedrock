@@ -1232,6 +1232,14 @@ issue, its body is written from those sections in the usual template. All are cr
       WebSockets apart from the tenant's other ones, each up to the tenant's limit. A Durable Object does not: previews
       reach the same objects, and their sockets count towards the most that one object holds. An older
       Compute host does not know a preview and an older publisher drops the setting: upgrade both before turning it on.
+      Amended 2026-12-29 (#305): tenants share these names, so `worker/{worker_id}/claim` records the one that holds each.
+      Another tenant that deploys the same name gets `{name}-{6 characters}`, computed from its ID and the name, and both keep
+      their address until the Worker is deleted. The claim also holds an ID that every activation replaces. A deploy records
+      the one it found first and activates only while that is the latest, so of two overlapping deploys the first to activate
+      wins, and a repeated one never undoes a later deploy or rollback. A queue stores the name its tenant chose, and each
+      delivery resolves it. A Worker from before this is its active deployment's owner's; without an active deployment its
+      name is free. An older publisher does not check claims: upgrade every one of them
+      together, after the Compute hosts, which resolve the queues' names.
     - **No derived state.** Holders keep path rows and ref keys as ordinary L2 range data, rebuilt by range bootstrap (B-21).
       Ref keys arriving trigger prewarming (B-34); the last ref key of an artifact leaving makes it a GC candidate (B-44).
     - **Storage tiers.** L2 owners keep path rows and ref keys on disk and never evict them; they hold artifact bytes until idle

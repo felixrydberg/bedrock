@@ -230,6 +230,23 @@ has "$hash" cli cdn list smoke-site
 cli cdn get "$hash" | cmp - "$work/assets/blob.bin"
 refused --tenant "$tenant" worker deploy smoke-site "$first"
 refused --tenant "$tenant" worker delete smoke-site
+# The name is taken, so another tenant's Worker gets an address of its own, and keeps it.
+cli --tenant "$tenant" worker deploy smoke-site --assets "$work/assets" >"$work/theirs"
+theirs=$(json worker <"$work/theirs")
+[[ $theirs == smoke-site-?????? ]]
+[ "$(json url <"$work/theirs")" = "http://$theirs.localhost:8080" ]
+expect "<h1>second $$</h1>" site "$theirs" /
+has "\"worker\": \"$theirs\"" cli --tenant "$tenant" worker deploy smoke-site --assets "$work/assets"
+has "\"worker\": \"$theirs\"" cli --tenant "$tenant" deployment list smoke-site
+has "\"worker\": \"$theirs\"" cli --tenant "$tenant" cdn list smoke-site
+cli --tenant "$tenant" actor create smoke-site Unused >"$work/unused"
+has "\"worker\": \"$theirs\"" cat "$work/unused"
+cli record delete quicksilver infrastructure "actor_ns/$(json namespace <"$work/unused")" >/dev/null
+# Only with `--tenant` is another tenant's Worker deleted.
+refused worker delete "$theirs"
+cli --tenant "$tenant" worker delete smoke-site >/dev/null
+refused --tenant "$tenant" worker delete smoke-site
+has "\"active\": \"$second\"" cli worker get smoke-site
 cli worker deploy smoke-site "$first" >/dev/null
 expect "<h1>smoke $$</h1>" site smoke-site /
 refused deployment delete "$first"

@@ -21,6 +21,7 @@
 
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -65,6 +66,7 @@ const VOLUMES: [&str; 3] = ["10.0.9.31", "10.0.9.32", "10.0.9.33"];
 const GATEWAY: &str = "10.0.9.41";
 const COMPUTES: [&str; 2] = ["10.0.9.51", "10.0.9.52"];
 const WORKER: &str = "w";
+const OWNER: &str = "tenant";
 const BUNDLE: &[u8] = b"cron";
 const MINUTE: u64 = 60_000;
 
@@ -262,11 +264,15 @@ fn deployer_with(bulks: Arc<dyn Bulks>) -> Deployer {
     }
 }
 
-/// The write API, with one whole `delete_worker` right before the first commit that would make a deployment active.
-struct DeletedFirst(WriteApi, AtomicBool);
+/// The write API, with all of `race` right before the first commit that would set `key`.
+struct Raced {
+    key: Vec<u8>,
+    race: fn() -> Pin<Box<dyn Future<Output = ()> + Send>>,
+    ran: AtomicBool,
+}
 
 #[async_trait]
-impl Bulks for DeletedFirst {
+impl Bulks for Raced {
     async fn commit(
         &self,
         dataset: &str,
@@ -274,17 +280,34 @@ impl Bulks for DeletedFirst {
         changes: Changes,
         expected: Option<u64>,
     ) -> Result<u64, cdn::Error> {
-        let active = deploy::active_key(WORKER).unwrap();
-        if changes.iter().any(|(k, v)| *k == active && v.is_some())
-            && !self.1.swap(true, Ordering::SeqCst)
+        if changes.iter().any(|(k, v)| *k == self.key && v.is_some())
+            && !self.ran.swap(true, Ordering::SeqCst)
         {
-            until("delete_worker inside an activation", || async {
-                deployer().delete_worker(WORKER).await.ok()
-            })
-            .await;
+            (self.race)().await;
         }
-        self.0.commit(dataset, namespace, changes, expected).await
+        write_api()
+            .commit(dataset, namespace, changes, expected)
+            .await
     }
+}
+
+/// Deletes the Worker, inside an activation of it.
+async fn deleted() {
+    until("delete_worker inside an activation", || async {
+        deployer().delete_worker(WORKER, OWNER).await.ok()
+    })
+    .await;
+}
+
+/// Deletes the Worker `passed`, whose name another tenant then takes.
+async fn passed_on() {
+    until("the name's next tenant", || async {
+        let deployer = deployer();
+        let at = deployer.delete_worker("passed", OWNER).await.ok()?;
+        deployer.free("passed", OWNER, at).await.ok()?;
+        deployer.claim("another", "passed").await.ok()
+    })
+    .await;
 }
 
 async fn put(namespace: &str, key: &[u8], value: Vec<u8>) {
@@ -320,6 +343,20 @@ async fn until<T, F: Future<Output = Option<T>>>(what: &str, attempt: impl FnMut
     .await
 }
 
+/// Checks that a refused activation recorded no cron actor for `worker`.
+async fn unmarked(client: &Client, worker: &str) {
+    sleep(Duration::from_secs(1)).await;
+    let key = deploy::cron_key(worker).unwrap();
+    let marker = until("the other Worker's marker", || async {
+        client
+            .get(QUICKSILVER, QUICKSILVER, deploy::NAMESPACE, &key, 0)
+            .await
+            .ok()
+    })
+    .await;
+    assert_eq!(marker.value, None, "a refused activation made an actor");
+}
+
 /// A live deployment of the Worker with `crons`, as [`Deployer::deploy`] writes it for [`bundle`].
 fn deployment(crons: &[&str]) -> Deployment {
     let settings = Settings {
@@ -333,6 +370,7 @@ fn deployment(crons: &[&str]) -> Deployment {
         assets: Hash::of(b"").0.to_vec(),
         settings: settings.encode_to_vec(),
         state: State::Live as i32,
+        owner: OWNER.into(),
         ..Default::default()
     }
 }
@@ -349,7 +387,7 @@ async fn record(id: &str, crons: &[&str]) {
 
 async fn activate(deployer: &Deployer, id: &str) {
     until(id, || async {
-        let activated = deployer.activate(WORKER, id).await;
+        let activated = harness::activate(deployer, OWNER, WORKER, id).await;
         if let Err(error) = &activated {
             // Nothing deletes the Worker here: an owner that is behind must not look like it.
             assert!(!error.to_string().contains("changed during"), "{error}");
@@ -690,7 +728,7 @@ async fn scenario() -> Vec<String> {
                 .collect();
             assert_eq!(at_even, ["* * * * *", "*/2 * * * *"], "{both:?}");
             until("delete_worker", || async {
-                deployer.delete_worker(WORKER).await.ok()
+                deployer.delete_worker(WORKER, OWNER).await.ok()
             })
             .await;
             let stopped = log.lock().unwrap().runs.len();
@@ -726,7 +764,7 @@ async fn scenario() -> Vec<String> {
             // Deleted while the actor has yet to read an activation.
             activate_silently("raced", "both").await;
             until("delete_worker during a recheck", || async {
-                deployer.delete_worker(WORKER).await.ok()
+                deployer.delete_worker(WORKER, OWNER).await.ok()
             })
             .await;
             silent(&log, "a Worker deleted before its recheck ran").await;
@@ -745,12 +783,14 @@ async fn scenario() -> Vec<String> {
             let marker = format!("{}{next}", deploy::DELETING).into_bytes();
             put_as("marked", deploy::NAMESPACE, &key, marker).await;
             until("the refusal", || async {
-                let refused = deployer.activate(WORKER, "minutely").await.err()?;
+                let refused = harness::activate(&deployer, OWNER, WORKER, "minutely")
+                    .await
+                    .err()?;
                 refused.to_string().contains("being deleted").then_some(())
             })
             .await;
             until("delete_worker again", || async {
-                deployer.delete_worker(WORKER).await.ok()
+                deployer.delete_worker(WORKER, OWNER).await.ok()
             })
             .await;
             let stopped = log.lock().unwrap().runs.len();
@@ -760,30 +800,53 @@ async fn scenario() -> Vec<String> {
 
             // Another Worker's deployment is refused before an actor is made for it.
             until("the refusal of another Worker's deployment", || async {
-                let refused = deployer.activate("other", "minutely").await.err()?;
+                let refused = harness::activate(&deployer, OWNER, "other", "minutely")
+                    .await
+                    .err()?;
                 refused.to_string().contains("another Worker").then_some(())
             })
             .await;
-            sleep(Duration::from_secs(1)).await;
-            let other = deploy::cron_key("other").unwrap();
-            let marker = until("the other Worker's marker", || async {
-                client
-                    .get(QUICKSILVER, QUICKSILVER, deploy::NAMESPACE, &other, 0)
-                    .await
-                    .ok()
+            unmarked(&client, "other").await;
+
+            // Nor is one recorded once the name has passed to another tenant, after the activation was allowed (#305).
+            let key = deploy::deployment_key("passed").unwrap();
+            let passed = Deployment {
+                worker_id: "passed".into(),
+                ..deployment(&["* * * * *"])
+            };
+            put(deploy::NAMESPACE, &key, passed.encode_to_vec()).await;
+            let (_, claim) = until("the claim of a name that passes on", || async {
+                deployer.claim(OWNER, "passed").await.ok()
             })
             .await;
-            assert_eq!(marker.value, None, "a refused activation made an actor");
+            let racing = Arc::new(Raced {
+                key: deploy::cron_key("passed").unwrap(),
+                race: || Box::pin(passed_on()),
+                ran: AtomicBool::new(false),
+            });
+            let overtaken = deployer_with(racing.clone());
+            until("the refusal at another tenant's name", || async {
+                let activated = overtaken.activate("passed", "passed", &claim.activation);
+                let refused = activated.await.err()?.to_string();
+                refused.contains("another tenant").then_some(())
+            })
+            .await;
+            assert!(racing.ran.load(Ordering::SeqCst), "the name passed on");
+            unmarked(&client, "passed").await;
 
             // A deletion that lands between an activation's armed actor and its commit: it arms another.
             until("delete_worker before the race", || async {
-                deployer.delete_worker(WORKER).await.ok()
+                deployer.delete_worker(WORKER, OWNER).await.ok()
             })
             .await;
             let stopped = log.lock().unwrap().runs.len();
-            let racing = Arc::new(DeletedFirst(write_api(), AtomicBool::new(false)));
+            let racing = Arc::new(Raced {
+                key: deploy::active_key(WORKER).unwrap(),
+                race: || Box::pin(deleted()),
+                ran: AtomicBool::new(false),
+            });
             activate(&deployer_with(racing.clone()), "minutely").await;
-            assert!(racing.1.load(Ordering::SeqCst), "the deletion ran");
+            assert!(racing.ran.load(Ordering::SeqCst), "the deletion ran");
             consecutive(&runs(&log, stopped, 2).await);
 
             // An activation needs no answer from the actor once it is armed.
@@ -799,10 +862,21 @@ async fn scenario() -> Vec<String> {
             // The armed actor is reused, so a topology nobody can read does not fail a deploy.
             put_as("broken", "infrastructure", &topology_key("eu"), b"?".into()).await;
             sleep(Duration::from_secs(1)).await;
+            let (_, claim) = until("the claim", || async {
+                deployer.claim(OWNER, WORKER).await.ok()
+            })
+            .await;
+            // As its deploy leaves it before activating.
+            let last = Deployment {
+                replaces: claim.activation,
+                ..deployment(&["* * * * *"])
+            };
+            let key = deploy::deployment_key("last").unwrap();
+            put(deploy::NAMESPACE, &key, last.encode_to_vec()).await;
             until("a deploy without a topology", || async {
                 deployer
                     .deploy(Deploy {
-                        deployment_id: "minutely",
+                        deployment_id: "last",
                         record: deployment(&["* * * * *"]),
                         files: &[bundle()],
                         wait: None,

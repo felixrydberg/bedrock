@@ -5,7 +5,7 @@ use bedrock_lib::auth::{ApiKey, Status};
 use bedrock_lib::cdn::{Hash, PathRow};
 use bedrock_lib::client::Table;
 use bedrock_lib::d1::Database;
-use bedrock_lib::deploy::{Binding, Deployment, Settings, State};
+use bedrock_lib::deploy::{Binding, Claim, Deployment, Settings, State};
 use bedrock_lib::queue::{self, Queue};
 use bedrock_lib::replication::pb;
 use bedrock_lib::volume;
@@ -213,7 +213,7 @@ fn workers_gather_what_names_them() {
     });
     assert_eq!(workers["site"], site);
     assert_eq!(workers["other"]["hostnames"], json!(["other.example.com"]));
-    // A name whose last deployment is gone does not pass its hostnames on.
+    // What an interrupted delete left does not pass to the name's next tenant.
     assert_eq!(worker::abandoned(&workers["site"]), None);
     let left = json!(["other.example.com"]);
     assert_eq!(worker::abandoned(&workers["other"]), Some(&left));
@@ -233,13 +233,15 @@ fn a_repeated_delete_finds_what_was_not_released() {
 }
 
 #[test]
-fn a_deployment_made_during_a_delete_is_left() {
+fn what_was_added_during_a_delete_is_left() {
     let rows = [
         quicksilver("deployments", "deployment/d1", &deployment(State::Live)),
         quicksilver("deployments", "deployment/d2", &deployment(State::Deleted)),
         quicksilver("deployments", "deployment/d3", &deployment(State::Live)),
+        quicksilver("deployments", "host/www.example.com", b"site"),
     ];
-    assert_eq!(worker::unlisted(&rows, "site", &["d1".into()]), ["d3"]);
+    let left = worker::unlisted(&rows, "site", &["d1".into()]);
+    assert_eq!(left, ["d3", "www.example.com"]);
     assert!(worker::unlisted(&rows, "other", &[]).is_empty());
 }
 
@@ -272,21 +274,31 @@ fn a_worker_is_its_active_deployments_tenants() {
     assert_eq!(worker::summaries(&rows)["site"]["tenant"], "acme");
 }
 
+/// The name a tenant chose finds its Worker, also when another tenant has the Worker that is called so (#305).
 #[test]
-fn a_repeated_deploy_replaces_no_later_one_and_undoes_no_delete() {
+fn a_name_means_the_tenants_own_worker() {
+    let claim = |worker: &str, owner: &str| {
+        let claim = Claim {
+            owner: owner.into(),
+            activation: "1".into(),
+        };
+        let key = format!("worker/{worker}/claim");
+        quicksilver("deployments", &key, &claim.encode_to_vec())
+    };
+    let unique = bedrock_lib::deploy::unique("local", "site");
     let rows = [
+        // Left by a tenant that gave up the name.
         quicksilver("deployments", "deployment/d1", &deployment(State::Live)),
-        quicksilver("deployments", "deployment/d2", &deployment(State::Pending)),
+        claim("site", "other"),
+        claim(&unique, "local"),
     ];
-    let activates = |serving, id| worker::activates(&rows, "site", serving, id);
-    assert_eq!(activates(Some("d3"), None), Ok(true));
-    assert!(activates(None, Some("d1")).is_err());
-    // It failed before it was live, or after.
-    assert_eq!(activates(None, Some("new")), Ok(true));
-    assert_eq!(activates(None, Some("d2")), Ok(true));
-    assert!(activates(Some("d3"), Some("d2")).is_err());
-    assert_eq!(activates(Some("d1"), Some("d1")), Ok(false));
-    assert!(activates(Some("d3"), Some("d1")).is_err());
+    let workers = worker::summaries(&rows);
+    assert_eq!(workers["site"]["tenant"], "other");
+    assert_eq!(workers[&unique]["tenant"], "local");
+    assert_eq!(worker::meant(&workers, "site", "local"), unique);
+    assert_eq!(worker::meant(&workers, &unique, "local"), unique);
+    assert_eq!(worker::meant(&workers, "site", "other"), "site");
+    assert_eq!(worker::meant(&workers, "site", "acme"), "site");
 }
 
 #[test]
@@ -431,15 +443,6 @@ fn a_deploy_is_checked_before_it_creates_anything() {
     ] {
         let error = check(upload, settings).unwrap_err();
         assert!(error.contains(named), "{named}: {error}");
-    }
-    for (worker, reachable) in [
-        ("my-app_2", true),
-        ("MyApp", false),
-        ("a.b", false),
-        ("0123456789abcdef0123456789abcdef", false),
-        ("", false),
-    ] {
-        assert_eq!(worker::reachable(worker), reachable, "{worker}");
     }
 }
 

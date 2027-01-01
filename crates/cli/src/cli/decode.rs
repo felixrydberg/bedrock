@@ -6,7 +6,7 @@ use bedrock_lib::cdn::{Hash, PathRow};
 use bedrock_lib::client::Table;
 use bedrock_lib::d1::Database;
 use bedrock_lib::datasets::capabilities::{AUTH, CDN, QUICKSILVER};
-use bedrock_lib::deploy::{Deployment, Missing, State};
+use bedrock_lib::deploy::{Claim, Deployment, Missing, State};
 use bedrock_lib::placement;
 use bedrock_lib::queue::Queue;
 use bedrock_lib::replication::pb;
@@ -74,6 +74,9 @@ fn decode(scope: (&str, &str), key: &str, value: &[u8]) -> (&'static str, Decode
         }
         (QUICKSILVER, "infrastructure") if is("gateways/") => ("gateways", gateways(value)),
         (QUICKSILVER, "deployments") if is("deployment/") => ("deployment", deployment(value)),
+        (QUICKSILVER, "deployments") if is("worker/") && key.ends_with("/claim") => {
+            ("claim", claim(value))
+        }
         (QUICKSILVER, "deployments") if is("worker/") => ("worker", Ok((None, text(value)))),
         (QUICKSILVER, "deployments") if is("host/") => ("host", Ok((None, text(value)))),
         (CDN, _) if is("path/") => ("path", path(value)),
@@ -223,6 +226,11 @@ fn deployment(value: &[u8]) -> Decoded {
     });
     // An empty owner is a site without bindings that nobody claimed.
     Ok((Some(record.owner).filter(|owner| !owner.is_empty()), value))
+}
+
+fn claim(value: &[u8]) -> Decoded {
+    let claim = Claim::decode(value).map_err(|e| e.to_string())?;
+    Ok((Some(claim.owner), json!({ "activation": claim.activation })))
 }
 
 fn binding(b: &bedrock_lib::deploy::Binding) -> Value {

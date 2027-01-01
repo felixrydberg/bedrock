@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bedrock_lib::client::Client;
+use bedrock_lib::deploy;
 use bedrock_lib::queue::{self, ContentType, Message, Op, Queue, Report, Request, Retry};
 use bedrock_lib::volume as pb;
 use prost::Message as _;
@@ -552,7 +553,15 @@ impl Delivery {
                 messages: leased.messages,
             };
             let owner = &self.record.owner;
-            match consume(&*self.workers, &consumer.worker, owner, &batch).await {
+            // The tenant's own name for it, which may have been taken when the Worker was first deployed (#305).
+            let delivered = match deploy::resolve(&self.client, owner, &consumer.worker).await {
+                Ok(held) => {
+                    let worker = held.as_deref().unwrap_or(&consumer.worker);
+                    consume(&*self.workers, worker, owner, &batch).await
+                }
+                Err(status) => Err(Error::Refused(status.to_string())),
+            };
+            match delivered {
                 Ok(outcomes) => {
                     for (message, outcome) in batch.messages.iter().zip(outcomes) {
                         let id = message.id.clone();

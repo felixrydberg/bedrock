@@ -62,6 +62,7 @@ const TOKEN: &str = "simulation-writer-token";
 const CELL: &str = "eu-1a";
 const GRACE: Duration = Duration::from_secs(20);
 const WORKER: &str = "w1";
+const OWNER: &str = "tenant";
 const DOMAIN: &str = "workers.test";
 const CUSTOM: &str = "shop.example.com";
 /// The deployments of versions `a`, `b` and `c`.
@@ -385,6 +386,7 @@ fn deployer() -> Deployer {
 fn record(missing: Missing, preview_urls: bool) -> Deployment {
     Deployment {
         worker_id: WORKER.into(),
+        owner: OWNER.into(),
         worker_first: vec!["/api/*".into()],
         missing: missing as i32,
         fallback: "index.html".into(),
@@ -402,20 +404,22 @@ fn record(missing: Missing, preview_urls: bool) -> Deployment {
     }
 }
 
-/// Deploys and activates `id`.
+/// Claims the Worker for the record's owner and deploys `id`, activating it for [`OWNER`] only.
 async fn deploy(deployer: &Deployer, id: &str, record: Deployment, files: &[File]) -> u64 {
     harness::until_some(
         &format!("deploy {id}"),
         Duration::from_secs(120),
         Duration::from_secs(1),
         || async {
+            let (worker, _) = deployer.claim(&record.owner, WORKER).await.ok()?;
+            assert_eq!(worker, WORKER);
             deployer
                 .deploy(Deploy {
                     deployment_id: id,
                     record: record.clone(),
                     files,
                     wait: None,
-                    activate: true,
+                    activate: record.owner == OWNER,
                 })
                 .await
                 .ok()
@@ -555,16 +559,25 @@ async fn check(
     let preview = |id: &str| format!("{id}.{DOMAIN}");
     let [first, second] = GATEWAYS;
 
+    // Live before b and c are, but of an owner that gave up the name.
+    let c = files("c");
+    let foreign = Deployment {
+        owner: "other".into(),
+        ..record(Missing::Worker, false)
+    };
+    let at = deploy(&deployer, D, foreign, &c[..2]).await;
+    deployer.free(WORKER, "other", at).await.unwrap();
+
     // Assets by subdomain and by a host record, without compute.
     let revision_a = deploy(&deployer, A, record(Missing::Worker, false), &a).await;
-    deployer.route(CUSTOM, WORKER).await.unwrap();
+    deployer.route(CUSTOM, WORKER, OWNER).await.unwrap();
     assert!(matches!(
-        deployer.route(CUSTOM, "w2").await,
+        deployer.route(CUSTOM, "w2", OWNER).await,
         Err(bedrock_lib::cdn::Error::Invalid(_))
     ));
     // Nobody has deployed `w2`, so its first deployment would get the hostname.
     assert!(matches!(
-        deployer.route("free.example.com", "w2").await,
+        deployer.route("free.example.com", "w2", OWNER).await,
         Err(bedrock_lib::cdn::Error::Invalid(_))
     ));
     until(first, "GET", &subdomain, "/", 200, "a index.html").await;
@@ -726,7 +739,6 @@ async fn check(
 
     // c stops at a readiness wait for a cell that does not exist, so it stays pending. Its rerun makes it live, never
     // active.
-    let c = files("c");
     let deploy_c = async |wait| {
         let deploy = Deploy {
             deployment_id: C,
@@ -749,18 +761,6 @@ async fn check(
     assert!(stopped.contains("artifacts ready in [false]"), "{stopped}");
     let (status, body) = get(first, "GET", &preview(C), "/", None).await.unwrap();
     assert_eq!((status, &body[..]), (404, &b"not found"[..]));
-    // Live before c is, but of another owner than b.
-    let foreign = Deploy {
-        deployment_id: D,
-        record: Deployment {
-            owner: "other".into(),
-            ..record(Missing::Worker, false)
-        },
-        files: &c[..2],
-        wait: None,
-        activate: false,
-    };
-    deployer.deploy(foreign).await.unwrap();
     deploy_c(None).await.unwrap();
     until(first, "GET", &preview(C), "/", 200, "c index.html").await;
     until(first, "GET", &preview(C), "/missing", 200, "worker c").await;
@@ -812,7 +812,9 @@ async fn check(
     // A rollback to a turns previews off. A request reads c while it is live, and is held before it reads the active
     // pointer until c is deleted and b, with previews on, is active again. The two were never true together, so it is a
     // 404, though the Gateway has c's page cached.
-    deployer.activate(WORKER, A).await.unwrap();
+    harness::activate(&deployer, OWNER, WORKER, A)
+        .await
+        .unwrap();
     until(first, "GET", &preview(C), "/", 404, "not found").await;
     HOLD.store(2, Ordering::SeqCst);
     let host = preview(C);
@@ -821,7 +823,9 @@ async fn check(
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         deployer.delete(WORKER, C, &c[..2]).await.unwrap();
-        deployer.activate(WORKER, B).await.unwrap();
+        harness::activate(&deployer, OWNER, WORKER, B)
+            .await
+            .unwrap();
         HELD.store(false, Ordering::SeqCst);
     };
     let (answered, ()) = tokio::join!(get(first, "GET", &host, "/", None), race);
@@ -872,7 +876,7 @@ async fn check(
     let (status, body) = get(first, "GET", CUSTOM, "/app.js", None).await.unwrap();
     assert_eq!((status, &body[..]), (200, &b"b app.js"[..]));
     trace.push("warm assets served without the CDN".to_owned());
-    deployer.unroute(CUSTOM, WORKER).await.unwrap();
+    deployer.unroute(CUSTOM, WORKER, OWNER).await.unwrap();
     harness::until_some(
         "the host record removed",
         Duration::from_secs(60),

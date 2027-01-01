@@ -51,7 +51,7 @@ const VOLUMES: [&str; 3] = ["10.0.9.31", "10.0.9.32", "10.0.9.33"];
 const GATEWAY: &str = "10.0.9.41";
 const COMPUTES: [&str; 2] = ["10.0.9.51", "10.0.9.52"];
 const WORKER: &str = "w";
-/// A consumer deployed after its queue holds a message.
+/// A consumer deployed after its queue holds a message, by a name that another tenant has (#305).
 const LATE: &str = "late";
 const OWNER: &str = "tenant";
 const BUNDLE: &[u8] = b"queue";
@@ -421,7 +421,24 @@ async fn scenario() -> Vec<String> {
             let key = deploy::deployment_key("consumer").unwrap();
             put(deploy::NAMESPACE, &key, deployment.encode_to_vec()).await;
             until("the activation", || async {
-                deployer().activate(WORKER, "consumer").await.ok()
+                harness::activate(&deployer(), OWNER, WORKER, "consumer")
+                    .await
+                    .ok()
+            })
+            .await;
+
+            // Live, and never given this tenant's messages.
+            let theirs = Deployment {
+                worker_id: LATE.into(),
+                owner: "another".into(),
+                ..deployment.clone()
+            };
+            let key = deploy::deployment_key("theirs").unwrap();
+            put(deploy::NAMESPACE, &key, theirs.encode_to_vec()).await;
+            until("another tenant's activation", || async {
+                harness::activate(&deployer(), "another", LATE, "theirs")
+                    .await
+                    .ok()
             })
             .await;
 
@@ -434,14 +451,25 @@ async fn scenario() -> Vec<String> {
             let jobs = queue::actor(&jobs);
 
             tokio::time::sleep(Duration::from_secs(60)).await;
+            {
+                let log = log.lock().unwrap();
+                assert!(log.acked.is_empty() && log.dead.is_empty());
+            }
+            let (unique, _) = until("a claim of the name in use", || async {
+                deployer().claim(OWNER, LATE).await.ok()
+            })
+            .await;
+            assert_ne!(unique, LATE);
             let deployment = Deployment {
-                worker_id: LATE.into(),
+                worker_id: unique,
                 ..deployment
             };
             let key = deploy::deployment_key("late").unwrap();
             put(deploy::NAMESPACE, &key, deployment.encode_to_vec()).await;
             until("the late activation", || async {
-                deployer().activate(LATE, "late").await.ok()
+                harness::activate(&deployer(), OWNER, LATE, "late")
+                    .await
+                    .ok()
             })
             .await;
             for n in 0..12 {

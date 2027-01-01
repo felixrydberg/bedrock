@@ -306,8 +306,10 @@ async fn run(cli: Cli) -> Result<Answer> {
         Command::Tenant(command) => tenant::tenants(&cluster, command).await,
         Command::Key(command) => tenant::keys(&cluster, command, tenant, acting).await,
         Command::Worker(command) => worker::workers(&cluster, command, tenant, acting).await,
-        Command::Deployment(command) => worker::deployments(&cluster, command, tenant).await,
-        Command::Cdn(command) => worker::cdn(&cluster, command).await,
+        Command::Deployment(command) => {
+            worker::deployments(&cluster, command, tenant, acting).await
+        }
+        Command::Cdn(command) => worker::cdn(&cluster, command, acting).await,
         Command::Actor(command) => actor::actors(&cluster, command, tenant, acting).await,
     }
 }

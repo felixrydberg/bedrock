@@ -148,6 +148,8 @@ fn files(kind: Kind, id: &str, version: Version) -> Vec<File> {
     files
 }
 
+const OWNER: &str = "tenant";
+
 fn record(worker: &str, kind: Kind, version: Version) -> Deployment {
     let missing = match kind {
         Kind::Assets if version.fallback => Missing::Fallback,
@@ -156,6 +158,7 @@ fn record(worker: &str, kind: Kind, version: Version) -> Deployment {
     };
     Deployment {
         worker_id: worker.into(),
+        owner: OWNER.into(),
         worker_first: match kind {
             Kind::Both => vec!["/api/*".into()],
             _ => Vec::new(),
@@ -449,7 +452,7 @@ fn report(run: &Run, result: Result<(), Violation>) {
 
 async fn activate(run: &Arc<Run>, deployer: &Deployer, n: usize, step: &'static str, id: &str) {
     let worker = SITES[n].0;
-    let Some(result) = retried(run, || deployer.activate(worker, id)).await else {
+    let Some(result) = retried(run, || harness::activate(deployer, OWNER, worker, id)).await else {
         return;
     };
     let revision = match result {
@@ -554,6 +557,19 @@ async fn lifecycle_of(run: Arc<Run>, n: usize) {
     // The two deployments before the newest: the rollback target, and the one deleted next.
     let mut earlier: VecDeque<String> = VecDeque::new();
     let mut generation = 0;
+    match retried(&run, || deployer.claim(OWNER, worker)).await {
+        Some(Ok((held, _))) if held == worker => {}
+        Some(claimed) => {
+            return report(
+                &run,
+                Err(Violation {
+                    invariant: "Activated",
+                    detail: format!("the claim of {worker}: {claimed:?}"),
+                }),
+            );
+        }
+        None => return,
+    }
     while run.deploy.running.load(Ordering::SeqCst) && !run.failed() {
         generation += 1;
         let id = format!("w{n}-{generation}");
@@ -646,7 +662,9 @@ async fn lifecycle_of(run: Arc<Run>, n: usize) {
                 );
             }
             answered(&run, "delete");
-            let Some(result) = retried(&run, || deployer.activate(worker, &old)).await else {
+            let Some(result) =
+                retried(&run, || harness::activate(&deployer, OWNER, worker, &old)).await
+            else {
                 return;
             };
             refused(
