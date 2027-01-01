@@ -25,6 +25,15 @@ use tonic::Status;
 
 use crate::quorum::{SlotClient, SlotEndpoint};
 
+fn flush_outcome_label(status: &RegisterOutcome) -> &'static str {
+    match status {
+        RegisterOutcome::Registered { .. } => "registered",
+        RegisterOutcome::AlreadyRegistered { .. } => "already_registered",
+        RegisterOutcome::Gap { .. } => "gap",
+        RegisterOutcome::Overlap { .. } => "overlap",
+    }
+}
+
 /// Adaptive flush thresholds.
 #[derive(Clone, Debug)]
 pub struct FlushPolicy {
@@ -541,6 +550,14 @@ impl Flusher {
                         truncated_to = Some(target);
                     }
                 }
+                if let Some(metrics) = &self.metrics {
+                    metrics.record_flush(
+                        "l0",
+                        flush_outcome_label(&status),
+                        0,
+                        started.elapsed().as_secs_f64(),
+                    );
+                }
                 return Ok(Some(FlushOutcome {
                     start_seq,
                     end_seq,
@@ -726,12 +743,7 @@ impl Flusher {
             }
 
             if let Some(metrics) = &self.metrics {
-                let outcome = match &status {
-                    RegisterOutcome::Registered { .. } => "registered",
-                    RegisterOutcome::AlreadyRegistered { .. } => "already_registered",
-                    RegisterOutcome::Gap { .. } => "gap",
-                    RegisterOutcome::Overlap { .. } => "overlap",
-                };
+                let outcome = flush_outcome_label(&status);
                 metrics.record_flush("l0", outcome, total_bytes, started.elapsed().as_secs_f64());
                 if let Some(oldest) = oldest_committed_at_ms
                     && registered

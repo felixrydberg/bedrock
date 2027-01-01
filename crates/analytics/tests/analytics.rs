@@ -2604,7 +2604,7 @@ async fn maintainer_active_cycle_retention_compaction_manifest_merge_and_delayed
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn maintainer_deleting_purges_s3_first_and_keeps_directory_on_purge_failure() {
     struct RecordingStore {
         inner: Arc<MemoryCatalogStore>,
@@ -2732,11 +2732,15 @@ async fn maintainer_deleting_purges_s3_first_and_keeps_directory_on_purge_failur
     );
     assert!(dir.removed.lock().unwrap().is_empty());
 
-    // 2. Before drain delay completes, still holds off purging.
+    // 2. Before drain delay completes, still holds off purging even if wall clock jumps forward.
     clock.store(
-        now_ms + cfg.deletion_drain_delay_ms - 1,
+        now_ms + cfg.deletion_drain_delay_ms + 300_000,
         std::sync::atomic::Ordering::SeqCst,
     );
+    tokio::time::sleep(std::time::Duration::from_millis(
+        cfg.deletion_drain_delay_ms - 1,
+    ))
+    .await;
     let still_draining = maintainer
         .maintain_dataset(DATASET, &deleting)
         .await
@@ -2744,11 +2748,8 @@ async fn maintainer_deleting_purges_s3_first_and_keeps_directory_on_purge_failur
     assert!(!still_draining.directory_removed);
     assert!(dir.removed.lock().unwrap().is_empty());
 
-    // 3. Past drain delay, purge fails -> directory record MUST NOT be removed!
-    clock.store(
-        now_ms + cfg.deletion_drain_delay_ms,
-        std::sync::atomic::Ordering::SeqCst,
-    );
+    // 3. Past monotonic drain delay, purge fails -> directory record MUST NOT be removed!
+    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     let err = maintainer
         .maintain_dataset(DATASET, &deleting)
         .await
@@ -4004,5 +4005,495 @@ async fn maintainer_refreshes_clock_after_compaction_rpc_before_commit() {
             .iter()
             .map(|e| e.gc_after_ms)
             .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn quorum_short_circuits_when_two_errors_and_third_replica_hangs() {
+    struct TwoErrorsHangThird {
+        inner: Arc<InMemoryCluster>,
+        fail_phase: Arc<std::sync::atomic::AtomicBool>,
+    }
+    #[async_trait]
+    impl SlotClient for TwoErrorsHangThird {
+        async fn reserve(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::ReserveRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            self.inner.reserve(slot, req).await
+        }
+        async fn claim(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::ClaimRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            self.inner.claim(slot, req).await
+        }
+        async fn append(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::AppendRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            if self.fail_phase.load(std::sync::atomic::Ordering::SeqCst) {
+                match slot.host.as_str() {
+                    "slot-0" | "slot-1" => {
+                        return Err(Status::unavailable("injected replica failure"));
+                    }
+                    _ => {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            }
+            self.inner.append(slot, req).await
+        }
+        async fn log(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::LogRequest,
+        ) -> Result<pb::LogReply, Status> {
+            SlotClient::log(&*self.inner, slot, req).await
+        }
+        async fn truncate(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::TruncateRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            self.inner.truncate(slot, req).await
+        }
+    }
+
+    let s0 = make_store();
+    let s1 = make_store();
+    let s2 = make_store();
+    let inner = Arc::new(InMemoryCluster::new([s0, s1, s2]));
+    let fail_phase = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cluster = Arc::new(TwoErrorsHangThird {
+        inner,
+        fail_phase: fail_phase.clone(),
+    });
+    let writer = QuorumWriter::new(
+        DATASET,
+        TENANT,
+        SOURCE,
+        leader("slot-0"),
+        slot_endpoints(),
+        cluster,
+        Arc::new(StubCatalog::new(0)),
+        make_resolver(REGION).await,
+        0,
+    );
+    writer.claim_leadership().await.unwrap();
+
+    fail_phase.store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        writer.append_batch(&event_batch(1_700_000_000_000_000_000, "x", 10), 10),
+    )
+    .await
+    .expect("must short-circuit promptly when quorum is unreachable")
+    .unwrap_err();
+    assert_eq!(err.code(), Code::Unavailable);
+    let (count, bytes) = writer.history_stats().await;
+    assert!(count <= 4096);
+    assert!(bytes <= 32 * 1024 * 1024);
+}
+
+#[tokio::test]
+async fn quorum_donor_selection_prefers_authoritative_voting_donor() {
+    struct VotingPreferenceCluster {
+        inner: Arc<InMemoryCluster>,
+        log_hosts: Arc<Mutex<Vec<String>>>,
+        record: Arc<std::sync::atomic::AtomicBool>,
+    }
+    #[async_trait]
+    impl SlotClient for VotingPreferenceCluster {
+        async fn reserve(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::ReserveRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            self.inner.reserve(slot, req).await
+        }
+        async fn claim(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::ClaimRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            let mut ans = self.inner.claim(slot, req).await?;
+            if slot.host == "slot-0"
+                && let Some(s) = ans.slot.as_mut()
+            {
+                s.voting = false;
+            }
+            Ok(ans)
+        }
+        async fn append(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::AppendRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            let mut ans = self.inner.append(slot, req).await?;
+            if slot.host == "slot-0"
+                && let Some(s) = ans.slot.as_mut()
+            {
+                s.voting = false;
+            }
+            Ok(ans)
+        }
+        async fn log(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::LogRequest,
+        ) -> Result<pb::LogReply, Status> {
+            if self.record.load(std::sync::atomic::Ordering::SeqCst) {
+                self.log_hosts.lock().unwrap().push(slot.host.clone());
+            }
+            SlotClient::log(&*self.inner, slot, req).await
+        }
+        async fn truncate(
+            &self,
+            slot: &SlotEndpoint,
+            req: pb::TruncateRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            self.inner.truncate(slot, req).await
+        }
+    }
+
+    // slot-0 is non-voting with seq 1..=3, slot-1 is voting with seq 1..=3, slot-2 lags at seq 1.
+    // Even though slot-0 is earlier in index order, donor selection must prefer voting slot-1.
+    let d0 = make_store();
+    let d1 = make_store();
+    let d2 = make_store();
+    let dk = SlotKey::new(DATASET, SOURCE).unwrap();
+    let l1 = leader("slot-1");
+    for s in [&d0, &d1, &d2] {
+        s.reserve(&dk, 1).unwrap();
+        s.claim(&dk, &l1, 1).unwrap();
+        s.append(
+            &dk,
+            &pb::AppendRequest {
+                dataset_id: DATASET.into(),
+                source_id: SOURCE.into(),
+                leader: Some(l1.clone()),
+                epoch: 1,
+                prev_seq: 0,
+                prev_epoch: 0,
+                entries: vec![pb::WalEntry {
+                    seq: 1,
+                    epoch: 1,
+                    committed_at_ms: 10,
+                    kind: pb::wal_entry::Kind::Noop as i32,
+                    ciphertext: Default::default(),
+                    key_version: 0,
+                }],
+                commit_seq: 1,
+            },
+        )
+        .unwrap();
+    }
+    for s in [&d0, &d1] {
+        s.append(
+            &dk,
+            &pb::AppendRequest {
+                dataset_id: DATASET.into(),
+                source_id: SOURCE.into(),
+                leader: Some(l1.clone()),
+                epoch: 1,
+                prev_seq: 1,
+                prev_epoch: 1,
+                entries: vec![
+                    pb::WalEntry {
+                        seq: 2,
+                        epoch: 1,
+                        committed_at_ms: 20,
+                        kind: pb::wal_entry::Kind::Noop as i32,
+                        ciphertext: Default::default(),
+                        key_version: 0,
+                    },
+                    pb::WalEntry {
+                        seq: 3,
+                        epoch: 1,
+                        committed_at_ms: 30,
+                        kind: pb::wal_entry::Kind::Noop as i32,
+                        ciphertext: Default::default(),
+                        key_version: 0,
+                    },
+                ],
+                commit_seq: 3,
+            },
+        )
+        .unwrap();
+    }
+    let d_inner = Arc::new(InMemoryCluster::new([d0, d1, d2]));
+    let d_log_hosts = Arc::new(Mutex::new(Vec::new()));
+    let d_record = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let d_cluster = Arc::new(VotingPreferenceCluster {
+        inner: d_inner,
+        log_hosts: d_log_hosts.clone(),
+        record: d_record.clone(),
+    });
+    let w = QuorumWriter::new(
+        DATASET,
+        TENANT,
+        SOURCE,
+        leader("slot-1"),
+        slot_endpoints(),
+        d_cluster,
+        Arc::new(StubCatalog::new(0)),
+        make_resolver(REGION).await,
+        0,
+    );
+    w.claim_with_options(false).await.unwrap();
+    w.trim_history(10).await;
+    d_record.store(true, std::sync::atomic::Ordering::SeqCst);
+    w.append_noop().await.unwrap();
+    let hosts = d_log_hosts.lock().unwrap().clone();
+    assert!(
+        !hosts.is_empty() && hosts.iter().all(|h| h == "slot-1"),
+        "expected authoritative voting donor slot-1 only, got {hosts:?}"
+    );
+}
+
+#[tokio::test]
+async fn bootstrap_cell_quota_2_and_resolve_slots_matches_repair_with_leaving() {
+    use bedrock_lib::replication::pb::Member;
+
+    // 1. `select_slot_candidates` picks lowest-`node_id` non-`Populating` owner per cell
+    //    (matching `Repair::fill`), even if the lowest `node_id` is `Leaving`.
+    let mk_member = |id: &str, addr: &str| Member {
+        node_id: id.into(),
+        address: addr.into(),
+        ..Default::default()
+    };
+    let chosen = bedrock_analytics::select_slot_candidates(vec![
+        (
+            "eu-1a".into(),
+            "node-b".into(),
+            mk_member("node-b", "10.0.0.2:7000"),
+        ),
+        (
+            "eu-1a".into(),
+            "node-a".into(),
+            mk_member("node-a", "10.0.0.1:7000"),
+        ),
+        (
+            "eu-1b".into(),
+            "node-c".into(),
+            mk_member("node-c", "10.0.0.3:7000"),
+        ),
+        (
+            "eu-1c".into(),
+            "node-d".into(),
+            mk_member("node-d", "10.0.0.4:7000"),
+        ),
+    ])
+    .unwrap();
+    let hosts: Vec<&str> = chosen.iter().map(|s| s.host.as_str()).collect();
+    assert_eq!(hosts, vec!["node-a", "node-c", "node-d"]);
+
+    // 2. With `max_primary_per_cell = 2` (first cell of a 2-cell DC), the first 2 owners
+    //    (including a `Leaving` owner) stay voting and the 3rd is marked non-voting.
+    struct NoopPeers;
+    #[async_trait]
+    impl RepairPeers for NoopPeers {
+        async fn sources(&self, _start: u64, _end: u64) -> Result<Vec<Source>, Status> {
+            Ok(Vec::new())
+        }
+        async fn page(
+            &self,
+            _source: &Source,
+            _request: pb::RepairRequest,
+        ) -> Result<pb::RepairReply, Status> {
+            Err(Status::unavailable("unexpected repair page"))
+        }
+    }
+    let mut dir = Directory::new();
+    dir.insert(
+        0,
+        vec![
+            Owner {
+                node: "node-a".into(),
+                state: State::Leaving,
+            },
+            Owner {
+                node: "node-b".into(),
+                state: State::Ready,
+            },
+            Owner {
+                node: "node-c".into(),
+                state: State::Ready,
+            },
+        ],
+    );
+    let gens = BTreeMap::from([(
+        0u64,
+        BTreeMap::from([
+            ("node-a".into(), 1u64),
+            ("node-b".into(), 1u64),
+            ("node-c".into(), 1u64),
+        ]),
+    )]);
+    let s_b = make_store();
+    let s_c = make_store();
+    s_b.initialize(true).unwrap();
+    s_c.initialize(true).unwrap();
+    Repair::new(s_b.clone(), Arc::new(NoopPeers), "node-b", "eu-1a")
+        .with_max_primary_per_cell(2)
+        .tick(&dir, &gens)
+        .await
+        .unwrap();
+    Repair::new(s_c.clone(), Arc::new(NoopPeers), "node-c", "eu-1a")
+        .with_max_primary_per_cell(2)
+        .tick(&dir, &gens)
+        .await
+        .unwrap();
+    assert!(
+        !s_b.repaired().overlaps(0, 0),
+        "rank 1 with quota 2 stays voting"
+    );
+    assert!(
+        s_c.repaired().overlaps(0, 0),
+        "rank 2 with quota 2 is non-voting"
+    );
+
+    // And with default quota 1 in a 3-cell DC, `node-b` is non-voting when `node-a` is `Leaving`
+    // (matching `select_slot_candidates` picking `node-a`).
+    let s_b_3cell = make_store();
+    s_b_3cell.initialize(true).unwrap();
+    Repair::new(s_b_3cell.clone(), Arc::new(NoopPeers), "node-b", "eu-1a")
+        .tick(&dir, &gens)
+        .await
+        .unwrap();
+    assert!(
+        s_b_3cell.repaired().overlaps(0, 0),
+        "rank 1 with quota 1 must be non-voting when Leaving node-a precedes it"
+    );
+}
+
+#[tokio::test]
+async fn quorum_recovery_bounds_history_bytes_during_page_loop() {
+    struct LargeRecoveryCluster {
+        payload: Bytes,
+    }
+    #[async_trait]
+    impl SlotClient for LargeRecoveryCluster {
+        async fn reserve(
+            &self,
+            _slot: &SlotEndpoint,
+            req: pb::ReserveRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            Ok(pb::SlotAnswer {
+                refused: SlotRefusal::None as i32,
+                slot: Some(pb::SlotState {
+                    voting: true,
+                    reserved: req.epoch,
+                    epoch: 0,
+                    leader: None,
+                    end_seq: 40,
+                    end_epoch: 1,
+                    committed: 0,
+                    flushed: 0,
+                    flushed_epoch: 0,
+                }),
+            })
+        }
+        async fn claim(
+            &self,
+            _slot: &SlotEndpoint,
+            req: pb::ClaimRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            Ok(pb::SlotAnswer {
+                refused: SlotRefusal::None as i32,
+                slot: Some(pb::SlotState {
+                    voting: true,
+                    reserved: req.epoch,
+                    epoch: req.epoch,
+                    leader: req.leader,
+                    end_seq: 40,
+                    end_epoch: 1,
+                    committed: 0,
+                    flushed: 0,
+                    flushed_epoch: 0,
+                }),
+            })
+        }
+        async fn append(
+            &self,
+            _slot: &SlotEndpoint,
+            req: pb::AppendRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            Ok(pb::SlotAnswer {
+                refused: SlotRefusal::None as i32,
+                slot: Some(pb::SlotState {
+                    voting: true,
+                    reserved: req.epoch,
+                    epoch: req.epoch,
+                    leader: req.leader,
+                    end_seq: req.entries.last().map_or(req.prev_seq, |e| e.seq),
+                    end_epoch: req.epoch,
+                    committed: req.commit_seq,
+                    flushed: 0,
+                    flushed_epoch: 0,
+                }),
+            })
+        }
+        async fn log(
+            &self,
+            _slot: &SlotEndpoint,
+            req: pb::LogRequest,
+        ) -> Result<pb::LogReply, Status> {
+            let end = (req.from_seq + 9).min(40);
+            let entries: Vec<pb::WalEntry> = (req.from_seq..=end)
+                .map(|seq| pb::WalEntry {
+                    seq,
+                    epoch: 1,
+                    committed_at_ms: 100,
+                    kind: pb::wal_entry::Kind::Data as i32,
+                    ciphertext: self.payload.clone(),
+                    key_version: 1,
+                })
+                .collect();
+            Ok(pb::LogReply {
+                answer: Some(pb::SlotAnswer {
+                    refused: SlotRefusal::None as i32,
+                    slot: None,
+                }),
+                entries,
+                more: end < 40,
+            })
+        }
+        async fn truncate(
+            &self,
+            _slot: &SlotEndpoint,
+            _req: pb::TruncateRequest,
+        ) -> Result<pb::SlotAnswer, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+    }
+
+    let cluster = Arc::new(LargeRecoveryCluster {
+        payload: Bytes::from(vec![0x55; 1024 * 1024]), // 1 MiB per entry * 40 = 40 MiB > 32 MiB cap
+    });
+    let writer = QuorumWriter::new(
+        DATASET,
+        TENANT,
+        SOURCE,
+        leader("slot-0"),
+        slot_endpoints(),
+        cluster,
+        Arc::new(StubCatalog::new(0)),
+        make_resolver(REGION).await,
+        0,
+    );
+    writer.claim_with_options(false).await.unwrap();
+    let (count, bytes) = writer.history_stats().await;
+    assert!(
+        bytes <= 32 * 1024 * 1024,
+        "history_bytes ({bytes}) must stay <= MAX_HISTORY_BYTES (32 MiB)"
+    );
+    assert!(
+        count < 40,
+        "expected older entries to be evicted during recovery, kept {count}"
     );
 }

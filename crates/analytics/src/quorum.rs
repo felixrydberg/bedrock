@@ -707,6 +707,12 @@ impl QuorumWriter {
         Ok(state.committed)
     }
 
+    /// Returns `(entry_count, encoded_bytes)` currently retained in `LeaderState::history`.
+    pub async fn history_stats(&self) -> (usize, usize) {
+        let s = self.state.lock().await;
+        (s.history.len(), s.history_bytes)
+    }
+
     /// Drops cached entries strictly below `keep_from_seq` from `LeaderState::history`.
     /// Lagging slots that still need evicted entries reload them durably via `SlotClient::log`.
     pub async fn trim_history(&self, keep_from_seq: u64) {
@@ -740,7 +746,7 @@ impl QuorumWriter {
         let mut total_bytes = 0usize;
         if let Some(fetch_end) = need_fetch_through {
             let mut fetched = Vec::new();
-            let mut donor = None;
+            let mut donors = Vec::with_capacity(2);
             for (idx, opt_s) in state.slot_states.iter().enumerate() {
                 if idx == target_slot_idx {
                     continue;
@@ -751,14 +757,21 @@ impl QuorumWriter {
                     && s.flushed < from_seq
                     && s.end_seq >= fetch_end
                 {
-                    if s.voting {
-                        donor = Some(idx);
-                        break;
-                    }
-                    donor.get_or_insert(idx);
+                    let matches_head =
+                        s.end_seq >= state.last_seq && s.end_epoch == state.last_epoch;
+                    let covers_committed = s.committed >= fetch_end;
+                    donors.push((
+                        !s.voting,
+                        !matches_head,
+                        !covers_committed,
+                        std::cmp::Reverse(s.end_epoch),
+                        std::cmp::Reverse(s.end_seq),
+                        idx,
+                    ));
                 }
             }
-            let donor_idx = donor?;
+            donors.sort_unstable();
+            let donor_idx = donors.first().map(|d| d.5)?;
             let mut cursor = from_seq;
             while cursor <= fetch_end {
                 let req = pb::LogRequest {
@@ -857,10 +870,18 @@ impl QuorumWriter {
             if s.leader.as_ref() != Some(&self.leader) || s.epoch != state.epoch {
                 continue;
             }
-            donors.push((!s.voting, idx, s));
+            donors.push((
+                !s.voting,
+                std::cmp::Reverse(s.end_epoch),
+                std::cmp::Reverse(s.end_seq),
+                idx,
+                s,
+            ));
         }
-        donors.sort_by_key(|(non_voting, idx, _)| (*non_voting, *idx));
-        for (_, idx, s) in donors {
+        donors.sort_by_key(|(non_voting, end_epoch, end_seq, idx, _)| {
+            (*non_voting, *end_epoch, *end_seq, *idx)
+        });
+        for (_, _, _, idx, s) in donors {
             if seq == s.flushed {
                 return Some(s.flushed_epoch);
             }
@@ -874,6 +895,12 @@ impl QuorumWriter {
                     limit: 1,
                 };
                 if let Ok(reply) = self.client.log(&self.slots[idx], req).await
+                    && reply
+                        .answer
+                        .as_ref()
+                        .and_then(|a| SlotRefusal::try_from(a.refused).ok())
+                        .unwrap_or(SlotRefusal::None)
+                        == SlotRefusal::None
                     && let Some(entry) = reply.entries.first()
                     && entry.seq == seq
                 {
@@ -1099,7 +1126,8 @@ impl QuorumWriter {
                 ));
                 let mut done = [false; 3];
                 while done.iter().any(|&d| !d) {
-                    if stepped_down {
+                    let remaining = done.iter().filter(|&&d| !d).count();
+                    if stepped_down || voting_acks + remaining < QUORUM {
                         break;
                     }
                     let maybe_out = if voting_acks >= QUORUM {
@@ -1123,7 +1151,7 @@ impl QuorumWriter {
                     let Some(out) = maybe_out else {
                         break;
                     };
-                    responded[out.idx] = true;
+                    responded[out.idx] = out.slot_state.is_some();
                     if out.voting_ack {
                         voting_acks += 1;
                     }
@@ -1143,6 +1171,7 @@ impl QuorumWriter {
 
             if stepped_down {
                 guard.state.claimed = false;
+                guard.state.prune_history();
                 completed.store(true, std::sync::atomic::Ordering::Relaxed);
                 Err(Status::failed_precondition(
                     "analytics quorum writer lost leadership to a newer epoch",
@@ -1157,6 +1186,7 @@ impl QuorumWriter {
                 // - Require at least 2 voting slots to fsync before acking.
                 // - Only advance `committed` when the entry's own epoch equals the leader's epoch.
                 if voting_acks < QUORUM {
+                    guard.state.prune_history();
                     completed.store(true, std::sync::atomic::Ordering::Relaxed);
                     Err(Status::unavailable(format!(
                         "analytics quorum not reached ({voting_acks}/2 voting slots fsynced)"

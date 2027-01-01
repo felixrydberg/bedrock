@@ -364,7 +364,7 @@ pub struct Maintainer {
     config: MaintainerConfig,
     metrics: Option<AnalyticsMetrics>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
-    deleting_since: Mutex<BTreeMap<String, u64>>,
+    deleting_since: Mutex<BTreeMap<String, tokio::time::Instant>>,
 }
 
 impl Maintainer {
@@ -449,8 +449,9 @@ impl Maintainer {
                 .mark_purging(&dataset.tenant, dataset_id)
                 .await
                 .map_err(catalog_error_to_status)?;
-            // 2. Wait out `deletion_drain_delay_ms` so in-flight writers/compactors drain.
-            let now = (self.clock)();
+            // 2. Wait out `deletion_drain_delay_ms` using monotonic time so in-flight
+            // writers/compactors drain even across wall-clock jumps.
+            let now = bedrock_lib::monotonic_now();
             let first_seen = {
                 let mut map = self
                     .deleting_since
@@ -458,7 +459,9 @@ impl Maintainer {
                     .unwrap_or_else(PoisonError::into_inner);
                 *map.entry(dataset_id.to_owned()).or_insert(now)
             };
-            if now.saturating_sub(first_seen) < self.config.deletion_drain_delay_ms {
+            if now.duration_since(first_seen)
+                < Duration::from_millis(self.config.deletion_drain_delay_ms)
+            {
                 return Ok(report);
             }
             // 3. Always purge S3 objects BEFORE removing the directory record so retries remain safe.

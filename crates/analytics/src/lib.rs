@@ -208,6 +208,8 @@ pub async fn run(config: impl Into<AnalyticsConfig>) -> Result<(), ConfigError> 
     let cell_quota = match sibling_relays.len() {
         0 => 3,
         1 => {
+            // Static 2-cell quota assumes the lexicographically smallest cell carries the
+            // deferred 3rd slot, matching `resolve_slots`'s `(cell, node)` ordering.
             let mut cells = vec![node.location.cell.as_str()];
             cells.extend(sibling_relays.keys().map(String::as_str));
             cells.sort_unstable();
@@ -564,9 +566,48 @@ async fn repairs(
     }
 }
 
-/// Resolves 3 analytics WAL slot endpoints deterministically: prefers `Ready` owners over
-/// `Leaving`, picks at most one owner per distinct cell first, and fills remaining slots from
-/// remaining sorted owners if the DC has fewer than 3 cells.
+/// Selects 3 analytics WAL slot endpoints deterministically from `(cell, node, member)`
+/// candidates, picking the lowest-`node_id` non-`Populating` owner per distinct cell first
+/// (matching `Repair::fill`'s bootstrap primary rule) and filling remaining slots from deferred
+/// sorted owners when the DC has fewer than 3 cells.
+pub fn select_slot_candidates(
+    mut candidates: Vec<(String, String, bedrock_lib::replication::pb::Member)>,
+) -> Result<[SlotEndpoint; 3], Status> {
+    candidates.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+
+    let mut chosen = Vec::with_capacity(3);
+    let mut used_cells = BTreeSet::new();
+    let mut deferred = Vec::new();
+    for (cell, node, member) in candidates {
+        if chosen.len() < 3 && used_cells.insert(cell.clone()) {
+            chosen.push(SlotEndpoint {
+                cell,
+                host: node,
+                address: member.address.clone(),
+                member: Some(member),
+            });
+        } else {
+            deferred.push((cell, node, member));
+        }
+    }
+    for (cell, node, member) in deferred {
+        if chosen.len() == 3 {
+            break;
+        }
+        chosen.push(SlotEndpoint {
+            cell,
+            host: node,
+            address: member.address.clone(),
+            member: Some(member),
+        });
+    }
+    <[SlotEndpoint; 3]>::try_from(chosen)
+        .map_err(|v| Status::unavailable(format!("need 3 analytics WAL slots, found {}", v.len())))
+}
+
+/// Resolves 3 analytics WAL slot endpoints deterministically: picks the lowest-`node_id`
+/// non-`Populating` owner per distinct cell first (matching `Repair::fill`'s bootstrap primary
+/// rule), and fills remaining slots from remaining sorted owners if the DC has fewer than 3 cells.
 pub async fn resolve_slots(
     cells: &repair::Cells,
     region: &str,
@@ -595,46 +636,10 @@ pub async fn resolve_slots(
             let Some(member) = table.members.get(&owner.node) else {
                 continue;
             };
-            let priority = u8::from(owner.state != State::Ready);
-            candidates.push((
-                priority,
-                cell.clone(),
-                owner.node.clone(),
-                member.address.clone(),
-                member.clone(),
-            ));
+            candidates.push((cell.clone(), owner.node.clone(), member.clone()));
         }
     }
-    candidates.sort_by(|a, b| (a.0, &a.1, &a.2).cmp(&(b.0, &b.1, &b.2)));
-
-    let mut chosen = Vec::with_capacity(3);
-    let mut used_cells = BTreeSet::new();
-    let mut deferred = Vec::new();
-    for cand in candidates {
-        if chosen.len() < 3 && used_cells.insert(cand.1.clone()) {
-            chosen.push(SlotEndpoint {
-                cell: cand.1,
-                host: cand.2,
-                address: cand.3,
-                member: Some(cand.4),
-            });
-        } else {
-            deferred.push(cand);
-        }
-    }
-    for cand in deferred {
-        if chosen.len() == 3 {
-            break;
-        }
-        chosen.push(SlotEndpoint {
-            cell: cand.1,
-            host: cand.2,
-            address: cand.3,
-            member: Some(cand.4),
-        });
-    }
-    <[SlotEndpoint; 3]>::try_from(chosen)
-        .map_err(|v| Status::unavailable(format!("need 3 analytics WAL slots, found {}", v.len())))
+    select_slot_candidates(candidates)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -653,7 +658,9 @@ async fn flush_loop(
 
     let policy = FlushPolicy::default();
     let mut last_flush: BTreeMap<(String, String), tokio::time::Instant> = BTreeMap::new();
-    let mut dirty_since: BTreeMap<(String, String), tokio::time::Instant> = BTreeMap::new();
+    // Tracks `(last_seen_flushed, stall_since)` so followers only take over when `flushed` makes
+    // no progress for `busy_interval * rank`.
+    let mut stall_state: BTreeMap<(String, String), (u64, tokio::time::Instant)> = BTreeMap::new();
     let mut missing_since: BTreeMap<String, tokio::time::Instant> = BTreeMap::new();
     let mut last_route_refresh = bedrock_lib::monotonic_now();
     let mut interval = tokio::time::interval(FLUSH_TICK);
@@ -672,11 +679,8 @@ async fn flush_loop(
         let dirty_set: BTreeSet<(String, String)> = dirty.iter().cloned().collect();
         let dirty_datasets: BTreeSet<String> = dirty.iter().map(|(ds, _)| ds.clone()).collect();
         last_flush.retain(|k, _| dirty_set.contains(k));
-        dirty_since.retain(|k, _| dirty_set.contains(k));
+        stall_state.retain(|k, _| dirty_set.contains(k));
         missing_since.retain(|ds, _| dirty_datasets.contains(ds));
-        for k in &dirty_set {
-            dirty_since.entry(k.clone()).or_insert(now);
-        }
         let mut dataset_cache: BTreeMap<String, Option<AnalyticsDataset>> = BTreeMap::new();
         let mut deleted_this_tick: BTreeSet<String> = BTreeSet::new();
         const MAX_DRAIN_BATCHES: usize = 8;
@@ -700,20 +704,28 @@ async fn flush_loop(
                         if now.duration_since(first_missing) >= MISSING_DATASET_GRACE {
                             let del_store = store.clone();
                             let del_id = dataset_id.clone();
-                            if let Ok(Ok(deleted)) =
-                                serve::blocking(move || del_store.delete_dataset(&del_id)).await
-                                && deleted > 0
-                            {
-                                tracing::info!(%dataset_id, deleted, "removed local WAL for missing analytics dataset");
+                            match serve::blocking(move || del_store.delete_dataset(&del_id)).await {
+                                Ok(Ok(deleted)) => {
+                                    if deleted > 0 {
+                                        tracing::info!(%dataset_id, deleted, "removed local WAL for missing analytics dataset");
+                                    }
+                                    last_flush.retain(|(ds, _), _| ds != &dataset_id);
+                                    stall_state.retain(|(ds, _), _| ds != &dataset_id);
+                                    missing_since.remove(&dataset_id);
+                                    deleted_this_tick.insert(dataset_id.clone());
+                                }
+                                Ok(Err(error)) => {
+                                    tracing::warn!(?error, %dataset_id, "failed to delete local WAL for missing analytics dataset");
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%error, %dataset_id, "delete_dataset task failed for missing analytics dataset");
+                                }
                             }
-                            last_flush.retain(|(ds, _), _| ds != &dataset_id);
-                            dirty_since.retain(|(ds, _), _| ds != &dataset_id);
-                            missing_since.remove(&dataset_id);
-                            deleted_this_tick.insert(dataset_id.clone());
                         }
                         continue;
                     }
                     Err(error) => {
+                        missing_since.remove(&dataset_id);
                         tracing::debug!(%error, %dataset_id, "transient error reading analytics dataset metadata");
                         continue;
                     }
@@ -726,53 +738,82 @@ async fn flush_loop(
             {
                 let del_store = store.clone();
                 let del_id = dataset_id.clone();
-                if let Ok(Ok(deleted)) =
-                    serve::blocking(move || del_store.delete_dataset(&del_id)).await
-                    && deleted > 0
-                {
-                    tracing::info!(%dataset_id, deleted, "removed local WAL for deleting analytics dataset");
+                match serve::blocking(move || del_store.delete_dataset(&del_id)).await {
+                    Ok(Ok(deleted)) => {
+                        if deleted > 0 {
+                            tracing::info!(%dataset_id, deleted, "removed local WAL for deleting analytics dataset");
+                        }
+                        last_flush.retain(|(ds, _), _| ds != &dataset_id);
+                        stall_state.retain(|(ds, _), _| ds != &dataset_id);
+                        missing_since.remove(&dataset_id);
+                        deleted_this_tick.insert(dataset_id.clone());
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!(?error, %dataset_id, "failed to delete local WAL for deleting analytics dataset");
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, %dataset_id, "delete_dataset task failed for deleting analytics dataset");
+                    }
                 }
-                last_flush.retain(|(ds, _), _| ds != &dataset_id);
-                dirty_since.retain(|(ds, _), _| ds != &dataset_id);
-                deleted_this_tick.insert(dataset_id.clone());
                 continue;
             }
             if dataset.dataset_state().ok() != Some(bedrock_lib::analytics::DatasetState::Active) {
                 continue;
             }
 
+            let key_pair = (dataset_id.clone(), src_id.clone());
+            let Ok(key) = SlotKey::new(&dataset_id, &src_id) else {
+                continue;
+            };
+            // Read current `flushed` before the rank gate so stall tracking resets whenever the
+            // leader (or another follower) advances truncation.
+            let read_store = store.clone();
+            let read_key = key.clone();
+            let Ok(Ok(initial_page)) = serve::blocking(move || {
+                read_store.committed_entries_from(&read_key, 0, store::MAX_LIMIT)
+            })
+            .await
+            else {
+                continue;
+            };
+            let stall_entry = stall_state
+                .entry(key_pair.clone())
+                .or_insert((initial_page.0.flushed, now));
+            if stall_entry.0 != initial_page.0.flushed {
+                *stall_entry = (initial_page.0.flushed, now);
+            }
+            let stall_age = now.duration_since(stall_entry.1);
+            let mut next_page = Some(initial_page);
+
             let mut draining = false;
             let mut prev_flushed: Option<u64> = None;
             for _batch in 0..MAX_DRAIN_BATCHES {
                 // `slots[0]` flushes immediately per `FlushPolicy`; caught-up followers take over
-                // after `busy_interval` (`slots[1]`) or `2 * busy_interval` (`slots[2]`) if the
-                // slot remains dirty. `S3Catalog` Rules 6-9 keep concurrent flushes duplicate-free.
+                // after `busy_interval` (`slots[1]`) or `2 * busy_interval` (`slots[2]`) with no
+                // `flushed` progress. `S3Catalog` Rules 6-9 keep concurrent flushes duplicate-free.
                 let Ok(slots) = resolve_slots(&cells, &region, &dc, &dataset_id).await else {
                     break;
                 };
                 let Some(rank) = slots.iter().position(|s| s.cell == cell && s.host == node) else {
                     break;
                 };
-                let dirty_age = dirty_since
-                    .get(&(dataset_id.clone(), src_id.clone()))
-                    .map_or(Duration::ZERO, |t| now.duration_since(*t));
-                if rank > 0 && dirty_age < policy.busy_interval.saturating_mul(rank as u32) {
+                if rank > 0 && stall_age < policy.busy_interval.saturating_mul(rank as u32) {
                     break;
                 }
-                let elapsed = last_flush
-                    .get(&(dataset_id.clone(), src_id.clone()))
-                    .map_or(policy.quiet_interval, |t| now.duration_since(*t));
-                let Ok(key) = SlotKey::new(&dataset_id, &src_id) else {
-                    break;
-                };
-                let read_store = store.clone();
-                let read_key = key.clone();
-                let Ok(Ok((record, entries, more))) = serve::blocking(move || {
-                    read_store.committed_entries_from(&read_key, 0, store::MAX_LIMIT)
-                })
-                .await
-                else {
-                    break;
+                let (record, entries, more) = match next_page.take() {
+                    Some(page) => page,
+                    None => {
+                        let read_store = store.clone();
+                        let read_key = key.clone();
+                        let Ok(Ok(page)) = serve::blocking(move || {
+                            read_store.committed_entries_from(&read_key, 0, store::MAX_LIMIT)
+                        })
+                        .await
+                        else {
+                            break;
+                        };
+                        page
+                    }
                 };
                 if prev_flushed == Some(record.flushed) {
                     break;
@@ -782,7 +823,21 @@ async fn flush_loop(
                     .iter()
                     .map(|e| (e.encoded_len() as u64).max(1))
                     .sum();
-                if !draining && !policy.should_flush(buffered_bytes, elapsed, 0.0) {
+                let should_flush = if draining {
+                    true
+                } else if rank == 0 {
+                    let elapsed = last_flush
+                        .get(&key_pair)
+                        .map_or(policy.quiet_interval, |t| now.duration_since(*t));
+                    policy.should_flush(buffered_bytes, elapsed, 0.0)
+                } else {
+                    // Follower already observed `stall_age >= busy_interval * rank`; retry at
+                    // `busy_interval` instead of defaulting to `quiet_interval`.
+                    last_flush
+                        .get(&key_pair)
+                        .is_none_or(|t| now.duration_since(*t) >= policy.busy_interval)
+                };
+                if !should_flush {
                     break;
                 }
                 match flusher
@@ -805,32 +860,29 @@ async fn flush_loop(
                                 | RegisterOutcome::AlreadyRegistered { .. }
                         ) =>
                     {
+                        if let Some(truncated_to) = out.truncated_to {
+                            stall_state.insert(
+                                key_pair.clone(),
+                                (truncated_to, bedrock_lib::monotonic_now()),
+                            );
+                        }
                         // Clear cooldown while more committed pages remain so the next tick
                         // resumes immediately even when `MAX_DRAIN_BATCHES` is reached.
                         if more && out.truncated_to.is_some() {
-                            last_flush.remove(&(dataset_id.clone(), src_id.clone()));
+                            last_flush.remove(&key_pair);
                             draining = true;
                             tokio::task::yield_now().await;
                             continue;
                         }
-                        last_flush.insert(
-                            (dataset_id.clone(), src_id.clone()),
-                            bedrock_lib::monotonic_now(),
-                        );
+                        last_flush.insert(key_pair, bedrock_lib::monotonic_now());
                         break;
                     }
                     Ok(Some(_)) => {
-                        last_flush.insert(
-                            (dataset_id.clone(), src_id.clone()),
-                            bedrock_lib::monotonic_now(),
-                        );
+                        last_flush.insert(key_pair, bedrock_lib::monotonic_now());
                         break;
                     }
                     Ok(None) => {
-                        last_flush.insert(
-                            (dataset_id.clone(), src_id.clone()),
-                            bedrock_lib::monotonic_now(),
-                        );
+                        last_flush.insert(key_pair, bedrock_lib::monotonic_now());
                         break;
                     }
                     Err(error) => {
