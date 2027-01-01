@@ -19,6 +19,7 @@ use crate::datasets::capabilities::QUICKSILVER;
 
 use super::aead::{self, Aad};
 use super::cache::{DekCache, DekScope};
+use super::directory::list_with_retry;
 use super::metrics::CryptoMetrics;
 use super::providers::RegionKeyProviders;
 use super::records::{self, INFRASTRUCTURE_NAMESPACE, TenantKeyRecord};
@@ -185,6 +186,9 @@ impl<B: Bulks> AnalyticsKeyManager<B> {
     }
 
     /// Provisions v1 wrapped DEK for `req.dataset_id` in `req.home_region`. Idempotent if already provisioned.
+    ///
+    /// Requires the tenant's key record for the home region, `_system` included, so that the
+    /// tenant can be revoked; returns [`CryptoError::NotFound`] without one.
     pub async fn provision(
         &self,
         providers: &RegionKeyProviders,
@@ -233,17 +237,11 @@ impl<B: Bulks> AnalyticsKeyManager<B> {
                         req.dataset_id
                     )));
                 }
-                ensure_tenant_not_revoked(
-                    &self.client,
-                    req.tenant_id,
-                    req.home_region,
-                    at.max(rev),
-                )
-                .await?;
+                require_tenant_key(&self.client, req.tenant_id, req.home_region, at.max(rev))
+                    .await?;
                 return Ok(record);
             }
-            ensure_tenant_not_revoked(&self.client, req.tenant_id, req.home_region, at.max(rev))
-                .await?;
+            require_tenant_key(&self.client, req.tenant_id, req.home_region, at.max(rev)).await?;
 
             let entry = match prepared.clone() {
                 Some(entry) => entry,
@@ -371,80 +369,138 @@ impl<B: Bulks> AnalyticsKeyManager<B> {
         new_kek_ref: &KekRef,
         providers: &RegionKeyProviders,
     ) -> Result<AnalyticsDatasetKeys, CryptoError> {
-        let path = dataset_key_path(dataset_id)?;
-        records::validate_segment("region", region)?;
-        let dest_provider = resolve_region_provider(providers, dataset_id, region, new_kek_ref)?;
-        let key = path.clone().into_bytes();
-        let mut verified_head = self
-            .bulks
-            .head(QUICKSILVER, INFRASTRUCTURE_NAMESPACE)
-            .await
-            .map_err(cdn_to_crypto)?;
-        let mut at = verified_head.unwrap_or(0);
+        rewrap_dataset_kek(
+            &self.client,
+            &self.bulks,
+            dataset_id,
+            region,
+            new_kek_ref,
+            providers,
+        )
+        .await
+    }
+}
 
-        for _ in 0..PLANS {
-            let (existing, rev) = read_dataset_keys(&self.client, dataset_id, at).await?;
-            if verified_head.is_none() {
-                let probe_changes = match &existing {
-                    Some(record) => vec![(key.clone(), Some(record.encode_record()))],
-                    None => vec![(key.clone(), None)],
-                };
-                match commit_with_retry(&self.bulks, probe_changes, rev).await {
-                    Ok(new_rev) => {
-                        at = new_rev;
-                        verified_head = Some(new_rev);
-                    }
-                    Err(CommitStepError::Conflict(head)) => {
-                        at = head;
-                        verified_head = Some(head);
-                    }
-                    Err(CommitStepError::Crypto(err)) => return Err(err),
-                }
-                continue;
-            }
-            let Some(mut record) = existing else {
-                return Err(CryptoError::NotFound(path));
+async fn rewrap_dataset_kek<B: Bulks>(
+    client: &Client,
+    bulks: &B,
+    dataset_id: &str,
+    region: &str,
+    new_kek_ref: &KekRef,
+    providers: &RegionKeyProviders,
+) -> Result<AnalyticsDatasetKeys, CryptoError> {
+    let path = dataset_key_path(dataset_id)?;
+    records::validate_segment("region", region)?;
+    let dest_provider = resolve_region_provider(providers, dataset_id, region, new_kek_ref)?;
+    let key = path.clone().into_bytes();
+    let mut verified_head = bulks
+        .head(QUICKSILVER, INFRASTRUCTURE_NAMESPACE)
+        .await
+        .map_err(cdn_to_crypto)?;
+    let mut at = verified_head.unwrap_or(0);
+
+    for _ in 0..PLANS {
+        let (existing, rev) = read_dataset_keys(client, dataset_id, at).await?;
+        if verified_head.is_none() {
+            let probe_changes = match &existing {
+                Some(record) => vec![(key.clone(), Some(record.encode_record()))],
+                None => vec![(key.clone(), None)],
             };
-            if region != record.home_region {
-                return Err(CryptoError::RegionDenied {
-                    worker: dataset_id.to_owned(),
-                    region: region.to_owned(),
-                });
-            }
-            ensure_tenant_not_revoked(
-                &self.client,
-                &record.tenant_id,
-                &record.home_region,
-                at.max(rev),
-            )
-            .await?;
-            for entry in &mut record.versions {
-                let current_kek = KekRef::new(entry.kek_ref.as_str())?;
-                let current_wrapped = WrappedDek::new(entry.wrapped_dek.clone())?;
-                let rewrapped = if &current_kek == new_kek_ref {
-                    dest_provider.rewrap(&current_kek, &current_wrapped).await?
-                } else {
-                    let source =
-                        resolve_region_provider(providers, dataset_id, region, &current_kek)?;
-                    let dek = source.unwrap(&current_kek, &current_wrapped).await?;
-                    dest_provider.wrap(new_kek_ref, &dek).await?
-                };
-                entry.wrapped_dek = rewrapped.into_bytes();
-                entry.kek_ref = new_kek_ref.as_str().to_owned();
-            }
-            record.updated_at_ms = crate::wall_ms();
-            record.validate()?;
-            let changes = vec![(key.clone(), Some(record.encode_record()))];
-            match commit_with_retry(&self.bulks, changes, rev).await {
-                Ok(_) => return Ok(record),
+            match commit_with_retry(bulks, probe_changes, rev).await {
+                Ok(new_rev) => {
+                    at = new_rev;
+                    verified_head = Some(new_rev);
+                }
                 Err(CommitStepError::Conflict(head)) => {
                     at = head;
                     verified_head = Some(head);
                 }
                 Err(CommitStepError::Crypto(err)) => return Err(err),
             }
+            continue;
         }
-        Err(contended())
+        let Some(mut record) = existing else {
+            return Err(CryptoError::NotFound(path));
+        };
+        if region != record.home_region {
+            return Err(CryptoError::RegionDenied {
+                worker: dataset_id.to_owned(),
+                region: region.to_owned(),
+            });
+        }
+        ensure_tenant_not_revoked(client, &record.tenant_id, &record.home_region, at.max(rev))
+            .await?;
+        for entry in &mut record.versions {
+            let current_kek = KekRef::new(entry.kek_ref.as_str())?;
+            let current_wrapped = WrappedDek::new(entry.wrapped_dek.clone())?;
+            let rewrapped = if &current_kek == new_kek_ref {
+                dest_provider.rewrap(&current_kek, &current_wrapped).await?
+            } else {
+                let source = resolve_region_provider(providers, dataset_id, region, &current_kek)?;
+                let dek = source.unwrap(&current_kek, &current_wrapped).await?;
+                dest_provider.wrap(new_kek_ref, &dek).await?
+            };
+            entry.wrapped_dek = rewrapped.into_bytes();
+            entry.kek_ref = new_kek_ref.as_str().to_owned();
+        }
+        record.updated_at_ms = crate::wall_ms();
+        record.validate()?;
+        let changes = vec![(key.clone(), Some(record.encode_record()))];
+        match commit_with_retry(bulks, changes, rev).await {
+            Ok(_) => return Ok(record),
+            Err(CommitStepError::Conflict(head)) => {
+                at = head;
+                verified_head = Some(head);
+            }
+            Err(CommitStepError::Crypto(err)) => return Err(err),
+        }
+    }
+    Err(contended())
+}
+
+/// Re-wraps the keys of every dataset `tenant_id` has in `region`, for a tenant KEK rotation.
+/// `min_revision` must cover every dataset provisioned before the rotation.
+pub(super) async fn rewrap_tenant_dataset_keks<B: Bulks>(
+    client: &Client,
+    bulks: &B,
+    tenant_id: &str,
+    region: &str,
+    new_kek_ref: &KekRef,
+    providers: &RegionKeyProviders,
+    min_revision: u64,
+) -> Result<(), CryptoError> {
+    let mut start_after = Vec::new();
+    loop {
+        let page = list_with_retry(
+            client,
+            INFRASTRUCTURE_NAMESPACE,
+            b"analytics/keys/",
+            &start_after,
+            min_revision,
+        )
+        .await?;
+        if let Some((last, _)) = page.entries.last() {
+            start_after = last.clone();
+        }
+        for (_, value) in page.entries {
+            let Ok(record) = AnalyticsDatasetKeys::decode_record(&value) else {
+                continue;
+            };
+            if record.tenant_id == tenant_id && record.home_region == region {
+                rewrap_dataset_kek(
+                    client,
+                    bulks,
+                    &record.dataset_id,
+                    region,
+                    new_kek_ref,
+                    providers,
+                )
+                .await?;
+            }
+        }
+        if !page.more {
+            return Ok(());
+        }
     }
 }
 
@@ -573,7 +629,7 @@ impl AnalyticsKeyResolver {
         let result = match &self.source {
             AnalyticsKeySource::Client(client) => {
                 match ensure_tenant_not_revoked(client, tenant_id, region, floor).await {
-                    Ok(rev) => {
+                    Ok((rev, _)) => {
                         self.min_revision.fetch_max(rev, Ordering::AcqRel);
                         Ok(())
                     }
@@ -878,12 +934,13 @@ async fn read_with_retry(
     }
 }
 
+/// Returns the proving revision and whether a tenant key record exists.
 async fn ensure_tenant_not_revoked(
     client: &Client,
     tenant_id: &str,
     region: &str,
     min_revision: u64,
-) -> Result<u64, CryptoError> {
+) -> Result<(u64, bool), CryptoError> {
     let path = records::tenant_key_path(tenant_id, region)?;
     let mut attempt = 1;
     loop {
@@ -906,6 +963,7 @@ async fn ensure_tenant_not_revoked(
                 }
             }
             Ok(found) => {
+                let exists = found.value.is_some();
                 if let Some(bytes) = found.value {
                     let record = TenantKeyRecord::decode_record(&bytes)?;
                     if record.key_state()? == KeyState::Revoked {
@@ -915,13 +973,27 @@ async fn ensure_tenant_not_revoked(
                         });
                     }
                 }
-                return Ok(found.revision);
+                return Ok((found.revision, exists));
             }
             Err(CryptoError::Unavailable(_)) if attempt < READ_ATTEMPTS => {}
             Err(err) => return Err(err),
         }
         tokio::time::sleep(Duration::from_millis(100 << attempt)).await;
         attempt += 1;
+    }
+}
+
+async fn require_tenant_key(
+    client: &Client,
+    tenant_id: &str,
+    region: &str,
+    min_revision: u64,
+) -> Result<(), CryptoError> {
+    match ensure_tenant_not_revoked(client, tenant_id, region, min_revision).await? {
+        (_, true) => Ok(()),
+        (_, false) => Err(CryptoError::NotFound(records::tenant_key_path(
+            tenant_id, region,
+        )?)),
     }
 }
 

@@ -521,6 +521,7 @@ mod cas_tests {
     use bedrock_lib::cdn::{self, Bulks, Changes};
     use bedrock_lib::client::Client;
     use bedrock_lib::crypto::analytics::{AnalyticsKeyManager, DatasetKeyProvisionRequest};
+    use bedrock_lib::crypto::directory::TenantKeyManager;
     use bedrock_lib::crypto::sim::SimKeyProvider;
     use bedrock_lib::crypto::{CryptoError, KekRef, KeyProvider, RegionKeyProviders, WrappedDek};
     use bedrock_lib::datasets::capabilities::QUICKSILVER;
@@ -657,7 +658,8 @@ mod cas_tests {
             let rev =
                 Bulks::commit(&self.writer, dataset, namespace, changes.clone(), expected).await?;
             let mut state = self.state.lock().unwrap();
-            state.revision = rev;
+            // The fake has one revision for all namespaces; keep it from going back.
+            state.revision = state.revision.max(rev);
             for (k, v) in changes {
                 match v {
                     Some(val) => {
@@ -806,6 +808,45 @@ mod cas_tests {
     }
 
     #[tokio::test]
+    async fn tenant_kek_rotation_rewraps_the_tenants_dataset_keys() {
+        let (client, bulks, _state) = setup_cluster(true).await;
+        let provider = Arc::new(SimKeyProvider::new("sim-eu"));
+        let providers = RegionKeyProviders::new().with_region("eu", provider.clone());
+        let old = KekRef::new("sim://eu/transit/kek-1").unwrap();
+        let new = KekRef::new("sim://eu/transit/kek-2").unwrap();
+        let tenants = TenantKeyManager::new(client.clone(), bulks.clone());
+        let datasets = AnalyticsKeyManager::new(client, bulks);
+        let ds_id = ActorId::unique(&test_regions(), "eu").unwrap().to_string();
+        tenants
+            .provision("t1", "eu", &old, provider.as_ref())
+            .await
+            .unwrap();
+        datasets
+            .provision(
+                &providers,
+                DatasetKeyProvisionRequest {
+                    tenant_id: "t1",
+                    dataset_id: &ds_id,
+                    home_region: "eu",
+                    kek_ref: &old,
+                },
+            )
+            .await
+            .unwrap();
+
+        tenants
+            .rotate_kek("t1", "eu", &new, &providers)
+            .await
+            .unwrap();
+        provider.destroy_kek(&old);
+
+        let (record, _) = datasets.read(&ds_id, 0).await.unwrap().unwrap();
+        assert_eq!(record.versions[0].kek_ref, new.as_str());
+        let wrapped = WrappedDek::new(record.versions[0].wrapped_dek.clone()).unwrap();
+        provider.unwrap(&new, &wrapped).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn rewrap_kek_rewraps_all_versions_in_home_region_and_denies_foreign() {
         let (client, bulks, _state) = setup_cluster(true).await;
         let regions = test_regions();
@@ -821,7 +862,22 @@ mod cas_tests {
         let eu_kek_v2 = KekRef::new("sim://eu/transit/kek-2").unwrap();
         let us_kek = KekRef::new("sim://us/transit/kek-1").unwrap();
 
-        let manager = AnalyticsKeyManager::new(client, bulks);
+        let manager = AnalyticsKeyManager::new(client.clone(), bulks.clone());
+        let request = || DatasetKeyProvisionRequest {
+            tenant_id: "t1",
+            dataset_id: &ds_id,
+            home_region: "eu",
+            kek_ref: &eu_kek_v1,
+        };
+        // A tenant with no key record could not be revoked.
+        assert!(matches!(
+            manager.provision(&providers, request()).await,
+            Err(CryptoError::NotFound(_))
+        ));
+        TenantKeyManager::new(client, bulks)
+            .provision("t1", "eu", &eu_kek_v1, eu_provider.as_ref())
+            .await
+            .unwrap();
         let provisioned = manager
             .provision(
                 &providers,

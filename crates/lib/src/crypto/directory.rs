@@ -15,6 +15,7 @@ use crate::client::{Client, Found};
 use crate::datasets::capabilities::QUICKSILVER;
 use crate::deploy::{self, WorkerSecretsBundle};
 
+use super::analytics::rewrap_tenant_dataset_keks;
 use super::cache::DekCache;
 use super::metrics::CryptoMetrics;
 use super::providers::RegionKeyProviders;
@@ -142,6 +143,7 @@ impl<B: Bulks> TenantKeyManager<B> {
     }
 
     /// Re-wraps every key version under `new_kek_ref` without changing `key_version` or rewriting data.
+    /// Worker secret bundles and analytics dataset keys of the tenant in `region` follow.
     ///
     /// Resolves destination and source [`KeyProvider`]s through `providers` for `region`. Calls
     /// [`KeyProvider::rewrap`] when `new_kek_ref` matches an entry's current `kek_ref`, or unwraps
@@ -209,13 +211,23 @@ impl<B: Bulks> TenantKeyManager<B> {
 
             let changes = vec![(key.clone(), Some(record.encode_record()))];
             match commit_with_retry(&self.bulks, changes, rev).await {
-                Ok(_) => {
+                Ok(rev) => {
                     self.rewrap_worker_secrets(
                         tenant_id,
                         region,
                         new_kek_ref,
                         dest_provider.as_ref(),
                         providers,
+                    )
+                    .await?;
+                    rewrap_tenant_dataset_keks(
+                        &self.client,
+                        &self.bulks,
+                        tenant_id,
+                        region,
+                        new_kek_ref,
+                        providers,
+                        rev,
                     )
                     .await?;
                     return Ok(record);
@@ -243,8 +255,14 @@ impl<B: Bulks> TenantKeyManager<B> {
         let mut keys = Vec::new();
         let mut start_after = Vec::new();
         loop {
-            let page =
-                list_deploy_with_retry(&self.client, b"worker/", &start_after, deploy_head).await?;
+            let page = list_with_retry(
+                &self.client,
+                deploy::NAMESPACE,
+                b"worker/",
+                &start_after,
+                deploy_head,
+            )
+            .await?;
             if let Some((last, _)) = page.entries.last() {
                 start_after = last.clone();
             }
@@ -862,8 +880,9 @@ async fn authoritative_deploy_head<B: Bulks>(bulks: &B) -> Result<u64, CryptoErr
     }
 }
 
-async fn list_deploy_with_retry(
+pub(super) async fn list_with_retry(
     client: &Client,
+    namespace: &str,
     prefix: &[u8],
     start_after: &[u8],
     min_revision: u64,
@@ -874,7 +893,7 @@ async fn list_deploy_with_retry(
             .list(
                 QUICKSILVER,
                 QUICKSILVER,
-                deploy::NAMESPACE,
+                namespace,
                 prefix,
                 start_after,
                 0,
