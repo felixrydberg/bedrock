@@ -689,8 +689,8 @@ impl S3Catalog {
     /// Registers every file from one flush atomically (Rules 6, 7, 8, and 9).
     ///
     /// When `files` is empty, advances only the source watermark (for NOOP-only flushes) without
-    /// writing any child manifest. Otherwise, files are grouped by `(table, tier)` into immutable
-    /// child manifests written with `PutMode::Create`, then linked into `current.bin` in a single
+    /// writing any child manifest. Otherwise, files are grouped by `(table, tier, dt)`, so that
+    /// retention can expire each day on its own, into immutable child manifests written with `PutMode::Create`, then linked into `current.bin` in a single
     /// ETag CAS commit.
     pub async fn register_file(
         &self,
@@ -743,7 +743,7 @@ impl S3Catalog {
 
         let mut seen_ids = BTreeSet::new();
         let mut seen_paths = BTreeSet::new();
-        let mut grouped: BTreeMap<(i32, u32), Vec<pb::ManifestFile>> = BTreeMap::new();
+        let mut grouped: BTreeMap<(i32, u32, String), Vec<pb::ManifestFile>> = BTreeMap::new();
         for input in files {
             let table = TableKind::from_proto(input.table)?;
             validate_manifest_file_input(tenant_id, dataset_id, &input)?;
@@ -759,7 +759,7 @@ impl S3Catalog {
                     input.s3_path
                 )));
             }
-            let key = (table.to_proto() as i32, input.tier);
+            let key = (table.to_proto() as i32, input.tier, input.dt.clone());
             grouped.entry(key).or_default().push(pb::ManifestFile {
                 file_id: input.file_id,
                 table: table.to_proto() as i32,
@@ -794,7 +794,7 @@ impl S3Catalog {
         let mut written_paths = Vec::with_capacity(grouped.len());
         let mut manifest_ids = Vec::with_capacity(grouped.len());
 
-        for ((table, tier), mut mfiles) in grouped {
+        for ((table, tier, _), mut mfiles) in grouped {
             mfiles.sort_by(|a, b| {
                 a.min_ts_ns
                     .cmp(&b.min_ts_ns)
@@ -1094,7 +1094,7 @@ impl S3Catalog {
 
         let mut replaced_paths = Vec::new();
         let mut found_replaced = BTreeSet::new();
-        let mut grouped: BTreeMap<(i32, u32), Vec<pb::ManifestFile>> = BTreeMap::new();
+        let mut grouped: BTreeMap<(i32, u32, String), Vec<pb::ManifestFile>> = BTreeMap::new();
         for file in all_input_files {
             if replaced_set.contains(&file.file_id) {
                 found_replaced.insert(file.file_id.clone());
@@ -1102,7 +1102,7 @@ impl S3Catalog {
             } else {
                 // Carry forward unreplaced files so no live row disappears when a manifest is swapped.
                 grouped
-                    .entry((file.table, file.tier))
+                    .entry((file.table, file.tier, file.dt.clone()))
                     .or_default()
                     .push(file);
             }
@@ -1163,7 +1163,7 @@ impl S3Catalog {
                 )));
             }
             grouped
-                .entry((table.to_proto() as i32, output.tier))
+                .entry((table.to_proto() as i32, output.tier, output.dt.clone()))
                 .or_default()
                 .push(pb::ManifestFile {
                     file_id: output.file_id,
@@ -1189,7 +1189,7 @@ impl S3Catalog {
         let mut new_manifests = Vec::with_capacity(grouped.len());
         let mut new_summaries = Vec::with_capacity(grouped.len());
         let mut written_paths = Vec::with_capacity(grouped.len());
-        for ((table, tier), mut mfiles) in grouped {
+        for ((table, tier, _), mut mfiles) in grouped {
             mfiles.sort_by(|a, b| {
                 a.min_ts_ns
                     .cmp(&b.min_ts_ns)
@@ -1230,6 +1230,14 @@ impl S3Catalog {
                 let Some(mut root) = current.cloned() else {
                     return Ok(CasDecision::Noop(false));
                 };
+                // A lost reply reloads a root that already holds this commit.
+                if new_summaries.iter().all(|new| {
+                    root.manifests
+                        .iter()
+                        .any(|m| m.manifest_id == new.manifest_id)
+                }) {
+                    return Ok(CasDecision::Noop(true));
+                }
                 // Rule 11: verify every replaced manifest_id is still live in current.bin.
                 let present: BTreeSet<&str> = root
                     .manifests
@@ -1301,7 +1309,7 @@ impl S3Catalog {
         }
     }
 
-    /// Merges small manifests of the same `(table, tier)` without rewriting Parquet files.
+    /// Merges small manifests of the same `(table, tier, dt)` without rewriting Parquet files.
     ///
     /// Enqueues superseded manifest paths with `delete_referenced_files = false` so live Parquet
     /// objects are never deleted. Returns `Ok(None)` if any source manifest is no longer active.
@@ -1372,6 +1380,11 @@ impl S3Catalog {
             merged_files.extend(manifest.files.iter().cloned());
         }
         let (table, tier) = table_tier.expect("source_set has >= 2 items");
+        if merged_files.iter().any(|f| f.dt != merged_files[0].dt) {
+            return Err(CatalogError::InvalidInput(
+                "compact_manifests requires all manifests to share dt".into(),
+            ));
+        }
         merged_files.sort_by(|a, b| {
             a.min_ts_ns
                 .cmp(&b.min_ts_ns)

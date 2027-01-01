@@ -3261,8 +3261,9 @@ mod s3_catalog_tests {
             Err(CatalogError::InvalidInput(_))
         ));
     }
-    /// Holds the next child manifest PUT until released.
-    struct HeldManifestStore {
+    /// Holds the next child manifest PUT until released, or loses the next root reply.
+    struct FaultStore {
+        lose_root_reply: std::sync::atomic::AtomicBool,
         inner: Arc<MemoryCatalogStore>,
         hold: std::sync::atomic::AtomicBool,
         reached: tokio::sync::Notify,
@@ -3270,7 +3271,7 @@ mod s3_catalog_tests {
     }
 
     #[async_trait::async_trait]
-    impl CatalogObjectStore for HeldManifestStore {
+    impl CatalogObjectStore for FaultStore {
         async fn put_if(
             &self,
             path: &str,
@@ -3283,7 +3284,16 @@ mod s3_catalog_tests {
                 self.reached.notify_one();
                 self.release.notified().await;
             }
-            self.inner.put_if(path, body, mode).await
+            let etag = self.inner.put_if(path, body, mode).await?;
+            if path.ends_with("current.bin")
+                && self
+                    .lose_root_reply
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                // object_store retries a 5xx, and its second PUT gets 412.
+                return Err(CatalogError::Conflict("412 on retry".into()));
+            }
+            Ok(etag)
         }
 
         async fn get_if_none_match(
@@ -3303,13 +3313,19 @@ mod s3_catalog_tests {
         }
     }
 
-    #[tokio::test]
-    async fn first_flush_in_flight_cannot_recreate_a_purged_dataset() {
+    async fn setup_faulty() -> (
+        String,
+        String,
+        Arc<MemoryCatalogStore>,
+        Arc<FaultStore>,
+        Arc<S3Catalog>,
+    ) {
         let (tenant, ds_id, mem, _, datasets, eu_provider, _, _) =
             setup_catalog(S3CatalogConfig::default()).await;
-        let store = Arc::new(HeldManifestStore {
+        let store = Arc::new(FaultStore {
             inner: mem.clone(),
-            hold: true.into(),
+            lose_root_reply: false.into(),
+            hold: false.into(),
             reached: Default::default(),
             release: Default::default(),
         });
@@ -3325,6 +3341,70 @@ mod s3_catalog_tests {
             resolver,
             S3CatalogConfig::default(),
         ));
+        (tenant, ds_id, mem, store, catalog)
+    }
+
+    #[tokio::test]
+    async fn committed_compaction_with_a_lost_reply_reports_true() {
+        let (tenant, ds_id, _, store, catalog) = setup_faulty().await;
+        let t0 = 1_767_000_000_000_000_000i64;
+        let input = manifest_ids(
+            register_one(&catalog, &tenant, &ds_id, 0, event_file(&tenant, &ds_id, "f0", t0, 0))
+                .await
+                .unwrap(),
+        );
+        store
+            .lose_root_reply
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let committed = catalog
+            .commit_compaction(
+                &tenant,
+                &ds_id,
+                CommitCompactionRequest {
+                    input_manifest_ids: input,
+                    replaced_file_ids: vec!["f0".into()],
+                    output_files: vec![event_file(&tenant, &ds_id, "c", t0, 1)],
+                    now_ms: 1,
+                    grace_ms: 0,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(committed);
+    }
+
+    #[tokio::test]
+    async fn a_future_row_does_not_keep_its_flush_past_retention() {
+        let (tenant, ds_id, _, catalog, _, _, _, _) =
+            setup_catalog(S3CatalogConfig::default()).await;
+        let day = 86_400_000_000_000i64;
+        let t0 = 1_767_000_000_000_000_000i64;
+        let dc1 = source_id("eu", "eu-dc1", 0);
+        let flush = vec![
+            event_file(&tenant, &ds_id, "normal", t0, 0),
+            event_file(&tenant, &ds_id, "future", t0 + 18_000 * day, 0),
+        ];
+        let registered = manifest_ids(
+            catalog
+                .register_file(&tenant, &ds_id, &dc1, 0, 1, flush)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(registered.len(), 2);
+        let expired = catalog
+            .expire_retention(&tenant, &ds_id, t0 + day, 1, 0)
+            .await
+            .unwrap();
+        assert_eq!(expired.len(), 1);
+        let root = catalog.read_root(&tenant, &ds_id).await.unwrap().unwrap();
+        assert_eq!(root.manifests.len(), 1);
+        assert!(root.manifests[0].min_ts_ns > t0 + day);
+    }
+
+    #[tokio::test]
+    async fn first_flush_in_flight_cannot_recreate_a_purged_dataset() {
+        let (tenant, ds_id, mem, store, catalog) = setup_faulty().await;
+        store.hold.store(true, std::sync::atomic::Ordering::SeqCst);
         let file = event_file(&tenant, &ds_id, "f1", 1_767_000_000_000_000_000, 0);
         let flush = tokio::spawn({
             let (catalog, tenant, ds_id) = (catalog.clone(), tenant.clone(), ds_id.clone());
