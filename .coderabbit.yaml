@@ -60,7 +60,7 @@ reviews:
         instructions: "Fail if any of crates/quicksilver, crates/kv, crates/cdn, crates/volume, crates/compute, crates/gateway, crates/relay or crates/api depends on or imports another of those crates. They may depend only on bedrock-lib."
       - name: Protocol spec first
         mode: warning
-        instructions: "If the PR changes the replication/write/relay protocol or its message types, warn unless the TLA+ specification is updated in the same PR or the description links where it was updated."
+        instructions: "If the PR changes the steps, ordering, quorum or durability rules of the replication/write/relay protocol, or the meaning of its messages, warn unless the TLA+ specification is updated in the same PR, the description links where it was updated, or the description explains why the existing models already cover the change. Registering a service or dataset, or changing an encoding, needs only that explanation."
 
 knowledge_base:
   learnings:
