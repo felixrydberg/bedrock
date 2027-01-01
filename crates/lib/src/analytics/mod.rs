@@ -24,6 +24,9 @@ pub use metrics::AnalyticsMetrics;
 pub use parquet::{read_encrypted_parquet, write_encrypted_parquet};
 pub use schema::{EventRow, FileStats, LogRow, MetricRow, RowBatch, SpanRow, TableKind};
 
+/// Most input files one compaction job may name.
+pub const MAX_COMPACTION_INPUT_FILES: usize = 1024;
+
 fn validate_path_segment(label: &str, value: &str) -> Result<(), Status> {
     if value.is_empty()
         || value == "."

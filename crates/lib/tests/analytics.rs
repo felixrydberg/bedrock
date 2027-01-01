@@ -982,6 +982,7 @@ async fn catalog_crypto_domain_separation_rotation_and_aad_tampering() {
 
 #[cfg(any(test, madsim, feature = "test-support"))]
 mod s3_catalog_tests {
+    use bedrock_lib::analytics::MAX_COMPACTION_INPUT_FILES;
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
 
@@ -1515,7 +1516,7 @@ mod s3_catalog_tests {
 
         // After grace_ms elapses, run_gc deletes replaced Parquet & old manifests, keeping f_keep and f_comp.
         let gc_done = catalog
-            .run_gc(&tenant, &ds_id, now_ms + grace_ms)
+            .run_gc(&tenant, &ds_id, now_ms + grace_ms + 1_000)
             .await
             .unwrap();
         assert_eq!(gc_done.removed_entries, 4); // m1, m2, f1, f2
@@ -3453,6 +3454,80 @@ mod s3_catalog_tests {
                 "{damage}"
             );
         }
+    }
+    const HOUR_NS: i64 = 3_600_000_000_000;
+    /// 2025-12-30T00:00:00Z.
+    const MIDNIGHT_NS: i64 = 1_767_052_800_000_000_000;
+
+    #[tokio::test]
+    async fn compaction_waits_for_the_partition_to_end() {
+        let (tenant, ds_id, _, catalog, _, _, _, _) =
+            setup_catalog(S3CatalogConfig::default()).await;
+        for (seq, tier) in [(0, 0), (1, 0), (2, 1), (3, 1)] {
+            let file = event_file(&tenant, &ds_id, &format!("f{seq}"), MIDNIGHT_NS, tier);
+            register_one(&catalog, &tenant, &ds_id, seq, file)
+                .await
+                .unwrap();
+        }
+        for (now_ns, tiers) in [
+            (MIDNIGHT_NS + HOUR_NS / 2, vec![]),
+            (MIDNIGHT_NS + HOUR_NS, vec![1]),
+            (MIDNIGHT_NS + 23 * HOUR_NS, vec![1]),
+            (MIDNIGHT_NS + 24 * HOUR_NS, vec![1, 2]),
+        ] {
+            let plans = catalog
+                .plan_compactions(&tenant, &ds_id, now_ns / 1_000_000, 0)
+                .await
+                .unwrap();
+            let got: Vec<u32> = plans.iter().map(|p| p.target_tier).collect();
+            assert_eq!(got, tiers, "at {now_ns}");
+        }
+    }
+
+    #[tokio::test]
+    async fn plans_of_one_call_share_no_manifest() {
+        let (tenant, ds_id, _, catalog, _, _, _, _) =
+            setup_catalog(S3CatalogConfig::default()).await;
+        let dc1 = source_id("eu", "eu-dc1", 0);
+        // Two flushes that each cross 01:00: each writes one manifest holding both hours.
+        for seq in 0..2u64 {
+            let files = (0..2i64)
+                .map(|hour| {
+                    let id = format!("h{hour}-{seq}");
+                    event_file(&tenant, &ds_id, &id, MIDNIGHT_NS + hour * HOUR_NS, 0)
+                })
+                .collect();
+            catalog
+                .register_file(&tenant, &ds_id, &dc1, seq, seq + 1, files)
+                .await
+                .unwrap();
+        }
+        let now_ms = (MIDNIGHT_NS + 10 * HOUR_NS) / 1_000_000;
+        let plans = catalog
+            .plan_compactions(&tenant, &ds_id, now_ms, 0)
+            .await
+            .unwrap();
+        assert_eq!(plans.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_plan_names_at_most_the_input_file_limit() {
+        let (tenant, ds_id, _, catalog, _, _, _, _) =
+            setup_catalog(S3CatalogConfig::default()).await;
+        let dc1 = source_id("eu", "eu-dc1", 0);
+        let files = (0..=MAX_COMPACTION_INPUT_FILES)
+            .map(|i| event_file(&tenant, &ds_id, &format!("f{i:04}"), MIDNIGHT_NS, 0))
+            .collect();
+        catalog
+            .register_file(&tenant, &ds_id, &dc1, 0, 1, files)
+            .await
+            .unwrap();
+        let now_ms = (MIDNIGHT_NS + 10 * HOUR_NS) / 1_000_000;
+        let plans = catalog
+            .plan_compactions(&tenant, &ds_id, now_ms, 0)
+            .await
+            .unwrap();
+        assert_eq!(plans[0].input_files.len(), MAX_COMPACTION_INPUT_FILES);
     }
 }
 

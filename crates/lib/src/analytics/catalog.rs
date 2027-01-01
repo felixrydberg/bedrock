@@ -23,7 +23,7 @@ use tonic::Status;
 
 use super::pb;
 use super::schema::{FileStats, TableKind};
-use super::{partition_object_path, validate_path_segment};
+use super::{MAX_COMPACTION_INPUT_FILES, partition_object_path, validate_path_segment};
 use crate::crypto::CryptoError;
 use crate::crypto::KeyVersion;
 use crate::crypto::aead;
@@ -924,6 +924,9 @@ impl S3Catalog {
     }
 
     /// Identifies closed-hour (`tier 0 -> 1`) and closed-day (`tier 1 -> 2`) compaction plans.
+    ///
+    /// A partition is closed once it ended `close_after_ms` before `now_ms`. The returned plans
+    /// share no input manifest; what is left over is planned by a later call.
     pub async fn plan_compactions(
         &self,
         tenant_id: &str,
@@ -939,15 +942,11 @@ impl S3Catalog {
             .saturating_mul(1_000_000);
         let min_files = self.config.compaction_min_files.max(2);
 
-        // Group eligible closed raw/hourly manifests deterministically.
+        // Group files of ended partitions by (target_tier, table, dt, hr), hourly before daily.
         type CompactionGroup = Vec<(String, pb::CompactFileInput)>;
-        let mut hourly_groups: BTreeMap<(i32, String, u32), CompactionGroup> = BTreeMap::new();
-        let mut daily_groups: BTreeMap<(i32, String), CompactionGroup> = BTreeMap::new();
+        let mut groups: BTreeMap<(u32, i32, String, u32), CompactionGroup> = BTreeMap::new();
 
         for summary in &root.manifests {
-            if summary.max_ts_ns >= cutoff_ns {
-                continue;
-            }
             if summary.tier > 1 {
                 continue;
             }
@@ -955,70 +954,50 @@ impl S3Catalog {
                 .load_manifest_for_summary(tenant_id, dataset_id, summary)
                 .await?;
             for file in &manifest.files {
-                let input = pb::CompactFileInput {
-                    file_id: file.file_id.clone(),
-                    s3_path: file.s3_path.clone(),
-                    key_version: file.key_version,
-                    byte_size: file.byte_size,
-                };
-                if file.tier == 0 {
-                    hourly_groups
-                        .entry((file.table, file.dt.clone(), file.hr))
-                        .or_default()
-                        .push((summary.manifest_id.clone(), input));
-                } else if file.tier == 1 {
-                    daily_groups
-                        .entry((file.table, file.dt.clone()))
-                        .or_default()
-                        .push((summary.manifest_id.clone(), input));
+                if file.tier > 1 {
+                    continue;
                 }
+                if partition_end_ns(file)? > cutoff_ns {
+                    continue;
+                }
+                let hr = if file.tier == 0 { file.hr } else { 0 };
+                groups
+                    .entry((file.tier + 1, file.table, file.dt.clone(), hr))
+                    .or_default()
+                    .push((
+                        summary.manifest_id.clone(),
+                        pb::CompactFileInput {
+                            file_id: file.file_id.clone(),
+                            s3_path: file.s3_path.clone(),
+                            key_version: file.key_version,
+                            byte_size: file.byte_size,
+                        },
+                    ));
             }
         }
 
         let mut plans = Vec::new();
-        for ((table, dt, hr), mut entries) in hourly_groups {
-            if entries.len() < min_files {
-                continue;
-            }
+        // A commit replaces its input manifests, so plans of one call must not share any.
+        let mut planned: BTreeSet<String> = BTreeSet::new();
+        for ((target_tier, table, dt, hr), mut entries) in groups {
+            entries.retain(|(manifest_id, _)| !planned.contains(manifest_id));
             entries.sort_by(|a, b| a.1.file_id.cmp(&b.1.file_id));
             let chunk =
                 take_compaction_batch(entries, self.config.compaction_target_bytes, min_files);
-            if chunk.len() >= min_files {
-                let manifest_ids: BTreeSet<String> =
-                    chunk.iter().map(|(mid, _)| mid.clone()).collect();
-                let input_files = chunk.into_iter().map(|(_, f)| f).collect();
-                plans.push(pb::CompactionPlan {
-                    job_id: uuidv7(),
-                    table,
-                    target_tier: 1,
-                    dt,
-                    hr,
-                    input_manifest_ids: manifest_ids.into_iter().collect(),
-                    input_files,
-                });
-            }
-        }
-        for ((table, dt), mut entries) in daily_groups {
-            if entries.len() < min_files {
+            if chunk.len() < min_files {
                 continue;
             }
-            entries.sort_by(|a, b| a.1.file_id.cmp(&b.1.file_id));
-            let chunk =
-                take_compaction_batch(entries, self.config.compaction_target_bytes, min_files);
-            if chunk.len() >= min_files {
-                let manifest_ids: BTreeSet<String> =
-                    chunk.iter().map(|(mid, _)| mid.clone()).collect();
-                let input_files = chunk.into_iter().map(|(_, f)| f).collect();
-                plans.push(pb::CompactionPlan {
-                    job_id: uuidv7(),
-                    table,
-                    target_tier: 2,
-                    dt,
-                    hr: 0,
-                    input_manifest_ids: manifest_ids.into_iter().collect(),
-                    input_files,
-                });
-            }
+            let manifest_ids: BTreeSet<String> = chunk.iter().map(|(mid, _)| mid.clone()).collect();
+            planned.extend(manifest_ids.iter().cloned());
+            plans.push(pb::CompactionPlan {
+                job_id: uuidv7(),
+                table,
+                target_tier,
+                dt,
+                hr,
+                input_manifest_ids: manifest_ids.into_iter().collect(),
+                input_files: chunk.into_iter().map(|(_, f)| f).collect(),
+            });
         }
         Ok(plans)
     }
@@ -2248,6 +2227,21 @@ fn partition_date(dt: &str) -> Option<NaiveDate> {
         .filter(|date| date.format("%Y-%m-%d").to_string() == dt)
 }
 
+/// When the partition that `file` compacts into ends: its hour for tier 0, its day for tier 1.
+fn partition_end_ns(file: &pb::ManifestFile) -> Result<i64, CatalogError> {
+    let midnight = partition_date(&file.dt)
+        .and_then(|date| date.and_hms_opt(0, 0, 0))
+        .ok_or_else(|| {
+            CatalogError::Corruption(format!("invalid date partition {:?}", file.dt))
+        })?;
+    let seconds = if file.tier == 0 {
+        (i64::from(file.hr) + 1) * 3_600
+    } else {
+        86_400
+    };
+    Ok((midnight.and_utc().timestamp() + seconds).saturating_mul(1_000_000_000))
+}
+
 /// Refuses a path already waiting for deletion: GC would delete the new file's object.
 fn check_not_queued<'a>(
     root: &pb::CatalogRoot,
@@ -2371,7 +2365,9 @@ fn take_compaction_batch(
     let mut out = Vec::new();
     let mut bytes = 0u64;
     for entry in eligible {
-        if out.len() >= min_files && bytes.saturating_add(entry.1.byte_size) > target_bytes {
+        if out.len() >= MAX_COMPACTION_INPUT_FILES
+            || (out.len() >= min_files && bytes.saturating_add(entry.1.byte_size) > target_bytes)
+        {
             break;
         }
         bytes = bytes.saturating_add(entry.1.byte_size);
