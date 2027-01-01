@@ -239,14 +239,20 @@ impl bedrock_compute::sandbox::Loaded for Starts {
 }
 
 fn compute() -> NodeHandle {
-    spawn("compute", COMPUTE, || {
+    let provider = Arc::new(bedrock_lib::crypto::sim::SimKeyProvider::new("sim").with_region("eu"));
+    let providers =
+        Arc::new(bedrock_lib::crypto::RegionKeyProviders::new().with_region("eu", provider));
+    spawn("compute", COMPUTE, move || {
         let services = bedrock_compute::sandbox::ClientServices {
             client: Arc::new(client()),
             directory: Arc::new(bedrock_lib::kv::DirectoryView::new(Arc::new(client()))),
             publisher: None,
         };
-        let executor =
-            bedrock_compute::sandbox::SandboxExecutor::new(Arc::new(Starts), Arc::new(services));
+        let executor = bedrock_compute::sandbox::SandboxExecutor::new(
+            Arc::new(Starts),
+            Arc::new(services),
+            harness::test_secret_resolver("eu"),
+        );
         bedrock_compute::run_with_workers(
             bedrock_compute::ComputeConfig {
                 node: harness::node("compute", COMPUTE, CELL),
@@ -255,6 +261,8 @@ fn compute() -> NodeHandle {
                 sibling_relays: Default::default(),
                 workerd: None,
                 compiled: None,
+                crypto: bedrock_lib::crypto::CryptoConfig::from_providers(providers.clone()),
+                tenant_resolver: None,
             },
             Arc::new(executor),
         )
@@ -314,6 +322,7 @@ async fn worker_request(revision: u64, bundle: &Bytes) -> String {
             directory: Arc::new(bedrock_lib::kv::DirectoryView::new(Arc::new(client()))),
             publisher: None,
         }),
+        harness::test_secret_resolver("eu"),
     );
     let workers = Workers::new(Arc::new(executor), CELL.into());
     for _ in 0..2 {
@@ -366,7 +375,7 @@ impl bedrock_compute::sandbox::Services for Published {
         worker: &str,
         id: &str,
         min_revision: u64,
-    ) -> Result<Deployment, bedrock_compute::runtime::Error> {
+    ) -> Result<(Deployment, u64), bedrock_compute::runtime::Error> {
         self.inner.deployment(worker, id, min_revision).await
     }
     async fn bundle(&self, hash: &Hash) -> Result<Bytes, bedrock_compute::runtime::Error> {
@@ -440,7 +449,11 @@ async fn compiled_cache(revision: u64) -> String {
                 },
                 revision: sent,
             };
-            let executor = SandboxExecutor::new(sandbox.clone(), Arc::new(services));
+            let executor = SandboxExecutor::new(
+                sandbox.clone(),
+                Arc::new(services),
+                harness::test_secret_resolver("eu"),
+            );
             let reply = Workers::new(Arc::new(executor), CELL.into())
                 .invoke(tonic::Request::new(pb::WorkerRequest {
                     worker: WORKER.into(),
@@ -800,6 +813,287 @@ async fn check(compute: NodeHandle) -> Vec<String> {
     // A delete rerun after it finished changes nothing.
     full.delete(WORKER, id, &site).await.unwrap();
     trace.push(format!("{id} deleted at {released}"));
+    // Activation refuses missing/invalid/mismatched secret bundles and mismatched cron owners.
+    let api = WriteApi {
+        addresses: vec![format!("{API}:7002")],
+        token: TOKEN.into(),
+        tls: None,
+    };
+    let qs_ns = deploy::NAMESPACE;
+    let secret_worker = "w-sec";
+    let sec_dep = Deployment {
+        worker_id: secret_worker.into(),
+        state: deploy::State::Live as i32,
+        owner: "tenant-a".into(),
+        settings: prost::Message::encode_to_vec(&deploy::Settings {
+            secrets_version: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    api.commit(
+        bedrock_lib::datasets::capabilities::QUICKSILVER,
+        qs_ns,
+        vec![(
+            deploy::deployment_key("d-sec").unwrap(),
+            Some(prost::Message::encode_to_vec(&sec_dep)),
+        )],
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        full.activate(secret_worker, "d-sec").await,
+        Err(Error::Invalid(_))
+    ));
+    let sec_key = deploy::secrets_key(secret_worker, 1).unwrap();
+    api.commit(
+        bedrock_lib::datasets::capabilities::QUICKSILVER,
+        qs_ns,
+        vec![(sec_key.clone(), Some(vec![0xff]))],
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        full.activate(secret_worker, "d-sec").await,
+        Err(Error::Invalid(_))
+    ));
+    let mut bundle = deploy::WorkerSecretsBundle {
+        tenant_id: "tenant-b".into(),
+        worker_id: secret_worker.into(),
+        version: 1,
+        ciphertext: vec![1, 2, 3],
+        wrapped_deks: std::collections::BTreeMap::from([("eu".into(), vec![4, 5, 6])]),
+        kek_refs: std::collections::BTreeMap::from([("eu".into(), "sim://eu/kek".into())]),
+        home_region: "eu".into(),
+        pinned: false,
+        created_at_ms: 1,
+    };
+    api.commit(
+        bedrock_lib::datasets::capabilities::QUICKSILVER,
+        qs_ns,
+        vec![(
+            sec_key.clone(),
+            Some(prost::Message::encode_to_vec(&bundle)),
+        )],
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        full.activate(secret_worker, "d-sec").await,
+        Err(Error::Invalid(_))
+    ));
+    bundle.tenant_id = "tenant-a".into();
+    api.commit(
+        bedrock_lib::datasets::capabilities::QUICKSILVER,
+        qs_ns,
+        vec![(sec_key, Some(prost::Message::encode_to_vec(&bundle)))],
+        None,
+    )
+    .await
+    .unwrap();
+    full.activate(secret_worker, "d-sec").await.unwrap();
+
+    // Pinned secret bundle missing an allowed region or cron_region is refused before switching active.
+    let pinned_worker = "w-sec-pinned";
+    let pinned_dep = Deployment {
+        worker_id: pinned_worker.into(),
+        state: deploy::State::Live as i32,
+        owner: "tenant-a".into(),
+        settings: prost::Message::encode_to_vec(&deploy::Settings {
+            secrets_version: 1,
+            allowed_regions: vec!["eu".into(), "us".into()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let pinned_bundle = deploy::WorkerSecretsBundle {
+        tenant_id: "tenant-a".into(),
+        worker_id: pinned_worker.into(),
+        version: 1,
+        ciphertext: vec![1, 2, 3],
+        wrapped_deks: std::collections::BTreeMap::from([("eu".into(), vec![4, 5, 6])]),
+        kek_refs: std::collections::BTreeMap::from([("eu".into(), "sim://eu/kek".into())]),
+        home_region: "eu".into(),
+        pinned: true,
+        created_at_ms: 1,
+    };
+    api.commit(
+        bedrock_lib::datasets::capabilities::QUICKSILVER,
+        qs_ns,
+        vec![
+            (
+                deploy::deployment_key("d-sec-pinned").unwrap(),
+                Some(prost::Message::encode_to_vec(&pinned_dep)),
+            ),
+            (
+                deploy::secrets_key(pinned_worker, 1).unwrap(),
+                Some(prost::Message::encode_to_vec(&pinned_bundle)),
+            ),
+        ],
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        full.activate(pinned_worker, "d-sec-pinned").await,
+        Err(Error::Invalid(_))
+    ));
+    let pinned_cron_dep = Deployment {
+        worker_id: pinned_worker.into(),
+        state: deploy::State::Live as i32,
+        owner: "tenant-a".into(),
+        settings: prost::Message::encode_to_vec(&deploy::Settings {
+            secrets_version: 1,
+            crons: vec!["* * * * *".into()],
+            cron_region: "us".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    api.commit(
+        bedrock_lib::datasets::capabilities::QUICKSILVER,
+        qs_ns,
+        vec![(
+            deploy::deployment_key("d-sec-pinned-cron").unwrap(),
+            Some(prost::Message::encode_to_vec(&pinned_cron_dep)),
+        )],
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        full.activate(pinned_worker, "d-sec-pinned-cron").await,
+        Err(Error::Invalid(_))
+    ));
+
+    let cron_worker = "w-cron-owner";
+    let cron_actor_id = "eu_ownercheckactor";
+    let cron_dep = Deployment {
+        worker_id: cron_worker.into(),
+        state: deploy::State::Live as i32,
+        owner: "tenant-b".into(),
+        settings: prost::Message::encode_to_vec(&deploy::Settings {
+            crons: vec!["* * * * *".into()],
+            cron_region: "eu".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let unscheduled_ownerless = Deployment {
+        worker_id: cron_worker.into(),
+        state: deploy::State::Live as i32,
+        owner: String::new(),
+        settings: prost::Message::encode_to_vec(&deploy::Settings::default()),
+        ..Default::default()
+    };
+    api.commit(
+        bedrock_lib::datasets::capabilities::QUICKSILVER,
+        qs_ns,
+        vec![
+            (
+                deploy::deployment_key("d-cron-owner").unwrap(),
+                Some(prost::Message::encode_to_vec(&cron_dep)),
+            ),
+            (
+                deploy::deployment_key("d-cron-stop").unwrap(),
+                Some(prost::Message::encode_to_vec(&unscheduled_ownerless)),
+            ),
+            (
+                deploy::cron_key(cron_worker).unwrap(),
+                Some(cron_actor_id.as_bytes().to_vec()),
+            ),
+            (
+                deploy::cron_owner_key(cron_actor_id).unwrap(),
+                Some(b"tenant-a".to_vec()),
+            ),
+        ],
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        full.activate(cron_worker, "d-cron-owner").await,
+        Err(Error::Invalid(_))
+    ));
+    // An ownerless, unscheduled deployment can still activate to stop schedules.
+    full.activate(cron_worker, "d-cron-stop").await.unwrap();
+    trace.push("activation preconditions enforced".into());
+
+    // Deleting a Worker removes its secret bundles so a new owner can publish version 1.
+    let sec_worker = "w-del-sec";
+    let sec_key = deploy::secrets_key(sec_worker, 1).unwrap();
+    let old_bundle = deploy::WorkerSecretsBundle {
+        tenant_id: "tenant-a".into(),
+        worker_id: sec_worker.into(),
+        version: 1,
+        ciphertext: vec![1, 2, 3],
+        wrapped_deks: std::collections::BTreeMap::from([("eu".into(), vec![4, 5, 6])]),
+        kek_refs: std::collections::BTreeMap::from([("eu".into(), "sim://eu/k1".into())]),
+        home_region: "eu".into(),
+        pinned: true,
+        created_at_ms: 1,
+    };
+    api.commit(
+        bedrock_lib::datasets::capabilities::QUICKSILVER,
+        qs_ns,
+        vec![(
+            sec_key.clone(),
+            Some(prost::Message::encode_to_vec(&old_bundle)),
+        )],
+        None,
+    )
+    .await
+    .unwrap();
+    let deleted_rev = full.delete_worker(sec_worker).await.unwrap();
+    let after_delete = client
+        .get(
+            bedrock_lib::datasets::capabilities::QUICKSILVER,
+            bedrock_lib::datasets::capabilities::QUICKSILVER,
+            qs_ns,
+            &sec_key,
+            deleted_rev,
+        )
+        .await
+        .unwrap();
+    assert!(
+        after_delete.value.is_none(),
+        "delete_worker must remove worker secret bundles"
+    );
+    let new_owner_bundle = deploy::WorkerSecretsBundle {
+        tenant_id: "tenant-b".into(),
+        ..old_bundle
+    };
+    let repub_rev = api
+        .commit(
+            bedrock_lib::datasets::capabilities::QUICKSILVER,
+            qs_ns,
+            vec![(
+                sec_key.clone(),
+                Some(prost::Message::encode_to_vec(&new_owner_bundle)),
+            )],
+            Some(deleted_rev),
+        )
+        .await
+        .unwrap();
+    let repub_found = client
+        .get(
+            bedrock_lib::datasets::capabilities::QUICKSILVER,
+            bedrock_lib::datasets::capabilities::QUICKSILVER,
+            qs_ns,
+            &sec_key,
+            repub_rev,
+        )
+        .await
+        .unwrap();
+    let decoded = <deploy::WorkerSecretsBundle as prost::Message>::decode(
+        repub_found.value.unwrap().as_slice(),
+    )
+    .unwrap();
+    assert_eq!(decoded.tenant_id, "tenant-b");
+    trace.push("delete_worker cleared secret bundles".into());
     trace.push(started_first(&client, &full, compute).await);
     trace
 }

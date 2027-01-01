@@ -11,9 +11,10 @@ TOKEN=bedrock-local-token
 CONTROL_TOKEN=$(openssl rand -hex 32)
 CELL=eu-1a
 TLS=/data/tls
+OPENBAO=/data/openbao
 CONF=/tmp/bedrock
-mkdir -p "$TLS" "$CONF" /tmp/bw
-chmod 700 /tmp/bw
+mkdir -p "$TLS" "$CONF" "$OPENBAO/data" /tmp/bw
+chmod 700 /tmp/bw "$OPENBAO"
 # Non-empty once the records below are written, for the HEALTHCHECK; emptied here as /tmp outlives a restart.
 : >"$CONF/seeded"
 
@@ -40,7 +41,7 @@ if [ ! -f "$TLS/ca.crt" ]; then
   openssl req -x509 "${ec[@]}" -subj /CN=bedrock-local -keyout "$TLS/ca.key" -out "$TLS/ca.crt" 2>/dev/null
 fi
 # `cli` is no process: bedrock-cli reads routing tables, records and volume slots as a `compute` member may.
-for node in "${NODES[@]}" "cli compute"; do
+for node in "${NODES[@]}" "cli compute" "openbao openbao"; do
   read -r name service _ _ <<<"$node"
   [ -f "$TLS/$name.crt" ] && continue
   openssl req -x509 "${ec[@]}" -CA "$TLS/ca.crt" -CAkey "$TLS/ca.key" -subj "/CN=$name" \
@@ -53,6 +54,10 @@ s3_table() {
   printf '[s3]\nendpoint = "%s"\nbucket = "%s"\naccess_key_id = "local"\nsecret_access_key = "local"\n' "$S3" "$BUCKET"
 }
 
+crypto_table() {
+  printf '[crypto.openbao.eu]\naddr = "https://127.0.0.1:8200"\nmount = "transit"\ntoken_file = "%s/token"\ntls_ca_file = "%s/ca.crt"\n' "$OPENBAO" "$TLS"
+}
+
 # The keys of one process's config that differ by service: top-level keys first, then tables.
 specific() {
   local name=$1 service=$2 listen=$3
@@ -61,8 +66,9 @@ relays = $RELAYS
 api = \"127.0.0.1:7002\""
   case $service in
     api)
-      printf 'write_listen = "0.0.0.0:7002"\nwrite_token = "%s"\ncontrol_token = "%s"\n' "$TOKEN" "$CONTROL_TOKEN"
+      printf 'write_listen = "0.0.0.0:7002"\nwrite_token = "%s"\ncontrol_token = "%s"\nrelays = %s\n' "$TOKEN" "$CONTROL_TOKEN" "$RELAYS"
       s3_table
+      crypto_table
       ;;
     relay)
       local peers
@@ -91,6 +97,7 @@ api = \"127.0.0.1:7002\""
       ;;
     compute)
       printf 'relays = %s\n[workerd]\nbinary = "/usr/local/bin/workerd"\ndir = "/tmp/bw"\n' "$RELAYS"
+      crypto_table
       ;;
   esac
 }
@@ -148,6 +155,50 @@ until code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "$S3/$BUCKET") && [[ 
 done
 
 trap 'kill $(jobs -p) 2>/dev/null; wait; exit 0' TERM INT
+# Local OpenBao Transit server backing mandatory per-tenant envelope encryption.
+cat >"$CONF/openbao.hcl" <<HCL
+disable_mlock = true
+storage "file" {
+  path = "$OPENBAO/data"
+}
+listener "tcp" {
+  address       = "127.0.0.1:8200"
+  tls_cert_file = "$TLS/openbao.crt"
+  tls_key_file  = "$TLS/openbao.key"
+}
+HCL
+NO_COLOR=1 bao server -config="$CONF/openbao.hcl" > >(sed -u "s/^/[openbao] /") 2>&1 &
+BAO_PID=$!
+export BAO_ADDR="https://127.0.0.1:8200"
+export BAO_CACERT="$TLS/ca.crt"
+until code=$(curl -s -o /dev/null -w '%{http_code}' --cacert "$TLS/ca.crt" "$BAO_ADDR/v1/sys/health") \
+  && [[ $code == 200 || $code == 501 || $code == 503 ]]; do
+  kill -0 "$BAO_PID" 2>/dev/null || { echo "OpenBao exited during startup" >&2; exit 1; }
+  sleep 0.5
+done
+# OpenBao shows its keys only once, so they go straight to disk. A crash before they are written still loses them.
+if [ "$code" = 501 ]; then
+  (umask 077; NO_COLOR=1 bao operator init -key-shares=1 -key-threshold=1 >"$OPENBAO/init")
+fi
+unseal=$(sed -n 's/^Unseal Key 1: *//p' "$OPENBAO/init" || true)
+token=$(sed -n 's/^Initial Root Token: *//p' "$OPENBAO/init" || true)
+if [ -z "$unseal" ] || [ -z "$token" ]; then
+  echo "OpenBao is initialized but $OPENBAO/init lacks its unseal key or root token, so its data is lost." >&2
+  echo "Reset the local stack: docker compose -f deploy/local/compose.yml down -v" >&2
+  exit 1
+fi
+(umask 077; printf '%s\n' "$token" >"$OPENBAO/token")
+if [ "$code" != 200 ]; then
+  NO_COLOR=1 bao operator unseal "$unseal" >/dev/null
+fi
+export BAO_TOKEN=$token
+if ! NO_COLOR=1 bao secrets list | grep '^transit/' >/dev/null; then
+  NO_COLOR=1 bao secrets enable -path=transit transit >/dev/null
+fi
+NO_COLOR=1 bao read transit/keys/bedrock-kek >/dev/null 2>&1 \
+  || NO_COLOR=1 bao write -f transit/keys/bedrock-kek >/dev/null
+unset BAO_TOKEN
+
 for node in "${NODES[@]}"; do
   read -r name service listen admin <<<"$node"
   config "$name" "$service" "$listen" "$admin" >"$CONF/$name.toml"
@@ -156,7 +207,7 @@ for node in "${NODES[@]}"; do
     "bedrock-$service" > >(sed -u "s/^/[$name] /") 2>&1 &
 done
 
-running() { [ "$(jobs -pr | wc -l)" = ${#NODES[@]} ]; }
+running() { [ "$(jobs -pr | wc -l)" = $((${#NODES[@]} + 1)) ]; }
 
 # What an operator writes once, as protobuf records:
 # - the region's topology, which actors (KV, D1, queues, cron, volume) need: format 1, region eu, version 1, one DC
@@ -176,6 +227,13 @@ printf '\x08\x01\x12\x02eu\x18\x01\x22\x0d\x0a\x04arn1\x12\x05%s' "$CELL" >"$CON
 printf '\x0a\x05local\x12\x07d1:read\x12\x08d1:write\x12\x0bqueues:read\x12\x0cqueues:write\x12\x0eworkflows:read\x12\x0fworkflows:write\x12\x0dworkers:write' >"$CONF/api-key"
 seed quicksilver/infrastructure/topology/region/eu topology
 seed auth/keys/e6ccf1fd99077910012c438b93d9d75553aab4c4fc9f1e249995452adbb0a692 api-key
+until curl -fsS -m 10 -o /dev/null --cacert "$TLS/ca.crt" -X POST \
+  -H "authorization: Bearer $CONTROL_TOKEN" -H 'content-type: application/json' \
+  -d '{"kek_ref":"openbao://eu/transit/bedrock-kek"}' \
+  "https://127.0.0.1:7002/control/tenants/local/keys/eu" 2>/dev/null; do
+  running || break
+  sleep 1
+done
 if running; then echo ok >"$CONF/seeded"; fi
 
 status=0

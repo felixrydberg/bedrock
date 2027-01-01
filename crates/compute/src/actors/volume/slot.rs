@@ -61,6 +61,8 @@ pub enum Error {
     StaleVersion,
     /// No quorum, or no slot caught up with the commit point, answered.
     Unavailable(String),
+    /// A key version the actor needs cannot be read or unwrapped for now, so nothing was read or written.
+    NoKey(String),
     /// A slot's explicit failure: corruption (`DataLoss`), an unsupported read (`Unimplemented`) or a refused request.
     Rpc(Status),
     /// The actor or the topology cannot be placed.
@@ -82,6 +84,7 @@ impl std::fmt::Display for Error {
             Self::Fenced(why) => write!(f, "the writer stopped serving: {why}"),
             Self::StaleVersion => write!(f, "a slot holds a newer topology version"),
             Self::Unavailable(detail) => write!(f, "unavailable: {detail}"),
+            Self::NoKey(detail) => write!(f, "key unavailable: {detail}"),
             Self::Rpc(status) => write!(f, "slot failed: {status}"),
             Self::Placement(error) => write!(f, "placement: {error}"),
             Self::TooLarge(bytes) => {

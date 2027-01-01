@@ -7,6 +7,7 @@
 //! |---|---|
 //! | `deployment/{deployment_id}` | [`Deployment`] |
 //! | `worker/{worker_id}/active` | the active `deployment_id` |
+//! | `worker/{worker_id}/secrets/{version}` | [`WorkerSecretsBundle`] |
 //! | `host/{hostname}` | the `worker_id` a custom hostname serves (#98 / B-51) |
 //! | `worker/{worker_id}/cron` | the ID of the Worker's cron actor (S-13), `arming/{id}` before its first activation, `deleting/{id}` while the Worker is deleted |
 //!
@@ -136,6 +137,104 @@ pub struct Settings {
     /// The bundle's resource limits (S-26); unset fields take the defaults.
     #[prost(message, optional, tag = "6")]
     pub limits: Option<Limits>,
+    /// Version of the Worker's encrypted secret bundle at `worker/{worker_id}/secrets/{version}`; 0 means no secrets.
+    #[prost(uint64, tag = "7")]
+    pub secrets_version: u64,
+    /// Optional explicit allowlist of regions where this Worker may run; empty imposes no extra allowlist.
+    #[prost(string, repeated, tag = "8")]
+    pub allowed_regions: Vec<String>,
+}
+
+/// Plaintext Worker `env` secrets map, serialized only inside an AEAD envelope.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct SecretMap {
+    #[prost(btree_map = "string, string", tag = "1")]
+    pub entries: std::collections::BTreeMap<String, String>,
+}
+
+/// Encrypted Worker secrets bundle stored in `quicksilver/deployments` at `worker/{worker_id}/secrets/{version}`.
+///
+/// Never stores plaintext secret values or a plaintext DEK.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct WorkerSecretsBundle {
+    #[prost(string, tag = "1")]
+    pub tenant_id: String,
+    #[prost(string, tag = "2")]
+    pub worker_id: String,
+    #[prost(uint64, tag = "3")]
+    pub version: u64,
+    #[prost(bytes = "vec", tag = "4")]
+    pub ciphertext: Vec<u8>,
+    #[prost(btree_map = "string, bytes", tag = "5")]
+    pub wrapped_deks: std::collections::BTreeMap<String, Vec<u8>>,
+    #[prost(btree_map = "string, string", tag = "6")]
+    pub kek_refs: std::collections::BTreeMap<String, String>,
+    #[prost(string, tag = "7")]
+    pub home_region: String,
+    #[prost(bool, tag = "8")]
+    pub pinned: bool,
+    #[prost(uint64, tag = "9")]
+    pub created_at_ms: u64,
+}
+
+impl WorkerSecretsBundle {
+    /// Validates structural invariants of a stored [`WorkerSecretsBundle`].
+    pub fn validate(&self) -> Result<(), Status> {
+        if self.tenant_id.is_empty() {
+            return Err(Status::data_loss(
+                "secret bundle tenant_id must not be empty",
+            ));
+        }
+        if self.worker_id.is_empty() {
+            return Err(Status::data_loss(
+                "secret bundle worker_id must not be empty",
+            ));
+        }
+        if self.home_region.is_empty() {
+            return Err(Status::data_loss(
+                "secret bundle home_region must not be empty",
+            ));
+        }
+        if self.version == 0 {
+            return Err(Status::data_loss("secret bundle version must be >= 1"));
+        }
+        if self.ciphertext.is_empty() {
+            return Err(Status::data_loss(
+                "secret bundle ciphertext must not be empty",
+            ));
+        }
+        if self.wrapped_deks.is_empty() {
+            return Err(Status::data_loss(
+                "secret bundle wrapped_deks must not be empty",
+            ));
+        }
+        if self.wrapped_deks.len() != self.kek_refs.len() {
+            return Err(Status::data_loss(
+                "secret bundle wrapped_deks and kek_refs keys must match",
+            ));
+        }
+        for (region, wrapped) in &self.wrapped_deks {
+            if region.is_empty() {
+                return Err(Status::data_loss("secret bundle region must not be empty"));
+            }
+            if wrapped.is_empty() {
+                return Err(Status::data_loss(format!(
+                    "secret bundle wrapped_dek for region {region} must not be empty"
+                )));
+            }
+            let Some(kek_ref) = self.kek_refs.get(region) else {
+                return Err(Status::data_loss(format!(
+                    "secret bundle missing kek_ref for region {region}"
+                )));
+            };
+            if kek_ref.is_empty() {
+                return Err(Status::data_loss(format!(
+                    "secret bundle kek_ref for region {region} must not be empty"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A bundle's limits, 0 meaning the default.
@@ -309,6 +408,38 @@ impl Deployment {
                 "a Durable Object, D1, KV, queue or workflow binding needs the deployment's owner",
             ));
         }
+        if settings.secrets_version > 0 && self.owner.is_empty() {
+            return Err(Status::data_loss(
+                "Worker secrets need the deployment's owner",
+            ));
+        }
+        if !settings.crons.is_empty() && self.owner.is_empty() {
+            return Err(Status::data_loss(
+                "Cron Triggers need the deployment's owner",
+            ));
+        }
+        let mut regions = std::collections::BTreeSet::new();
+        for region in &settings.allowed_regions {
+            if region.is_empty() {
+                return Err(Status::data_loss(
+                    "allowed_regions must not contain an empty region",
+                ));
+            }
+            if !regions.insert(region) {
+                return Err(Status::data_loss(format!(
+                    "allowed region {region} is named twice"
+                )));
+            }
+        }
+        if !settings.crons.is_empty()
+            && !regions.is_empty()
+            && !regions.contains(&settings.cron_region)
+        {
+            return Err(Status::data_loss(format!(
+                "cron region {} is not in allowed_regions",
+                settings.cron_region
+            )));
+        }
         let targets = |b: &Binding| b.targets().count() + usize::from(b.assets);
         match settings.bindings.iter().find(|b| targets(b) > 1) {
             Some(b) => Err(Status::data_loss(format!(
@@ -395,10 +526,31 @@ pub fn active_key(worker_id: &str) -> Result<Vec<u8>, Error> {
     Ok(format!("worker/{worker_id}/active").into_bytes())
 }
 
+/// `worker/{worker_id}/secrets/{version}`.
+pub fn secrets_key(worker_id: &str, version: u64) -> Result<Vec<u8>, Error> {
+    id("worker", worker_id)?;
+    if version == 0 {
+        return Err(Error::Invalid("secret version must be >= 1".into()));
+    }
+    Ok(format!("worker/{worker_id}/secrets/{version}").into_bytes())
+}
+
+/// Prefix matching all versioned secret bundles for `worker_id`.
+pub fn secrets_prefix(worker_id: &str) -> Result<Vec<u8>, Error> {
+    id("worker", worker_id)?;
+    Ok(format!("worker/{worker_id}/secrets/").into_bytes())
+}
+
 /// `worker/{worker_id}/cron`.
 pub fn cron_key(worker_id: &str) -> Result<Vec<u8>, Error> {
     id("worker", worker_id)?;
     Ok(format!("worker/{worker_id}/cron").into_bytes())
+}
+
+/// `cron/{actor_id}`: stores the owning tenant ID for a Worker's cron actor.
+pub fn cron_owner_key(actor_id: &str) -> Result<Vec<u8>, Error> {
+    id("cron", actor_id)?;
+    Ok(format!("cron/{actor_id}").into_bytes())
 }
 
 /// Before the actor ID in `worker/{worker_id}/cron` while the Worker is being deleted.
@@ -496,7 +648,8 @@ pub async fn get(
         .map(|(record, _)| record))
 }
 
-/// [`get`] with the revision the record was read at.
+/// [`get`] with the revision it was read at, so callers can read related records (such as Worker secrets) at least
+/// as fresh as the deployment record.
 pub async fn get_at(
     client: &Client,
     deployment_id: &str,
@@ -704,22 +857,30 @@ impl Deployer {
             return Err(Error::Invalid("cron schedules need a Worker bundle".into()));
         }
         let cron_key = cron_key(&record.worker_id)?;
-        // The marker the finalize may write. A Worker without one gets a new actor, whose region is checked before
-        // anything is published; only its ID's length counts here.
-        let marker = if activate && !settings.crons.is_empty() {
+        // The marker the activation may write, and the arming + owner bulk when the Worker has no cron actor yet. A
+        // Worker without one gets a new actor, whose region is checked before anything is published; only its ID's
+        // length counts here.
+        let (marker, arming) = if activate && !settings.crons.is_empty() {
             let (_, mut found) = self.snapshot(std::slice::from_ref(&cron_key), 0).await?;
             match found.pop().flatten() {
-                Some(marker) => Some(marker),
-                None => Some(self.new_cron_actor(&settings.cron_region).await?.into()),
+                Some(marker) => (Some(marker), None),
+                None => {
+                    let id = self.new_cron_actor(&settings.cron_region).await?;
+                    let owner_key = cron_owner_key(&id)?;
+                    let arming =
+                        encoded_change_len(&cron_key, Some(format!("{ARMING}{id}").as_bytes()))
+                            + encoded_change_len(&owner_key, Some(record.owner.as_bytes()));
+                    (Some(id.into_bytes()), Some(arming))
+                }
             }
         } else {
-            None
+            (None, None)
         };
         let wait = wait.map(distinct).transpose()?;
         let record_key = deployment_key(deployment_id)?;
         let active_key = active_key(&record.worker_id)?;
-        // The finalize, at its largest `cdn_revision`, and the activation must each fit one bulk, or the claim would stay
-        // pending or never become active.
+        // The finalize, at its largest `cdn_revision`, the cron arming bulk, and the activation must each fit one bulk,
+        // or the claim would stay pending or never become active.
         let largest = Deployment {
             cdn_revision: u64::MAX,
             state: State::Deleted as i32,
@@ -732,6 +893,9 @@ impl Deployer {
                 activation += encoded_change_len(&cron_key, Some(marker));
             }
             largest = largest.max(activation);
+            if let Some(arming) = arming {
+                largest = largest.max(arming);
+            }
         }
         if largest > self.publisher.bulk_max_bytes {
             return Err(Error::Invalid(format!(
@@ -831,21 +995,44 @@ impl Deployer {
 
     /// [`Deployer::activate`]. The Worker is started, and then a cron actor armed, only once a plan confirmed at the
     /// namespace's head needs it, so a refused activation does neither. After each it plans again: the deployment may
-    /// have been deleted meanwhile, or `delete_worker` may have taken the actor, and then it arms another.
+    /// have been deleted meanwhile, or `delete_worker` may have taken the actor, and then it arms another. Secrets
+    /// replaced since the start, by `delete_worker` and a new publish of their version, fail it as unavailable.
     async fn commit_active(&self, worker_id: &str, deployment_id: &str) -> Result<u64, Error> {
-        let keys = [
+        let base_keys = [
             deployment_key(deployment_id)?,
             active_key(worker_id)?,
             cron_key(worker_id)?,
         ];
-        let mut started = false;
+        // The ciphertext of the secret bundle the Worker was started with, empty without one. A re-wrap keeps it.
+        let mut started: Option<Vec<u8>> = None;
         let mut armed: Option<String> = None;
+        let mut checked_cron_actor: Option<String> = None;
+        let mut checked_secrets_version: Option<u64> = None;
         let mut arms = 0;
+        let mut expansions = 0;
         loop {
-            let (mut unstarted, mut unarmed, mut actor) = (false, None, None);
+            let mut keys = base_keys.to_vec();
+            let cron_owner_idx = if let Some(id) = &checked_cron_actor {
+                let idx = keys.len();
+                keys.push(cron_owner_key(id)?);
+                Some((idx, id.clone()))
+            } else {
+                None
+            };
+            let secret_idx = checked_secrets_version
+                .map(|version| {
+                    let idx = keys.len();
+                    keys.push(secrets_key(worker_id, version)?);
+                    Ok::<_, Error>((idx, version))
+                })
+                .transpose()?;
+
+            let (mut unstarted, mut unarmed, mut actor) = (None, None, None);
+            let mut expand_to: Option<(Option<String>, Option<u64>)> = None;
             let revision = self
                 .transact(&keys, |found| {
-                    (unstarted, unarmed, actor) = (false, None, None);
+                    (unstarted, unarmed, actor, expand_to) = (None, None, None, None);
+                    let mut secrets = Vec::new();
                     let record = match decode(found[0].clone()).map_err(unavailable)? {
                         Some(record) if record.worker_id != worker_id => {
                             return Err(Error::Invalid(format!(
@@ -866,35 +1053,151 @@ impl Deployer {
                             e.message()
                         ))
                     })?;
+                    let owner = record.owner.clone();
+                    if settings.secrets_version > 0 {
+                        match &secret_idx {
+                            Some((idx, version)) if *version == settings.secrets_version => {
+                                let Some(raw) = found[*idx].as_deref() else {
+                                    return Err(Error::Invalid(format!(
+                                        "deployment {deployment_id}: secret bundle version {version} is missing for Worker {worker_id}"
+                                    )));
+                                };
+                                let bundle = WorkerSecretsBundle::decode(raw).map_err(|err| {
+                                    Error::Invalid(format!(
+                                        "deployment {deployment_id}: invalid secret bundle version {version}: {err}"
+                                    ))
+                                })?;
+                                bundle.validate().map_err(|status| {
+                                    Error::Invalid(format!(
+                                        "deployment {deployment_id}: invalid secret bundle version {version}: {}",
+                                        status.message()
+                                    ))
+                                })?;
+                                if bundle.tenant_id != owner
+                                    || bundle.worker_id != worker_id
+                                    || bundle.version != *version
+                                {
+                                    return Err(Error::Invalid(format!(
+                                        "deployment {deployment_id}: secret bundle identity mismatch for Worker {worker_id} version {version}"
+                                    )));
+                                }
+                                if !bundle.pinned
+                                    && !bundle.wrapped_deks.contains_key(&bundle.home_region)
+                                {
+                                    return Err(Error::Invalid(format!(
+                                        "deployment {deployment_id}: unpinned secret bundle version {version} is missing home_region {}",
+                                        bundle.home_region
+                                    )));
+                                }
+                                if bundle.pinned {
+                                    for region in &settings.allowed_regions {
+                                        if !bundle.wrapped_deks.contains_key(region) {
+                                            return Err(Error::Invalid(format!(
+                                                "deployment {deployment_id}: pinned secret bundle version {version} is missing allowed region {region}"
+                                            )));
+                                        }
+                                    }
+                                    if !settings.crons.is_empty()
+                                        && !bundle.wrapped_deks.contains_key(&settings.cron_region)
+                                    {
+                                        return Err(Error::Invalid(format!(
+                                            "deployment {deployment_id}: pinned secret bundle version {version} is missing cron region {}",
+                                            settings.cron_region
+                                        )));
+                                    }
+                                }
+                                secrets = bundle.ciphertext;
+                            }
+                            _ => {
+                                expand_to = Some((
+                                    checked_cron_actor.clone(),
+                                    Some(settings.secrets_version),
+                                ));
+                                return Ok(Vec::new());
+                            }
+                        }
+                    }
                     let cron = cron_actor(found[2].as_deref(), &settings, armed.as_deref())?;
-                    if !started && record.bundle().is_some() {
-                        unstarted = true;
-                        return Ok(Vec::new());
+                    match &started {
+                        None if record.bundle().is_some() => {
+                            unstarted = Some(secrets);
+                            return Ok(Vec::new());
+                        }
+                        Some(tested) if *tested != secrets => {
+                            return Err(Error::Unavailable(format!(
+                                "the secrets of Worker {worker_id} were replaced while deployment {deployment_id} started"
+                            )));
+                        }
+                        _ => {}
                     }
                     let mut changes = Vec::new();
                     match cron {
                         CronActor::Unneeded => {}
                         CronActor::Unarmed(recorded) => {
-                            unarmed = Some((recorded, settings.cron_region));
+                            if let Some(id) = &recorded {
+                                match &cron_owner_idx {
+                                    Some((idx, expected_id)) if expected_id == id => {
+                                        if found[*idx].as_deref() != Some(owner.as_bytes()) {
+                                            return Err(Error::Invalid(format!(
+                                                "the Worker's cron actor {id} belongs to another owner"
+                                            )));
+                                        }
+                                    }
+                                    _ => {
+                                        expand_to =
+                                            Some((Some(id.clone()), checked_secrets_version));
+                                        return Ok(Vec::new());
+                                    }
+                                }
+                            }
+                            unarmed = Some((recorded, settings.cron_region, owner));
                             return Ok(Vec::new());
                         }
                         CronActor::Armed { id, arming } => {
+                            let allow_ownerless_unscheduled =
+                                settings.crons.is_empty() && owner.is_empty();
+                            if !allow_ownerless_unscheduled {
+                                match &cron_owner_idx {
+                                    Some((idx, expected_id)) if expected_id == &id => {
+                                        if found[*idx].as_deref() != Some(owner.as_bytes()) {
+                                            return Err(Error::Invalid(format!(
+                                                "the Worker's cron actor {id} belongs to another owner"
+                                            )));
+                                        }
+                                    }
+                                    _ => {
+                                        expand_to = Some((Some(id), checked_secrets_version));
+                                        return Ok(Vec::new());
+                                    }
+                                }
+                            }
                             if arming {
-                                changes.push((keys[2].clone(), Some(id.clone().into_bytes())));
+                                changes.push((base_keys[2].clone(), Some(id.clone().into_bytes())));
                             }
                             actor = Some(id);
                         }
                     }
-                    changes.push((keys[1].clone(), Some(deployment_id.into())));
+                    changes.push((base_keys[1].clone(), Some(deployment_id.into())));
                     Ok(changes)
                 })
                 .await?;
-            if unstarted {
-                self.start(worker_id, deployment_id, revision).await?;
-                started = true;
+            if let Some((next_cron, next_secret)) = expand_to {
+                if expansions >= PLANS {
+                    return Err(Error::Unavailable(format!(
+                        "deployment prerequisites changed during activation {PLANS} times in a row"
+                    )));
+                }
+                checked_cron_actor = next_cron;
+                checked_secrets_version = next_secret;
+                expansions += 1;
                 continue;
             }
-            let Some((recorded, region)) = unarmed else {
+            if let Some(secrets) = unstarted {
+                self.start(worker_id, deployment_id, revision).await?;
+                started = Some(secrets);
+                continue;
+            }
+            let Some((recorded, region, owner)) = unarmed else {
                 if let Some(id) = actor {
                     self.reread_crons(&id, worker_id, revision).await;
                 }
@@ -907,7 +1210,7 @@ impl Deployer {
             }
             arms += 1;
             armed = self
-                .arm_cron_actor(worker_id, &region, recorded, revision)
+                .arm_cron_actor(worker_id, &region, &owner, recorded, revision)
                 .await?;
         }
     }
@@ -970,13 +1273,15 @@ impl Deployer {
         )))
     }
 
-    /// Removes `worker_id`'s active deployment and destroys its cron actor. Its deployments stay until deleted, and it
-    /// may be activated again, with a new cron actor. A rerun finishes what an earlier one started.
+    /// Removes `worker_id`'s active deployment, destroys its cron actor, and deletes its secret bundles.
+    /// Its deployments stay until deleted, and it may be activated again, with a new cron actor. A rerun finishes what
+    /// an earlier one started.
     pub async fn delete_worker(&self, worker_id: &str) -> Result<u64, Error> {
         let active_key = active_key(worker_id)?;
         let cron_key = cron_key(worker_id)?;
+        let secrets_prefix = secrets_prefix(worker_id)?;
         let mut actor = None;
-        let revision = self
+        let mut revision = self
             .transact(&[active_key.clone(), cron_key.clone()], |found| {
                 let mut changes = Vec::new();
                 if found[0].is_some() {
@@ -997,24 +1302,88 @@ impl Deployer {
                 Ok(changes)
             })
             .await?;
-        let Some(id) = actor else {
-            return Ok(revision);
-        };
-        let request = cron::Request {
-            worker: worker_id.into(),
-            revision,
-            delete: true,
-        };
-        self.send(&id, request).await?;
-        let deleting = format!("{DELETING}{id}").into_bytes();
-        self.transact(std::slice::from_ref(&cron_key), |found| {
-            Ok(if found[0].as_ref() == Some(&deleting) {
-                vec![(cron_key.clone(), None)]
-            } else {
-                Vec::new()
+        if let Some(id) = actor {
+            let request = cron::Request {
+                worker: worker_id.into(),
+                revision,
+                delete: true,
+            };
+            self.send(&id, request).await?;
+            let deleting = format!("{DELETING}{id}").into_bytes();
+            let owner_key = cron_owner_key(&id)?;
+            revision = self
+                .transact(std::slice::from_ref(&cron_key), |found| {
+                    Ok(if found[0].as_ref() == Some(&deleting) {
+                        vec![(cron_key.clone(), None), (owner_key.clone(), None)]
+                    } else {
+                        Vec::new()
+                    })
+                })
+                .await?;
+        }
+        let mut secret_keys = Vec::new();
+        let mut start_after = Vec::new();
+        loop {
+            // Retried, as `revision` was committed just now: its owners may still be behind it.
+            let page = retry(|| async {
+                self.client
+                    .list(
+                        QUICKSILVER,
+                        QUICKSILVER,
+                        NAMESPACE,
+                        &secrets_prefix,
+                        &start_after,
+                        0,
+                        revision,
+                    )
+                    .await
+                    .map_err(unavailable)
             })
-        })
-        .await
+            .await?;
+            if let Some((last, _)) = page.entries.last() {
+                start_after = last.clone();
+            }
+            for (key, _) in page.entries {
+                secret_keys.push(key);
+            }
+            if !page.more {
+                break;
+            }
+        }
+        let mut batches: Vec<Vec<Vec<u8>>> = Vec::new();
+        let mut bytes = 0usize;
+        for key in secret_keys {
+            let size = encoded_change_len(&key, None);
+            if size > self.publisher.bulk_max_bytes {
+                return Err(Error::Invalid(format!(
+                    "a secret tombstone of {size} bytes exceeds the {}-byte bulk cap",
+                    self.publisher.bulk_max_bytes
+                )));
+            }
+            match batches.last_mut() {
+                Some(batch) if bytes + size <= self.publisher.bulk_max_bytes => {
+                    batch.push(key);
+                }
+                _ => {
+                    batches.push(vec![key]);
+                    bytes = 0;
+                }
+            }
+            bytes += size;
+        }
+        for batch in batches {
+            revision = self
+                .transact(&batch, |found| {
+                    Ok(batch
+                        .iter()
+                        .zip(found)
+                        .filter(|(_, value)| value.is_some())
+                        .map(|(key, _)| (key.clone(), None))
+                        .collect())
+                })
+                .await?;
+        }
+        Ok(revision)
     }
 
     /// A new cron actor's ID in `region`.
@@ -1034,14 +1403,28 @@ impl Deployer {
         &self,
         worker: &str,
         region: &str,
+        owner: &str,
         recorded: Option<String>,
         revision: u64,
     ) -> Result<Option<String>, Error> {
         let (id, revision) = match recorded {
-            Some(id) => (id, revision),
+            Some(id) => {
+                let owner_key = cron_owner_key(&id)?;
+                self.transact(std::slice::from_ref(&owner_key), |found| {
+                    if found[0].as_deref() != Some(owner.as_bytes()) {
+                        return Err(Error::Invalid(format!(
+                            "the Worker's cron actor {id} belongs to another owner"
+                        )));
+                    }
+                    Ok(Vec::new())
+                })
+                .await?;
+                (id, revision)
+            }
             None => {
                 let id = self.new_cron_actor(region).await?;
                 let key = cron_key(worker)?;
+                let owner_key = cron_owner_key(&id)?;
                 let arming = format!("{ARMING}{id}").into_bytes();
                 let mut taken = false;
                 let revision = self
@@ -1050,7 +1433,10 @@ impl Deployer {
                         taken = found[0].as_ref().is_some_and(|m| *m != arming);
                         Ok(match &found[0] {
                             Some(_) => Vec::new(),
-                            None => vec![(key.clone(), Some(arming.clone()))],
+                            None => vec![
+                                (key.clone(), Some(arming.clone())),
+                                (owner_key.clone(), Some(owner.as_bytes().to_vec())),
+                            ],
                         })
                     })
                     .await?;

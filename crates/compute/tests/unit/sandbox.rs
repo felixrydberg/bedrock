@@ -8,6 +8,23 @@ use rusqlite::Connection;
 use super::test::TestSandbox;
 use super::*;
 
+fn test_secret_resolver() -> Arc<WorkerSecretResolver> {
+    let admin = Admin::new();
+    let client = Arc::new(Client::new(
+        &admin,
+        Arc::new(bedrock_lib::transport::Peers::new(&admin)),
+        Vec::new(),
+        String::new(),
+    ));
+    let provider = Arc::new(bedrock_lib::crypto::sim::SimKeyProvider::new("sim").with_region("eu"));
+    let providers =
+        Arc::new(bedrock_lib::crypto::RegionKeyProviders::new().with_region("eu", provider));
+    let cache = Arc::new(bedrock_lib::crypto::cache::DekCache::new(
+        bedrock_lib::crypto::cache::DekCacheConfig::default(),
+    ));
+    Arc::new(WorkerSecretResolver::new(client, cache, providers, "eu"))
+}
+
 fn with_tx<R>(f: impl FnOnce(&Transaction<'_>) -> R) -> R {
     let mut connection = Connection::open_in_memory().unwrap();
     storage::restrict(&mut connection).unwrap();
@@ -207,7 +224,7 @@ impl Services for Slow {
     async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
         Ok(("d".into(), 0))
     }
-    async fn deployment(&self, _: &str, id: &str, _: u64) -> Result<Deployment, Error> {
+    async fn deployment(&self, _: &str, id: &str, _: u64) -> Result<(Deployment, u64), Error> {
         let settings = Settings {
             bindings: vec![Binding {
                 name: "OBJ".into(),
@@ -223,7 +240,7 @@ impl Services for Slow {
             owner: "tenant".into(),
             ..Default::default()
         };
-        Ok(record)
+        Ok((record, 0))
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         Ok(Bytes::from_static(b"fire"))
@@ -276,7 +293,7 @@ async fn replies_wait_for_every_op_of_their_call_and_later_ops_are_refused() {
         }),
     );
     let sandbox = Arc::new(sandbox);
-    let executor = SandboxExecutor::new(sandbox.clone(), Arc::new(slow));
+    let executor = SandboxExecutor::new(sandbox.clone(), Arc::new(slow), test_secret_resolver());
     for _ in 0..2 {
         finished.store(false, Ordering::SeqCst);
         let spec = ExecutionSpec::Worker {
@@ -312,7 +329,11 @@ async fn replies_wait_for_every_op_of_their_call_and_later_ops_are_refused() {
 #[tokio::test]
 async fn another_owners_worker_is_never_launched() {
     let sandbox = Arc::new(TestSandbox::default());
-    let executor = SandboxExecutor::new(sandbox.clone(), Arc::new(Slow::default()));
+    let executor = SandboxExecutor::new(
+        sandbox.clone(),
+        Arc::new(Slow::default()),
+        test_secret_resolver(),
+    );
     let spec = ExecutionSpec::Worker {
         worker: "w".into(),
         deployment: String::new(),
@@ -339,12 +360,21 @@ impl Services for Checked {
     async fn active(&self, worker: &str, at: u64) -> Result<(String, u64), Error> {
         self.0.active(worker, at).await
     }
-    async fn deployment(&self, worker: &str, id: &str, at: u64) -> Result<Deployment, Error> {
+    async fn deployment(
+        &self,
+        worker: &str,
+        id: &str,
+        at: u64,
+    ) -> Result<(Deployment, u64), Error> {
         self.1.store(id == "spins", Ordering::SeqCst);
-        Ok(Deployment {
-            bundle: Hash::of(id.as_bytes()).0.to_vec(),
-            ..self.0.deployment(worker, id, at).await?
-        })
+        let (record, rev) = self.0.deployment(worker, id, at).await?;
+        Ok((
+            Deployment {
+                bundle: Hash::of(id.as_bytes()).0.to_vec(),
+                ..record
+            },
+            rev,
+        ))
     }
     async fn bundle(&self, hash: &Hash) -> Result<Bytes, Error> {
         match *hash {
@@ -378,7 +408,8 @@ async fn a_checked_deployment_is_started_without_a_call_or_the_active_one_starti
     );
     let services = Checked(Slow::default(), sandbox.over_limit.clone());
     let sandbox = Arc::new(sandbox);
-    let executor = SandboxExecutor::new(sandbox.clone(), Arc::new(services));
+    let executor =
+        SandboxExecutor::new(sandbox.clone(), Arc::new(services), test_secret_resolver());
     let launches = || sandbox.launches.load(Ordering::SeqCst);
     request(&executor).await;
     assert_eq!((launches(), calls.load(Ordering::SeqCst)), (1, 1));
@@ -413,7 +444,7 @@ async fn a_checked_deployment_is_started_without_a_call_or_the_active_one_starti
 async fn a_start_admits_gateway_and_compute_callers_of_its_cell() {
     use pb::workers_server::Workers as _;
     let sandbox = Arc::new(TestSandbox::default());
-    let executor = SandboxExecutor::new(sandbox, Arc::new(Slow::default()));
+    let executor = SandboxExecutor::new(sandbox, Arc::new(Slow::default()), test_secret_resolver());
     let workers = Workers::new(Arc::new(executor), "eu-1a".into());
     fn from<T>(service: &str, cell: &str, message: T) -> Request<T> {
         let mut request = Request::new(message);
@@ -453,7 +484,11 @@ async fn previews_have_a_bounded_number_of_loads_beside_the_active_deployments()
         Arc::new(|_, _, _| async { Ok(pb::HttpResponse::default()) }.boxed()),
     );
     let sandbox = Arc::new(sandbox);
-    let executor = SandboxExecutor::new(sandbox.clone(), Arc::new(Slow::default()));
+    let executor = SandboxExecutor::new(
+        sandbox.clone(),
+        Arc::new(Slow::default()),
+        test_secret_resolver(),
+    );
     let start = async |deployment: &str, preview: bool, launches: usize| {
         let spec = ExecutionSpec::Worker {
             worker: "w".into(),
@@ -525,6 +560,7 @@ async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
                 .deployment("w", "", 0)
                 .await
                 .unwrap()
+                .0
                 .settings()
                 .unwrap(),
         ),
@@ -552,7 +588,11 @@ async fn a_dead_process_fails_its_call_as_lost_and_is_launched_again() {
         Arc::new(|_, _, _| async { Err(Error::Handler("connection reset".into())) }.boxed()),
     );
     let sandbox = Arc::new(sandbox);
-    let executor = SandboxExecutor::new(sandbox.clone(), Arc::new(Slow::default()));
+    let executor = SandboxExecutor::new(
+        sandbox.clone(),
+        Arc::new(Slow::default()),
+        test_secret_resolver(),
+    );
     let spec = || ExecutionSpec::Worker {
         worker: "w".into(),
         deployment: String::new(),
@@ -594,13 +634,13 @@ impl Services for Assets {
     async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
         Ok(("d".into(), 0))
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(Deployment, u64), Error> {
         let record = Deployment {
             bundle: Hash::of(b"keep").0.to_vec(),
             settings: assets_settings().encode_to_vec(),
             ..Default::default()
         };
-        Ok(record)
+        Ok((record, 0))
     }
     async fn path_row(&self, id: &str, path: &str, _: u64) -> Result<Option<PathRow>, Error> {
         assert_eq!(id, "d");
@@ -719,6 +759,7 @@ async fn a_call_ends_its_asset_bodies() {
             code: Bytes::from_static(b"keep"),
             settings: Settings::default(),
             compiled: None,
+            secrets: ResolvedSecrets::default(),
         }))
         .await
         .unwrap();
@@ -801,7 +842,11 @@ async fn a_workers_concurrent_calls_share_its_asset_budget() {
             })
         }),
     );
-    let executor = SandboxExecutor::new(Arc::new(sandbox), Arc::new(Assets::default()));
+    let executor = SandboxExecutor::new(
+        Arc::new(sandbox),
+        Arc::new(Assets::default()),
+        test_secret_resolver(),
+    );
     let call = async |worker: &str, preview: bool| {
         let spec = ExecutionSpec::Worker {
             worker: worker.into(),
@@ -860,7 +905,7 @@ impl Services for Namespaces {
     async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(Deployment, u64), Error> {
         unreachable!()
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
@@ -954,7 +999,7 @@ impl Services for Databases {
     async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(Deployment, u64), Error> {
         unreachable!()
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
@@ -1096,7 +1141,7 @@ impl Services for Cache {
     async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
         Ok(("d".into(), 0))
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(Deployment, u64), Error> {
         let settings = Settings {
             compatibility_date: self.date.lock().unwrap().clone(),
             ..Default::default()
@@ -1106,7 +1151,7 @@ impl Services for Cache {
             settings: settings.encode_to_vec(),
             ..Default::default()
         };
-        Ok(record)
+        Ok((record, 0))
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         Ok(Bytes::from_static(CODE))
@@ -1170,7 +1215,7 @@ fn host(
     );
     with(&mut sandbox);
     let sandbox = Arc::new(sandbox);
-    let executor = SandboxExecutor::new(sandbox.clone(), cache.clone());
+    let executor = SandboxExecutor::new(sandbox.clone(), cache.clone(), test_secret_resolver());
     (sandbox, executor)
 }
 
@@ -1306,6 +1351,7 @@ async fn a_hung_compile_holds_no_request() {
         code: Bytes::from_static(CODE),
         settings: Settings::default(),
         compiled: None,
+        secrets: ResolvedSecrets::default(),
     });
     for _ in 0..COMPILES {
         executor.compile(Hash::of(CODE), source.clone());
@@ -1452,7 +1498,7 @@ async fn customer_sql_has_a_deadline_and_a_result_budget() {
 #[tokio::test]
 async fn an_event_out_of_time_never_starts_and_a_short_one_calls_out() {
     let services = Arc::new(Slow::default());
-    let record = services.deployment("", "", 0).await.unwrap();
+    let (record, _) = services.deployment("", "", 0).await.unwrap();
     let settings = Settings {
         limits: Some(deploy::Limits {
             wall_ms: 900,
@@ -1486,6 +1532,7 @@ async fn an_event_out_of_time_never_starts_and_a_short_one_calls_out() {
             code: Bytes::from_static(b"call"),
             settings: settings.clone(),
             compiled: None,
+            secrets: Default::default(),
         }))
         .await
         .unwrap();

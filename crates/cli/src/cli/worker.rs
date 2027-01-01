@@ -543,6 +543,7 @@ pub(super) fn startable(script: &[u8]) -> std::result::Result<(), String> {
 pub(super) fn check(
     upload: &Upload,
     settings: &Settings,
+    owner: &str,
     today: &str,
 ) -> std::result::Result<(), String> {
     let mut names = BTreeSet::new();
@@ -567,6 +568,7 @@ pub(super) fn check(
         return Err(format!("the compatibility date {date} is in the future"));
     }
     let record = deploy::Deployment {
+        owner: owner.into(),
         settings: settings.encode_to_vec(),
         ..Default::default()
     };
@@ -630,10 +632,11 @@ pub async fn deploy(cluster: &Cluster, mut upload: Upload, tenant: String) -> Re
         },
         crons: std::mem::take(&mut upload.cron),
         limits: wrangler.as_ref().and_then(|extra| extra.limits),
+        ..Default::default()
     };
     let now = i64::try_from(bedrock_lib::wall_ms())?;
     let today = chrono::DateTime::from_timestamp_millis(now).ok_or("the clock is wrong")?;
-    check(&upload, &settings, &today.date_naive().to_string())?;
+    check(&upload, &settings, &tenant, &today.date_naive().to_string())?;
 
     let created = match &wrangler {
         Some(extra) => create(cluster, &upload, &extra.consumers, &tenant).await?,

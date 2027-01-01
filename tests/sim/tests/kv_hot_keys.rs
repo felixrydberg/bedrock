@@ -130,7 +130,10 @@ impl bedrock_compute::actors::host::Placement for Fixed {
     }
 }
 
-fn compute(ip: &'static str) -> NodeHandle {
+fn compute(
+    ip: &'static str,
+    providers: Arc<bedrock_lib::crypto::RegionKeyProviders>,
+) -> NodeHandle {
     use bedrock_compute::actors::host::ActorHost;
     use bedrock_compute::actors::serve::Actors;
     use bedrock_compute::actors::volume::Host;
@@ -143,6 +146,7 @@ fn compute(ip: &'static str) -> NodeHandle {
         .ip(ip.parse().unwrap())
         .init(move || {
             let name = name.clone();
+            let providers = providers.clone();
             async move {
                 let admin = Admin::new();
                 let peers = Arc::new(Peers::new(&admin));
@@ -155,6 +159,23 @@ fn compute(ip: &'static str) -> NodeHandle {
                     peers.clone(),
                     addresses(&RELAYS),
                     String::new(),
+                ));
+                let dek_cache = Arc::new(bedrock_lib::crypto::cache::DekCache::new(
+                    bedrock_lib::crypto::cache::DekCacheConfig::default(),
+                ));
+                let key_resolver =
+                    Arc::new(bedrock_lib::crypto::directory::TenantKeyResolver::new(
+                        client.clone(),
+                        dek_cache,
+                        providers,
+                    ));
+                let actor_crypto = Arc::new(bedrock_compute::actors::crypto::ActorCrypto::new(
+                    key_resolver,
+                    Arc::new(
+                        bedrock_compute::actors::crypto::QuicksilverTenantResolver::new(
+                            client.clone(),
+                        ),
+                    ),
                 ));
                 let directory = Arc::new(kv::DirectoryView::new(client));
                 let fallback = Arc::new(RustExecutor::new([]));
@@ -169,6 +190,7 @@ fn compute(ip: &'static str) -> NodeHandle {
                             .with_fallback(fallback.clone()),
                     ),
                     fallback,
+                    actor_crypto,
                 );
                 let member = rpb::Member {
                     node_id: name,
@@ -575,8 +597,9 @@ async fn scenario() -> Vec<String> {
             write_token: None,
         })
     });
+    let (sim_provider, providers) = harness::sim_providers("eu");
     for ip in COMPUTES {
-        compute(ip);
+        compute(ip, providers.clone());
     }
     for ip in CACHES {
         let name = format!("kv-{ip}");
@@ -606,10 +629,19 @@ async fn scenario() -> Vec<String> {
         .ip("10.0.19.90".parse().unwrap())
         .build()
         .spawn(async move {
+            let keys: Vec<String> = zipf(READS).iter().map(|key| format!("key-{key}")).collect();
             let directory = Arc::new(kv::DirectoryView::new(Arc::new(client())));
             until("topology bootstrap", || async {
                 put(&topology_key("eu"), topology.encode_to_vec()).await
             })
+            .await;
+            harness::provision_tenant_key_http(
+                &format!("{API}:7002"),
+                TOKEN,
+                "tenant",
+                "eu",
+                &sim_provider,
+            )
             .await;
             until("namespace bootstrap", || async {
                 put(
@@ -641,7 +673,6 @@ async fn scenario() -> Vec<String> {
             })
             .await;
 
-            let keys: Vec<String> = zipf(READS).iter().map(|key| format!("key-{key}")).collect();
             let warmed = warm(&directory.client).await;
             // Both phases replay one arrival stream: with their own, one queue burst decided the p99 comparison.
             let gaps = arrivals(READS, ARRIVAL);

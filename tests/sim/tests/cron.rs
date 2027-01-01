@@ -146,7 +146,7 @@ impl Services for Platform {
             .ok_or_else(|| Error::Unsupported("no active deployment".into()))
     }
 
-    async fn deployment(&self, _: &str, id: &str, at: u64) -> Result<Deployment, Error> {
+    async fn deployment(&self, _: &str, id: &str, at: u64) -> Result<(Deployment, u64), Error> {
         let failed = |status: tonic::Status| Error::Handler(status.to_string());
         let overtaken = std::mem::take(&mut self.1.lock().unwrap().overtaken);
         if overtaken {
@@ -154,7 +154,7 @@ impl Services for Platform {
             sleep(Duration::from_secs(1)).await;
         }
         self.1.lock().unwrap().started.push(id.to_owned());
-        deploy::get(&self.0, id, at)
+        deploy::get_at(&self.0, id, at)
             .await
             .map_err(failed)?
             .ok_or_else(|| Error::Unsupported("no live deployment".into()))
@@ -206,10 +206,18 @@ fn workers(log: Arc<Mutex<Log>>) -> Arc<SandboxExecutor> {
             .boxed()
         }),
     );
-    Arc::new(SandboxExecutor::new(Arc::new(sandbox), Arc::new(platform)))
+    Arc::new(SandboxExecutor::new(
+        Arc::new(sandbox),
+        Arc::new(platform),
+        harness::test_secret_resolver("eu"),
+    ))
 }
 
-fn compute(ip: &'static str, log: Arc<Mutex<Log>>) -> NodeHandle {
+fn compute(
+    ip: &'static str,
+    log: Arc<Mutex<Log>>,
+    providers: Arc<bedrock_lib::crypto::RegionKeyProviders>,
+) -> NodeHandle {
     let name = format!("compute-{}", ip.rsplit('.').next().unwrap());
     harness::spawn(&name.clone(), ip, move || {
         bedrock_compute::run_with_workers(
@@ -220,6 +228,8 @@ fn compute(ip: &'static str, log: Arc<Mutex<Log>>) -> NodeHandle {
                 sibling_relays: BTreeMap::new(),
                 workerd: None,
                 compiled: None,
+                crypto: bedrock_lib::crypto::CryptoConfig::from_providers(providers.clone()),
+                tenant_resolver: None,
             },
             workers(log.clone()),
         )
@@ -333,6 +343,7 @@ fn deployment(crons: &[&str]) -> Deployment {
         assets: Hash::of(b"").0.to_vec(),
         settings: settings.encode_to_vec(),
         state: State::Live as i32,
+        owner: "tenant".into(),
         ..Default::default()
     }
 }
@@ -518,11 +529,12 @@ async fn scenario() -> Vec<String> {
             sockets: Default::default(),
         })
     });
+    let (sim_provider, providers) = harness::sim_providers("eu");
     let log = Arc::new(Mutex::new(Log::default()));
     let hosts: BTreeMap<String, NodeHandle> = COMPUTES
         .into_iter()
         .map(|ip| {
-            let node = compute(ip, log.clone());
+            let node = compute(ip, log.clone(), providers.clone());
             (format!("compute-{}", ip.rsplit('.').next().unwrap()), node)
         })
         .collect();
@@ -549,6 +561,14 @@ async fn scenario() -> Vec<String> {
                 "infrastructure",
                 &topology_key("eu"),
                 topology.encode_to_vec(),
+            )
+            .await;
+            harness::provision_tenant_key_http(
+                &format!("{API}:7002"),
+                TOKEN,
+                "tenant",
+                "eu",
+                &sim_provider,
             )
             .await;
             record("minutely", &["* * * * *"]).await;
@@ -707,6 +727,13 @@ async fn scenario() -> Vec<String> {
             let key = deploy::cron_key(WORKER).unwrap();
             let arming = format!("{}{orphaned}", deploy::ARMING).into_bytes();
             put_as("arming", deploy::NAMESPACE, &key, arming).await;
+            put_as(
+                "owner",
+                deploy::NAMESPACE,
+                &deploy::cron_owner_key(&orphaned).unwrap(),
+                b"tenant".to_vec(),
+            )
+            .await;
             let arm = cron::Request {
                 worker: WORKER.into(),
                 ..Default::default()

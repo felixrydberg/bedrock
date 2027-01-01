@@ -7,19 +7,22 @@ COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     CARGO_BUILD_JOBS=4 cargo build --release --locked \
-      --bin bedrock-api --bin bedrock-relay --bin bedrock-quicksilver --bin bedrock-kv \
-      --bin bedrock-cdn --bin bedrock-volume --bin bedrock-gateway --bin bedrock-compute \
-      --bin bedrock-cli \
+      -p bedrock-api -p bedrock-relay -p bedrock-quicksilver -p bedrock-kv \
+      -p bedrock-cdn -p bedrock-volume -p bedrock-gateway -p bedrock-compute \
+      -p bedrock-cli \
     && mkdir /out && find target/release -maxdepth 1 -name 'bedrock-*' -type f -executable -exec cp {} /out/ \;
 
 # The version CI tests against (.github/workflows/ci.yml).
 FROM node:22-bookworm-slim AS workerd
 RUN npm install --global workerd@1.20261210.1
 
+FROM ghcr.io/openbao/openbao:2.2 AS openbao
+
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl openssl && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/ /usr/local/bin/
 COPY --from=workerd /usr/local/lib/node_modules/workerd/node_modules/@cloudflare/workerd-linux-64/bin/workerd /usr/local/bin/workerd
+COPY --from=openbao /bin/bao /usr/local/bin/bao
 COPY deploy/local/start.sh /usr/local/bin/bedrock-local
 COPY deploy/local/smoke.sh /usr/local/bin/bedrock-smoke
 # A Windows checkout may have CRLF line endings.

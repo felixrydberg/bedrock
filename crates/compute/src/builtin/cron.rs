@@ -24,7 +24,9 @@ use bedrock_lib::volume as pb;
 use bedrock_lib::{cron, deploy};
 use futures_util::future::join_all;
 use prost::Message;
+use zeroize::Zeroizing;
 
+use crate::actors::crypto::crypto_error_to_volume;
 use crate::actors::storage::Storage;
 use crate::runtime::{self, Error, ExecutionSpec, Executor, Instance};
 
@@ -110,7 +112,22 @@ impl Cron {
         let value = self.storage.get(vec![STATE.to_vec()]).await?.pop();
         match value.and_then(|v| v.value) {
             Some(bytes) => {
-                State::decode(bytes.as_slice()).map_err(|e| Error::Handler(e.to_string()))
+                let plain = self
+                    .storage
+                    .actor_keys()
+                    .decrypt_meta(STATE, &bytes)
+                    .await
+                    .map_err(|err| {
+                        if matches!(
+                            err,
+                            bedrock_lib::crypto::CryptoError::Revoked { .. }
+                                | bedrock_lib::crypto::CryptoError::RegionDenied { .. }
+                        ) {
+                            self.storage.evict_crypto_state();
+                        }
+                        Error::from(crypto_error_to_volume(err))
+                    })?;
+                State::decode(plain.as_slice()).map_err(|e| Error::Handler(e.to_string()))
             }
             None => Ok(State::default()),
         }
@@ -135,9 +152,25 @@ impl Cron {
     async fn save(&self, state: &State) -> Result<(), Error> {
         let recheck = bedrock_lib::wall_ms() + cron::RECHECK.as_millis() as u64;
         let at = state.next()?.map_or(recheck, |(_, due)| due.min(recheck));
+        let plain = Zeroizing::new(state.encode_to_vec());
+        let encrypted = self
+            .storage
+            .actor_keys()
+            .encrypt_meta(STATE, &plain)
+            .await
+            .map_err(|err| {
+                if matches!(
+                    err,
+                    bedrock_lib::crypto::CryptoError::Revoked { .. }
+                        | bedrock_lib::crypto::CryptoError::RegionDenied { .. }
+                ) {
+                    self.storage.evict_crypto_state();
+                }
+                Error::from(crypto_error_to_volume(err))
+            })?;
         let change = pb::Change {
             key: STATE.to_vec(),
-            value: Some(state.encode_to_vec().into()),
+            value: Some(encrypted.into()),
         };
         self.storage
             .commit_with_alarm(vec![change], Some(at))

@@ -89,7 +89,11 @@ pub fn workers() -> Arc<dyn Executor> {
         client,
         publisher: None,
     };
-    Arc::new(SandboxExecutor::new(Arc::new(Code), Arc::new(services)))
+    Arc::new(SandboxExecutor::new(
+        Arc::new(Code),
+        Arc::new(services),
+        harness::test_secret_resolver("eu"),
+    ))
 }
 
 struct Loads(String);
