@@ -509,9 +509,15 @@ async fn telemetry_sink_splits_oversized_batches_and_drops_single_oversized_row(
     assert_eq!(delivered, vec!["before", "after"]);
 
     let rendered = admin.render();
-    assert!(rendered.contains("analytics_telemetry_dropped_total"));
-    assert!(rendered.contains("tier=\"logs\""));
-    assert!(rendered.contains("outcome=\"oversized\""));
+    assert!(
+        rendered.lines().any(|line| {
+            line.starts_with("bedrock_analytics_telemetry_dropped_total{")
+                && line.contains("tier=\"logs\"")
+                && line.contains("outcome=\"oversized\"")
+                && line.ends_with("} 1")
+        }),
+        "expected exact oversized drop count of 1 in metrics:\n{rendered}"
+    );
 }
 
 #[test]
@@ -763,6 +769,7 @@ fn rewrite_ae_sql_rewrites_supported_syntax_and_preserves_context() {
     // Line-comment newline terminators are preserved when trimming rewritten function arguments.
     let intdiv_comment =
         rewrite_ae_sql("SELECT intDiv(double1 -- note\n, 2) FROM ds", "ds").unwrap();
+    assert!(intdiv_comment.contains("$.doubles[0]"));
     assert!(intdiv_comment.contains("-- note\n) / (2)"));
     assert!(intdiv_comment.ends_with("FROM events"));
 
@@ -791,6 +798,13 @@ fn rewrite_ae_sql_rewrites_supported_syntax_and_preserves_context() {
     assert_eq!(
         fmt_translated,
         "SELECT strftime(timestamp, '%B %d, %Y %H:%M:%S 100%%') FROM events"
+    );
+
+    let fmt_shorthands =
+        rewrite_ae_sql("SELECT formatDateTime(timestamp, '%F %T %R') FROM ds", "ds").unwrap();
+    assert_eq!(
+        fmt_shorthands,
+        "SELECT strftime(timestamp, '%Y-%m-%d %H:%M:%S %H:%M') FROM events"
     );
 }
 
@@ -834,8 +848,20 @@ fn rewrite_ae_sql_rejects_dangerous_and_malformed_queries() {
         "SELECT * FROM (TABLE \"/etc/passwd\")",
         "SELECT * FROM parquet_bloom_probe('/tmp/x.parquet', 'c', 1)",
         "SELECT * FROM ds JOIN parquet_bloom_probe('/tmp/x.parquet', 'c', 1) ON 1=1",
+        "SELECT * FROM main.parquet_bloom_probe('/tmp/x.parquet', 'c', 1)",
+        "SELECT * FROM memory.main.parquet_bloom_probe('/tmp/x.parquet', 'c', 1)",
+        "SELECT * FROM main.\"parquet_bloom_probe\"('/tmp/x.parquet', 'c', 1)",
+        "SELECT * FROM (main.parquet_bloom_probe('/tmp/x.parquet', 'c', 1))",
+        "SELECT * FROM main.\"ds\" format, '/tmp/x.csv'",
+        "WITH parquet_bloom_probe AS (SELECT 1) SELECT * FROM \"parquet_bloom_probe\"('/tmp/x.parquet', 'c', 1)",
+        "SELECT * FROM \"events\"('/tmp/x.parquet')",
+        "SELECT * FROM `events`('/tmp/x.parquet')",
         "SELECT * FROM ds AS format, '/tmp/x.csv'",
         "SELECT * FROM ds format, '/tmp/x.csv'",
+        "SELECT * FROM ds format(a), '/tmp/x.csv'",
+        "SELECT * FROM (SELECT 1) format(a), '/tmp/x.csv'",
+        "SELECT * FROM ds settings(a), '/tmp/x.csv'",
+        "SELECT * FROM ds format TABLESAMPLE 10%, '/tmp/x.csv'",
         "SELECT * FROM ds AS settings, '/tmp/x.csv'",
         "SELECT * FROM ds settings, '/tmp/x.csv'",
         "SELECT trim('x' FROM (SELECT blob1 FROM '/tmp/x.csv')) FROM ds",
@@ -844,6 +870,8 @@ fn rewrite_ae_sql_rejects_dangerous_and_malformed_queries() {
         "SELECT formatDateTime(timestamp, '%s') FROM ds",
         "SELECT formatDateTime(timestamp, '%W') FROM ds",
         "SELECT formatDateTime(timestamp, '%h') FROM ds",
+        "SELECT formatDateTime(timestamp, '%n') FROM ds",
+        "SELECT formatDateTime(timestamp, '%t') FROM ds",
         "SELECT formatDateTime(timestamp, '%Y%') FROM ds",
         "SELECT formatDateTime(timestamp, blob1) FROM ds",
         "/* leading */ DROP TABLE events",

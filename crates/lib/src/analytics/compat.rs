@@ -808,8 +808,10 @@ fn translate_format_datetime(raw_literal: &str) -> Result<String, Status> {
             '%' => out.push_str("%%"),
             'i' => out.push_str("%M"),
             'M' => out.push_str("%B"),
-            'Y' | 'y' | 'm' | 'd' | 'H' | 'I' | 'S' | 'p' | 'j' | 'a' | 'b' | 'n' | 't' | 'w'
-            | 'U' | 'F' | 'T' | 'R' => {
+            'F' => out.push_str("%Y-%m-%d"),
+            'T' => out.push_str("%H:%M:%S"),
+            'R' => out.push_str("%H:%M"),
+            'Y' | 'y' | 'm' | 'd' | 'H' | 'I' | 'S' | 'p' | 'j' | 'a' | 'b' | 'w' | 'U' => {
                 out.push('%');
                 out.push(spec);
             }
@@ -963,6 +965,13 @@ fn rewrite_tokens_inner(
                     i += 1;
                     continue;
                 }
+                TokenKind::Dot if prev_sig.is_some() => {
+                    out.push('.');
+                    push_sig(&mut sig_history, tok);
+                    after_table_operand = false;
+                    i += 1;
+                    continue;
+                }
                 TokenKind::Word => {
                     if next_sig(tokens, i + 1).is_some_and(|n| tokens[n].kind == TokenKind::LParen)
                     {
@@ -972,7 +981,8 @@ fn rewrite_tokens_inner(
                     }
                     let followed_by_dot =
                         next_sig(tokens, i + 1).is_some_and(|n| tokens[n].kind == TokenKind::Dot);
-                    if !followed_by_dot
+                    if !prev_is_dot
+                        && !followed_by_dot
                         && !is_shadowed_by_cte(tok, ctes)
                         && matches_dataset_ident(tok, dataset_name)
                     {
@@ -981,12 +991,18 @@ fn rewrite_tokens_inner(
                         emit_token(&mut out, tok);
                     }
                     push_sig(&mut sig_history, tok);
-                    expect_table = false;
+                    expect_table = followed_by_dot;
                     after_table_operand = !followed_by_dot;
                     i += 1;
                     continue;
                 }
                 TokenKind::DoubleQuoted | TokenKind::BacktickQuoted => {
+                    if next_sig(tokens, i + 1).is_some_and(|n| tokens[n].kind == TokenKind::LParen)
+                    {
+                        return Err(Status::invalid_argument(
+                            "table functions are not allowed in FROM or JOIN clauses",
+                        ));
+                    }
                     let followed_by_dot =
                         next_sig(tokens, i + 1).is_some_and(|n| tokens[n].kind == TokenKind::Dot);
                     let unescaped = if tok.kind == TokenKind::DoubleQuoted {
@@ -994,7 +1010,7 @@ fn rewrite_tokens_inner(
                     } else {
                         unescape_quoted(tok.text, '`')
                     };
-                    if followed_by_dot {
+                    if prev_is_dot || followed_by_dot {
                         return Err(Status::invalid_argument(
                             "quoted table names are not allowed in FROM or JOIN clauses",
                         ));
@@ -1092,11 +1108,15 @@ fn rewrite_tokens_inner(
             }
             let bare_alias = was_after_table_operand
                 && next_sig(tokens, i + 1).is_some_and(|n| {
-                    tokens[n].kind == TokenKind::Comma
+                    matches!(tokens[n].kind, TokenKind::Comma | TokenKind::LParen)
                         || (tokens[n].kind == TokenKind::Word
                             && (tokens[n].text.eq_ignore_ascii_case("JOIN")
                                 || tokens[n].text.eq_ignore_ascii_case("ON")
                                 || tokens[n].text.eq_ignore_ascii_case("USING")
+                                || tokens[n].text.eq_ignore_ascii_case("TABLESAMPLE")
+                                || tokens[n].text.eq_ignore_ascii_case("SAMPLE")
+                                || tokens[n].text.eq_ignore_ascii_case("PIVOT")
+                                || tokens[n].text.eq_ignore_ascii_case("UNPIVOT")
                                 || is_from_clause_end(tokens[n].text)))
                 });
             if !prev_is_dot
@@ -1184,9 +1204,6 @@ fn rewrite_tokens_inner(
                 push_sig(&mut sig_history, tok);
                 i += 1;
                 continue;
-            }
-            if prev_is_dot && in_from_clause {
-                after_table_operand = true;
             }
         }
 
