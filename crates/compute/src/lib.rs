@@ -11,6 +11,7 @@
 #![recursion_limit = "256"]
 
 pub mod actors;
+pub mod analytics_query;
 pub mod bindings;
 pub mod builtin;
 pub mod runtime;
@@ -54,6 +55,9 @@ pub struct ComputeConfig {
     pub compiled: Option<CompiledConfig>,
     /// Mandatory regional KMS configuration for actor state and Worker secrets envelope encryption (#231).
     pub crypto: bedrock_lib::crypto::CryptoConfig,
+    /// Optional ephemeral DuckDB query and compaction service (`AnalyticsQuery`, #232 / A-05).
+    #[serde(default)]
+    pub analytics: Option<analytics_query::AnalyticsQueryConfig>,
     /// Optional tenant resolver override for tests running custom built-in actor kinds without directory records.
     #[cfg(any(test, madsim, feature = "test-support"))]
     #[serde(skip)]
@@ -69,7 +73,8 @@ impl std::fmt::Debug for ComputeConfig {
             .field("sibling_relays", &self.sibling_relays)
             .field("workerd", &self.workerd)
             .field("compiled", &self.compiled)
-            .field("crypto", &self.crypto);
+            .field("crypto", &self.crypto)
+            .field("analytics", &self.analytics);
         #[cfg(any(test, madsim, feature = "test-support"))]
         s.field("tenant_resolver_override", &self.tenant_resolver.is_some());
         s.finish()
@@ -332,11 +337,11 @@ async fn serve(
     let worker_secrets = Arc::new(
         bedrock_lib::crypto::secrets::WorkerSecretResolver::new(
             client.clone(),
-            dek_cache,
-            providers,
+            dek_cache.clone(),
+            providers.clone(),
             &node.location.region,
         )
-        .with_metrics(crypto_metrics),
+        .with_metrics(crypto_metrics.clone()),
     );
     let directory = Arc::new(bedrock_lib::kv::DirectoryView::new(client.clone()));
     // Volume slots accept a holder only as the node its certificate names.
@@ -388,7 +393,7 @@ async fn serve(
     .map_err(|e| ConfigError(e.to_string()))?;
     let actors = host.clone();
     let left = Arc::new(AtomicBool::new(false));
-    let router = bedrock_lib::transport::server(tls.as_ref())
+    let mut router = bedrock_lib::transport::server(tls.as_ref())
         .add_service(
             pb::actors_server::ActorsServer::new(
                 actors::serve::Actors::new(host, holder)
@@ -406,6 +411,24 @@ async fn serve(
             .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
             .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES),
         );
+    if let Some(analytics_cfg) = &config.analytics {
+        let analytics_service = analytics_query::build_service(
+            analytics_cfg,
+            &node.location,
+            &admin,
+            client.clone(),
+            dek_cache,
+            providers,
+            crypto_metrics,
+        )?;
+        router = router.add_service(
+            bedrock_lib::analytics::pb::analytics_query_server::AnalyticsQueryServer::new(
+                analytics_service,
+            )
+            .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
+            .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES),
+        );
+    }
     let mut server = bedrock_lib::transport::serve(router, node.listen, tls);
     let mut shutdown = std::pin::pin!(node::shutdown_signal());
     let mut readiness = tokio::time::interval(Duration::from_millis(100));

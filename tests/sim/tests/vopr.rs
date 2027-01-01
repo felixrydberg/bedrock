@@ -1226,6 +1226,7 @@ fn start_cluster(run: &Arc<Run>) -> Vec<Process> {
             workerd: None,
             compiled: None,
             crypto: bedrock_lib::crypto::CryptoConfig::from_providers(run.providers.clone()),
+            analytics: None,
             tenant_resolver: None,
         };
         let id = spawn(run, &name, ip, move || {

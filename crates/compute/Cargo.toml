@@ -10,6 +10,8 @@ test-support = []
 
 [dependencies]
 async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
 bedrock-lib.workspace = true
 futures-util.workspace = true
 prometheus-client.workspace = true
@@ -24,12 +26,17 @@ tonic.workspace = true
 tracing.workspace = true
 zeroize.workspace = true
 
-# The workerd sandbox adapter's HTTP transport over unix sockets (#118 / S-10).
+[target.'cfg(not(madsim))'.dependencies]
+object_store.workspace = true
+
+# The workerd sandbox adapter's HTTP transport over unix sockets (#118 / S-10)
+# and the ephemeral DuckDB CLI subprocess adapter (#232 / A-05).
 [target.'cfg(all(unix, not(madsim)))'.dependencies]
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "server", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 libc = "0.2"
+tokio = { workspace = true, features = ["io-util", "process"] }
 
 [dev-dependencies]
 bedrock-compute = { path = ".", features = ["test-support"] }
